@@ -43,6 +43,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 import android.app.KeyguardManager
@@ -85,27 +87,141 @@ class TapMindAgentService : Service() {
             }
         }
     }
-    private val persistentTaskLiveWsEngine by lazy {
-        com.example.ai.GeminiLiveWebSocketEngine(
-            preferredModel = com.example.ai.GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL
-        ).apply {
-            onLiveSearchStatus = { status ->
-                AgentRuntimeState.update { it.copy(liveGoogleSearchStatus = status) }
-            }
-        }
+    private val taskPipeMutex = kotlinx.coroutines.sync.Mutex()
+
+    @Volatile
+    private var persistentTaskPipe: LiveAgentPipe? = null
+
+    @Volatile
+    private var persistentTaskPipeFingerprint: String = ""
+
+    @Volatile
+    private var persistentTaskPipeForcedLiveWs: Boolean = false
+
+    private val serviceFallbackHudOverlay by lazy {
+        OnScreenHudOverlay(applicationContext, useApplicationOverlay = true)
     }
+
     private val lectureRecorder by lazy { LectureRecorderManager(applicationContext, bandManager) }
     private val notificationManager by lazy {
         getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     }
     private val voiceController by lazy { TapMindVoiceController(applicationContext) }
 
+    private fun extractConnectedModelFromPipe(pipe: LiveAgentPipe?, fallback: String = ""): String {
+        return when (pipe) {
+            is com.example.ai.GeminiLiveWebSocketEngine -> pipe.connectedModel.ifBlank { fallback }
+            is com.example.ai.GeminiDirectKeyLiveEngine -> pipe.connectedModel.ifBlank { fallback }
+            is com.example.ai.GroqLivePipeEngine -> fallback.ifBlank { "Groq Live Pipe" }
+            else -> fallback
+        }
+    }
+
+    private fun computeTaskPipeFingerprint(endpoint: com.example.ai.ResolvedProviderEndpoint): String {
+        return "${endpoint.mode.name}|${endpoint.primaryApiKey.takeLast(8)}|${endpoint.selectedModel}"
+    }
+
     /**
-     * Closes ephemeral pipes (e.g., Groq / Direct-Key), while NEVER auto-closing the user's
-     * persistent Task Mode Gemini Live WebSocket (stays connected across tasks until explicit Disconnect).
+     * SINGLE-TUNNEL GUARANTEE FOR TASK MODE:
+     * Both the one-tap "Connect Live" button AND direct Task commands share ONE single persistent tunnel!
+     * Strictly honors the 3 isolated roots (Firebase Free / My Gemini Key / My Groq Key) with ZERO mixing,
+     * and NEVER forces WebSocket when user selected a standard non-live model without tapping Connect Live WS.
+     */
+    private suspend fun acquireOrReusePersistentTaskPipe(
+        endpoint: com.example.ai.ResolvedProviderEndpoint,
+        forceLiveWebSocket: Boolean
+    ): LiveAgentPipe? = taskPipeMutex.withLock {
+        val baseFingerprint = computeTaskPipeFingerprint(endpoint)
+        val currentPipe = persistentTaskPipe
+        if (currentPipe != null &&
+            currentPipe.isConnected &&
+            persistentTaskPipeFingerprint == baseFingerprint &&
+            (!forceLiveWebSocket || persistentTaskPipeForcedLiveWs || endpoint.useGeminiLiveWebSocket)
+        ) {
+            return@withLock currentPipe
+        }
+
+        // If user selected a standard non-live Firebase model and did NOT explicitly ask for Live WS,
+        // do NOT force a WebSocket connection — let Task Mode run straight on fast Firebase streaming!
+        if (!forceLiveWebSocket &&
+            endpoint.mode == com.example.ai.AiProviderMode.FIREBASE_FREE &&
+            !endpoint.useGeminiLiveWebSocket
+        ) {
+            if (currentPipe != null) {
+                runCatching { currentPipe.close() }
+                persistentTaskPipe = null
+                persistentTaskPipeFingerprint = ""
+                persistentTaskPipeForcedLiveWs = false
+            }
+            return@withLock null
+        }
+
+        // Close any stale pipe from a different provider/model before opening the single new tunnel
+        if (currentPipe != null) {
+            runCatching { currentPipe.close() }
+            persistentTaskPipe = null
+            persistentTaskPipeFingerprint = ""
+            persistentTaskPipeForcedLiveWs = false
+        }
+
+        val newPipe: LiveAgentPipe = when (endpoint.mode) {
+            com.example.ai.AiProviderMode.GROQ_LIVE_PIPE -> com.example.ai.GroqLivePipeEngine(
+                apiKeys = endpoint.apiKeys,
+                selectedKeyIndex = endpoint.selectedKeyIndex,
+                preferredModel = endpoint.selectedModel,
+                onActiveKeyRotated = { rotatedIdx ->
+                    com.example.ai.AiProviderConfigStore.updateProfileCacheAndSave(
+                        context = applicationContext,
+                        targetMode = com.example.ai.AiProviderMode.GROQ_LIVE_PIPE,
+                        selectedKeyIndex = rotatedIdx
+                    )
+                }
+            )
+            com.example.ai.AiProviderMode.GEMINI_LIVE_WEBSOCKET -> com.example.ai.GeminiDirectKeyLiveEngine(
+                apiKeys = endpoint.apiKeys,
+                selectedKeyIndex = endpoint.selectedKeyIndex,
+                preferredModel = endpoint.selectedModel,
+                preferLiveWebSocket = forceLiveWebSocket || endpoint.useGeminiLiveWebSocket,
+                onActiveKeyRotated = { rotatedIdx ->
+                    com.example.ai.AiProviderConfigStore.updateProfileCacheAndSave(
+                        context = applicationContext,
+                        targetMode = com.example.ai.AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+                        selectedKeyIndex = rotatedIdx
+                    )
+                }
+            )
+            com.example.ai.AiProviderMode.FIREBASE_FREE -> com.example.ai.GeminiLiveWebSocketEngine(
+                preferredModel = endpoint.selectedModel.takeIf {
+                    com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel(it)
+                } ?: com.example.ai.GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL
+            ).apply {
+                onLiveSearchStatus = { status ->
+                    AgentRuntimeState.update { it.copy(liveGoogleSearchStatus = status) }
+                }
+            }
+        }
+        persistentTaskPipe = newPipe
+        persistentTaskPipeFingerprint = baseFingerprint
+        persistentTaskPipeForcedLiveWs = forceLiveWebSocket
+        newPipe
+    }
+
+    /**
+     * Closes only non-persistent pipes; NEVER tears down the active single persistent Task tunnel
+     * between tasks (stays warm & connected across tasks until explicit Disconnect or provider switch).
      */
     private suspend fun closePipeIfEphemeral(pipe: LiveAgentPipe?) {
-        if (pipe != null && pipe !== persistentTaskLiveWsEngine) {
+        if (pipe != null && pipe !== persistentTaskPipe) {
+            runCatching { pipe.close() }
+        }
+    }
+
+    private suspend fun closePersistentTaskPipe() = taskPipeMutex.withLock {
+        val pipe = persistentTaskPipe
+        persistentTaskPipe = null
+        persistentTaskPipeFingerprint = ""
+        persistentTaskPipeForcedLiveWs = false
+        if (pipe != null) {
             runCatching { pipe.close() }
         }
     }
@@ -125,6 +241,7 @@ class TapMindAgentService : Service() {
     private fun clearUserHardKillGate() {
         isHardKilledByUser = false
         runCatching { TapMindAccessibilityService.instance.value?.allowHudAfterUserClose() }
+        runCatching { serviceFallbackHudOverlay.allowShowAfterNewUserStart() }
     }
 
     private val userUnlockReceiver = object : BroadcastReceiver() {
@@ -275,81 +392,53 @@ class TapMindAgentService : Service() {
             return
         }
         promoteToForeground(
-            title = "TapMind • 🎙️ \"Hey Mind\" Ready",
-            body = "हाथ लगाए बिना \"Hey Mind\" बोलें (जैसे: \"Hey Mind Chrome open karo\")",
-            badge = "HEY MIND 🎙️",
+            title = "TapMind • 🎙️ \"Hey Remind\" Ready",
+            body = "बंद ऐप में भी \"Hey Remind\" बोलें — सीधे Top HUD Bar + Mic खुलेगा",
+            badge = "HEY REMIND 🎙️",
             isPaused = false,
             isRunning = AgentRuntimeState.state.value.isActiveOrPaused,
             showHud = false,
             includeMicrophone = true
         )
         voiceController.startHeyMindWakeWordListening { inlineCommand ->
+            clearUserHardKillGate()
             val live = AgentRuntimeState.state.value
             val currentMode = live.activeAppMode
+            // ALWAYS wake straight into the Top HUD Bar + Mic over the current screen — NEVER launch MainActivity Home Screen!
             if (inlineCommand.isNotBlank()) {
+                promoteToForeground(
+                    title = "TapMind • Hey Remind ⚡",
+                    body = inlineCommand,
+                    badge = "HEY REMIND ⚡",
+                    isPaused = false,
+                    isRunning = true,
+                    showHud = true,
+                    includeMicrophone = true
+                )
                 if (live.isAutoIntentRoutingEnabled || currentMode == TapMindAppMode.AUTO_MODE) {
-                    routeUserIntentWithAi(inlineCommand, fromVoice = true)
+                    routeUserIntentWithAi(inlineCommand, fromVoice = true, keepTopHud = true)
                 } else if (currentMode == TapMindAppMode.NORMAL_MODE) {
                     serviceScope.launch {
-                        chatRepository.addNormalUserMessage("🎙️ Hey TapMind: $inlineCommand")
+                        chatRepository.addNormalUserMessage("🎙️ Hey Remind: $inlineCommand")
                     }
-                    promoteToForeground(
-                        title = "TapMind Live AI ⚡",
-                        body = inlineCommand,
-                        badge = "NORMAL LIVE ⚡",
-                        isPaused = false,
-                        isRunning = true,
-                        showHud = false,
-                        includeMicrophone = true
-                    )
-                    handleNormalModeMessage(inlineCommand, fromVoice = true)
+                    handleNormalModeMessage(inlineCommand, fromVoice = true, showHudOverlay = true)
                 } else {
                     serviceScope.launch {
-                        chatRepository.addUserMessage("🎙️ Hey TapMind: $inlineCommand")
+                        chatRepository.addUserMessage("🎙️ Hey Remind: $inlineCommand")
                     }
-                    promoteToForeground(
-                        title = "TapMind • Hey Mind ⚡",
-                        body = inlineCommand,
-                        badge = "HEY MIND ⚡",
-                        isPaused = false,
-                        isRunning = true,
-                        showHud = true,
-                        includeMicrophone = true
-                    )
                     launchAgentTask(inlineCommand, fromNotification = false)
                 }
             } else {
-                if (currentMode == TapMindAppMode.NORMAL_MODE || live.isAutoIntentRoutingEnabled) {
-                    promoteToForeground(
-                        title = "TapMind Live AI 🎙️",
-                        body = "जी बोलिए, मैं सुन रहा हूँ...",
-                        badge = "LIVE VOICE 🎙️",
-                        isPaused = false,
-                        isRunning = true,
-                        showHud = false,
-                        includeMicrophone = true
-                    )
-                    triggerNormalModeVoiceTurn()
-                } else {
-                    promoteToForeground(
-                        title = "TapMind • \"Hey Mind\" Awake 🎙️",
-                        body = "जी बताइए, क्या करना है? (माइक चालू हो रहा है...)",
-                        badge = "HEY MIND 🎙️",
-                        isPaused = false,
-                        isRunning = true,
-                        showHud = true,
-                        includeMicrophone = true
-                    )
-                    triggerAssistantWakeupPopupAndListen()
-                }
-            }
-            if (currentMode == TapMindAppMode.TASK_MODE && TapMindAccessibilityService.instance.value == null) {
-                runCatching {
-                    val launchIntent = Intent(applicationContext, MainActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    }
-                    startActivity(launchIntent)
-                }
+                promoteToForeground(
+                    title = "TapMind • \"Hey Remind\" Awake 🎙️",
+                    body = "जी बोलिए, मैं सुन रहा हूँ...",
+                    badge = "LISTENING 🎙️",
+                    isPaused = false,
+                    isRunning = true,
+                    showHud = true,
+                    includeMicrophone = true
+                )
+                triggerAssistantWakeupPopupAndListen()
             }
         }
     }
@@ -622,15 +711,57 @@ class TapMindAgentService : Service() {
             ACTION_OFFLINE_UTILITY -> {
                 runOfflineUtilitySummaryInService()
             }
+            ACTION_PROVIDER_CONFIG_UPDATED -> {
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching { normalLiveWsEngine.disconnect() }
+                    runCatching { closePersistentTaskPipe() }
+                    AgentRuntimeState.update {
+                        it.copy(
+                            isNormalLiveWsConnected = false,
+                            isNormalLiveWsConnecting = false,
+                            isTaskLiveWsConnected = false,
+                            isTaskLiveWsConnecting = false
+                        )
+                    }
+                }
+            }
         }
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val st = AgentRuntimeState.state.value
+        val keepWakeAlive = !isHardKilledByUser &&
+            (st.isHeyMindWakeWordEnabled || st.activationMode == BandActivationMode.WAKE_WORD) &&
+            PermissionUtils.isMicrophonePermissionGranted(applicationContext)
+        if (keepWakeAlive) {
+            runCatching {
+                val restartIntent = Intent(applicationContext, TapMindBootReceiver::class.java).apply {
+                    action = TapMindBootReceiver.ACTION_RESTART_WAKE_SERVICE
+                    setPackage(packageName)
+                }
+                val pi = PendingIntent.getBroadcast(
+                    applicationContext,
+                    707,
+                    restartIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val am = getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager
+                am?.set(
+                    android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    android.os.SystemClock.elapsedRealtime() + 1200L,
+                    pi
+                )
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     /**
      * 100% AI-Powered Auto-Intent Routing (ZERO hardcoded keyword lists!).
-     * Classifies user intent dynamically via Gemini and routes to strictly isolated Task or Normal history + engine.
+     * Classifies user intent dynamically via active AI root and routes to strictly isolated Task or Normal history + engine.
      */
-    private fun routeUserIntentWithAi(userText: String, fromVoice: Boolean) {
+    private fun routeUserIntentWithAi(userText: String, fromVoice: Boolean, keepTopHud: Boolean = false) {
         val cleanText = userText.trim()
         if (cleanText.isBlank()) return
         autoRouteJob?.cancel()
@@ -656,7 +787,6 @@ class TapMindAgentService : Service() {
                                 activeActionBadge = "TASK AUTO ⚡"
                             )
                         }
-                        // Pause live voice loop cleanly while Task Mode automates the screen
                         if (normalLiveVoiceLoopJob?.isActive == true) {
                             normalLiveVoiceLoopJob?.cancel()
                             normalLiveVoiceLoopJob = null
@@ -683,7 +813,7 @@ class TapMindAgentService : Service() {
                             )
                         }
                         chatRepository.addNormalUserMessage(userDisplay)
-                        handleNormalModeMessage(cleanText, fromVoice = fromVoice)
+                        handleNormalModeMessage(cleanText, fromVoice = fromVoice, showHudOverlay = keepTopHud)
                     }
                 }
             } catch (e: CancellationException) {
@@ -692,7 +822,7 @@ class TapMindAgentService : Service() {
                 Log.w(TAG, "Auto intent routing error: ${e.message}, defaulting to Normal AI")
                 AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.NORMAL_MODE)
                 chatRepository.addNormalUserMessage(if (fromVoice) "🎙️ $cleanText" else cleanText)
-                handleNormalModeMessage(cleanText, fromVoice = fromVoice)
+                handleNormalModeMessage(cleanText, fromVoice = fromVoice, showHudOverlay = keepTopHud)
             }
         }
     }
@@ -726,12 +856,12 @@ class TapMindAgentService : Service() {
             AgentRuntimeState.update {
                 it.copy(
                     isNormalLiveWsConnecting = true,
-                    liveStatusLine = "⚡ Gemini Live WebSocket से जुड़ रहा है...",
+                    liveStatusLine = "⚡ Live Voice सेशन कनेक्ट हो रहा है...",
                     activeActionBadge = "LIVE WS ⚡"
                 )
             }
-            val info = normalLiveWsEngine.connect(forceReconnect = false)
-            val searchTag = if (info.googleSearchEnabled) " • Live Google Search" else ""
+            val info = normalLiveWsEngine.connect(forceReconnect = false, forceLiveWebSocket = true)
+            val searchTag = if (info.googleSearchEnabled) " • Live Search" else ""
             AgentRuntimeState.update {
                 it.copy(
                     isNormalLiveWsConnecting = false,
@@ -740,20 +870,20 @@ class TapMindAgentService : Service() {
                     normalLiveWsLatencyMs = info.latencyMs,
                     activeModel = "${info.modelName}$searchTag",
                     liveStatusLine = if (canUseMic) {
-                        "⚡ Live Connected (${info.modelName}) • सीधे बोलिए (Disconnect तक चालू)"
+                        "🎙️ Live Voice ON (${info.modelName}) • सीधे बोलिए (2.5s silence auto-send)"
                     } else {
                         "⚡ Live Connected (${info.modelName}) • टाइप या बोलकर बात करें"
                     },
-                    activeActionBadge = "LIVE CONNECTED ⚡"
+                    activeActionBadge = "LIVE VOICE 🎙️"
                 )
             }
             chatRepository.addNormalSystemMessage(
                 text = if (info.connected) {
-                    "⚡ Gemini Live WebSocket कनेक्ट हो गया (${info.modelName}, ${info.latencyMs}ms)$searchTag। जब तक आप Disconnect नहीं करेंगे, यह लाइव सेशन लगातार चलता रहेगा — सीधे बोलिए या टाइप करें!"
+                    "⚡ Live WebSocket + Hands-Free Voice चालू (${info.modelName}, ${info.latencyMs}ms)$searchTag। AI के बोलने के बाद माइक अपने आप ऑन होगा — बस सीधे बोलते रहिए!"
                 } else {
-                    "⚡ Live AI Stream सेशन तैयार है ($searchTag)। आप सीधे बोलकर या टाइप करके बात कर सकते हैं!"
+                    "🎙️ Hands-Free Live Voice सेशन चालू (${info.modelName}$searchTag)। AI के जवाब के बाद माइक ऑटो-ऑन होगा और 2-3 सेकंड चुप रहने पर ऑटो-सेंड हो जाएगा!"
                 },
-                badge = "LIVE WS ⚡"
+                badge = if (info.connected) "LIVE WS ⚡" else "LIVE VOICE 🎙️"
             )
             if (canUseMic) {
                 startNormalLiveVoiceLoop()
@@ -764,26 +894,27 @@ class TapMindAgentService : Service() {
     private fun startNormalLiveVoiceLoop() {
         if (normalLiveVoiceLoopJob?.isActive == true) return
         if (!PermissionUtils.isMicrophonePermissionGranted(applicationContext)) return
-        // Pause wake-word detector while continuous Live Voice session owns the mic
-        voiceController.stopHeyMindWakeWordListening()
         AgentRuntimeState.update { it.copy(isNormalLiveVoiceLoopActive = true) }
 
         normalLiveVoiceLoopJob = serviceScope.launch {
+            // Release wake-word recognizer cleanly before starting continuous Normal Mode voice loop
+            voiceController.stopHeyMindWakeWordAndReleaseMic(hardwareSettleDelayMs = 260L)
             while (isActive && AgentRuntimeState.state.value.isNormalLiveWsConnected) {
                 val st = AgentRuntimeState.state.value
                 if (st.isNormalAiResponding || st.isSpeaking || st.isRecordingLecture || st.status == AgentRunStatus.RUNNING) {
-                    delay(450L)
+                    delay(400L)
                     continue
                 }
                 val langTag = if (st.translatorMode == TranslatorDirection.EN_TO_HI) "en-IN" else "hi-IN"
                 val spoken = voiceController.listenForUserVoiceReply(
-                    timeoutMs = 11_000L,
+                    timeoutMs = 14_000L,
                     languageTag = langTag,
                     updateAgentStatusToAsking = false
                 )
                 if (!isActive || !AgentRuntimeState.state.value.isNormalLiveWsConnected) break
-                if (!spoken.isNullOrBlank()) {
-                    val cleanSpoken = spoken.trim()
+                val cleanSpoken = spoken?.trim().orEmpty()
+                // Smart Noise Filter: ignore background noise / 1-char blips / fillers; only send valid speech!
+                if (TapMindVoiceController.isValidVoiceUtterance(cleanSpoken)) {
                     if (AgentRuntimeState.state.value.isAutoIntentRoutingEnabled) {
                         val decision = TapMindIntentRouter.classifyIntent(cleanSpoken)
                         if (decision.target == AutoRouteTarget.TASK) {
@@ -806,8 +937,10 @@ class TapMindAgentService : Service() {
                     chatRepository.addNormalUserMessage("🎙️ $cleanSpoken")
                     handleNormalModeMessage(cleanSpoken, fromVoice = true)
                     normalAiJob?.join()
+                    // Brief acoustic settle after AI finishes speaking before reopening mic automatically
+                    delay(380L)
                 } else {
-                    delay(350L)
+                    delay(280L)
                 }
             }
             AgentRuntimeState.update { it.copy(isNormalLiveVoiceLoopActive = false) }
@@ -829,12 +962,12 @@ class TapMindAgentService : Service() {
                     isNormalLiveVoiceLoopActive = false,
                     isNormalAiResponding = false,
                     normalLivePartialTranscript = "",
-                    liveStatusLine = "Live Session Disconnected • दोबारा कनेक्ट करने के लिए टैप करें",
+                    liveStatusLine = "Live Voice Disconnected • दोबारा चालू करने के लिए टैप करें",
                     activeActionBadge = "DISCONNECTED"
                 )
             }
             chatRepository.addNormalSystemMessage(
-                text = "🔴 Gemini Live WebSocket सेशन यूज़र द्वारा डिस्कनेक्ट कर दिया गया है।",
+                text = "🔴 Live Voice / WebSocket सेशन डिस्कनेक्ट कर दिया गया है।",
                 badge = "DISCONNECTED"
             )
             updateLiveNotificationAndHud(
@@ -852,14 +985,14 @@ class TapMindAgentService : Service() {
     }
 
     /**
-     * Connects persistent single-connect Gemini Live WebSocket ONCE for Task Mode (100% parity with Normal AI Mode)
-     * and stays connected across unlimited tasks until the user explicitly taps Disconnect!
+     * Connects ONE unified persistent Task Mode tunnel (using the active Settings root:
+     * Firebase Free / My Gemini Key / My Groq Key) — reused in 0ms by every Task command!
      */
     private fun connectTaskLiveWsSession(startVoiceLoop: Boolean) {
         val canUseMic = startVoiceLoop && PermissionUtils.isMicrophonePermissionGranted(applicationContext)
         promoteToForeground(
             title = "TapMind Task Live ⚡",
-            body = if (canUseMic) "Task Mode Gemini Live WebSocket कनेक्ट हो रहा है (Voice-First)..." else "Task Mode Gemini Live WebSocket कनेक्ट हो रहा है...",
+            body = if (canUseMic) "Task Live Tunnel कनेक्ट हो रहा है (Voice-First)..." else "Task Live Tunnel कनेक्ट हो रहा है...",
             badge = "CONNECTING ⚡",
             isPaused = false,
             isRunning = true,
@@ -871,33 +1004,37 @@ class TapMindAgentService : Service() {
             AgentRuntimeState.update {
                 it.copy(
                     isTaskLiveWsConnecting = true,
-                    liveStatusLine = "⚡ Task Mode Gemini Live WebSocket से जुड़ रहा है...",
+                    liveStatusLine = "⚡ Task Mode Live Tunnel से जुड़ रहा है...",
                     activeActionBadge = "TASK LIVE ⚡"
                 )
             }
             try {
-                val latencyMs = persistentTaskLiveWsEngine.connect()
-                val modelUsed = persistentTaskLiveWsEngine.connectedModel.ifBlank {
-                    com.example.ai.GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL
-                }
+                val endpoint = AiProviderConfigStore.resolveEndpoint()
+                val pipe = acquireOrReusePersistentTaskPipe(endpoint, forceLiveWebSocket = true)
+                    ?: throw IllegalStateException("Active provider could not initialize Task Live pipe.")
+                val latencyMs = pipe.connect()
+                val modelUsed = extractConnectedModelFromPipe(
+                    pipe,
+                    fallback = endpoint.selectedModel.ifBlank { endpoint.providerLabel }
+                )
                 AgentRuntimeState.update {
                     it.copy(
                         isTaskLiveWsConnecting = false,
                         isTaskLiveWsConnected = true,
                         taskLiveWsModel = modelUsed,
                         taskLiveWsLatencyMs = latencyMs,
-                        activeModel = "$modelUsed • Live Google Search",
+                        activeModel = "$modelUsed • Live Search",
                         liveStatusLine = if (canUseMic) {
-                            "⚡ Task Live Connected ($modelUsed) • सीधे टास्क बोलिए (Disconnect तक चालू)"
+                            "⚡ Task Live Connected ($modelUsed) • सीधे टास्क बोलिए"
                         } else {
-                            "⚡ Task Live Connected ($modelUsed) • टास्क बोलकर या टाइप करके दें"
+                            "⚡ Task Live Connected ($modelUsed) • टास्क बोलें या लिखें"
                         },
                         activeActionBadge = "TASK LIVE ⚡"
                     )
                 }
                 chatRepository.addSystemMessage(
-                    text = "⚡ Task Mode Gemini Live WebSocket कनेक्ट हो गया ($modelUsed, ${latencyMs}ms • 🌐 Live Google Search)। जब तक आप Disconnect नहीं करेंगे, यह लाइव सेशन जुड़ा रहेगा और इसी एक सेशन में लगातार सारे टास्क पूरे करेगा!",
-                    badge = "TASK LIVE WS ⚡"
+                    text = "⚡ Task Mode Single Tunnel कनेक्ट हो गया ($modelUsed, ${latencyMs}ms)। अब इसी एक तेज़ कनेक्शन पर लगातार सारे टास्क चलेंगे (कोई डुप्लीकेट WebSocket नहीं)!",
+                    badge = "TASK LIVE ⚡"
                 )
                 if (canUseMic) {
                     startTaskLiveVoiceLoop()
@@ -905,17 +1042,17 @@ class TapMindAgentService : Service() {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
-                Log.e(TAG, "Task Live WS connect error: ${e.message}", e)
+                Log.e(TAG, "Task Live connect error: ${e.message}", e)
                 AgentRuntimeState.update {
                     it.copy(
                         isTaskLiveWsConnecting = false,
                         isTaskLiveWsConnected = false,
-                        liveStatusLine = "Task Live WS error: ${e.message?.take(90) ?: "Retry"}",
+                        liveStatusLine = "Task Live error: ${e.message?.take(90) ?: "Retry"}",
                         activeActionBadge = "RETRY"
                     )
                 }
                 chatRepository.addErrorMessage(
-                    "Task Live WebSocket कनेक्ट नहीं हो सका: ${e.message?.take(140) ?: "Unknown error"}"
+                    "Task Live Tunnel कनेक्ट नहीं हो सका: ${e.message?.take(140) ?: "Unknown error"}"
                 )
             }
         }
@@ -924,11 +1061,10 @@ class TapMindAgentService : Service() {
     private fun startTaskLiveVoiceLoop() {
         if (taskLiveVoiceLoopJob?.isActive == true) return
         if (!PermissionUtils.isMicrophonePermissionGranted(applicationContext)) return
-        // Pause wake-word detector while continuous Task Live Voice session owns the mic
-        voiceController.stopHeyMindWakeWordListening()
         AgentRuntimeState.update { it.copy(isTaskLiveVoiceLoopActive = true) }
 
         taskLiveVoiceLoopJob = serviceScope.launch {
+            voiceController.stopHeyMindWakeWordAndReleaseMic(hardwareSettleDelayMs = 260L)
             while (isActive && AgentRuntimeState.state.value.isTaskLiveWsConnected) {
                 val st = AgentRuntimeState.state.value
                 val isBusyWithActiveTask = st.status == AgentRunStatus.RUNNING ||
@@ -940,13 +1076,13 @@ class TapMindAgentService : Service() {
                     continue
                 }
                 val spoken = voiceController.listenForUserVoiceReply(
-                    timeoutMs = 11_000L,
+                    timeoutMs = 12_000L,
                     languageTag = "hi-IN",
                     updateAgentStatusToAsking = false
                 )
                 if (!isActive || !AgentRuntimeState.state.value.isTaskLiveWsConnected) break
-                if (!spoken.isNullOrBlank()) {
-                    val cleanSpoken = spoken.trim()
+                val cleanSpoken = spoken?.trim().orEmpty()
+                if (TapMindVoiceController.isValidVoiceUtterance(cleanSpoken)) {
                     if (AgentRuntimeState.state.value.isAutoIntentRoutingEnabled) {
                         val decision = TapMindIntentRouter.classifyIntent(cleanSpoken)
                         if (decision.target == AutoRouteTarget.NORMAL) {
@@ -960,7 +1096,7 @@ class TapMindAgentService : Service() {
                             continue
                         } else {
                             AgentRuntimeState.update {
-                                it.copy(lastAutoRouteDecision = "🤖 Auto → Task Live WS (${decision.reason})")
+                                it.copy(lastAutoRouteDecision = "🤖 Auto → Task Live (${decision.reason})")
                             }
                         }
                     }
@@ -990,7 +1126,7 @@ class TapMindAgentService : Service() {
         taskLiveVoiceLoopJob = null
         voiceController.stopSpeaking()
         serviceScope.launch {
-            runCatching { persistentTaskLiveWsEngine.disconnect() }
+            closePersistentTaskPipe()
             AgentRuntimeState.update {
                 it.copy(
                     isTaskLiveWsConnected = false,
@@ -1002,7 +1138,7 @@ class TapMindAgentService : Service() {
                 )
             }
             chatRepository.addSystemMessage(
-                text = "🔴 Task Mode Gemini Live WebSocket सेशन यूज़र द्वारा डिस्कनेक्ट कर दिया गया है।",
+                text = "🔴 Task Mode Live Tunnel यूज़र द्वारा डिस्कनेक्ट कर दिया गया है।",
                 badge = "DISCONNECTED"
             )
             updateLiveNotificationAndHud(
@@ -1019,7 +1155,11 @@ class TapMindAgentService : Service() {
         }
     }
 
-    private fun handleNormalModeMessage(userText: String, fromVoice: Boolean) {
+    private fun handleNormalModeMessage(
+        userText: String,
+        fromVoice: Boolean,
+        showHudOverlay: Boolean = false
+    ) {
         val bandState = bandManager.refreshState()
         if (!bandState.isAppUnlockedForBand) {
             serviceScope.launch {
@@ -1156,7 +1296,7 @@ class TapMindAgentService : Service() {
                     badge = "LIVE AI ⚡",
                     isPaused = false,
                     isRunning = AgentRuntimeState.state.value.isNormalLiveVoiceLoopActive,
-                    showHud = false
+                    showHud = showHudOverlay
                 )
                 voiceController.speakDevanagariAndWait(
                     devanagariText = result.spokenText,
@@ -1394,36 +1534,74 @@ class TapMindAgentService : Service() {
         if (lectureRecorder.isRecording) return
         if (!PermissionUtils.isMicrophonePermissionGranted(applicationContext)) {
             serviceScope.launch {
-                chatRepository.addErrorMessage("Class/Meeting रिकॉर्ड करने के लिए Microphone permission दें।")
+                val msg = "Class/Meeting रिकॉर्ड करने के लिए Microphone permission Allow करें।"
+                AgentRuntimeState.update { it.copy(liveStatusLine = msg, activeActionBadge = "MIC NEEDED 🎙️") }
+                chatRepository.addErrorMessage(msg)
             }
             return
         }
-        voiceController.stopSpeaking()
-        voiceController.stopHeyMindWakeWordListening()
-        acquireLongTaskWakeLock()
-        promoteToForeground(
-            title = "TapMind • 🔴 Lecture Recording चालू",
-            body = "बैकग्राउंड में क्लास/मीटिंग रिकॉर्ड हो रही है — रोकने पर ऑटो Short Notes PDF बनेगा",
-            badge = "REC 🔴",
-            isPaused = false,
-            isRunning = true,
-            showHud = false,
-            includeMicrophone = true
-        )
-        val started = lectureRecorder.startRecording(source)
-        if (!started) {
-            releaseLongTaskWakeLock()
-            serviceScope.launch {
-                chatRepository.addErrorMessage("ऑडियो रिकॉर्डिंग शुरू नहीं हो सकी। कृपया माइक अनुमति जाँचें।")
+        serviceScope.launch {
+            // Stop ALL active voice loops & SpeechRecognizers SYNCHRONOUSLY before claiming hardware mic!
+            normalLiveVoiceLoopJob?.cancel()
+            normalLiveVoiceLoopJob = null
+            taskLiveVoiceLoopJob?.cancel()
+            taskLiveVoiceLoopJob = null
+            alwaysOnLiveJob?.cancel()
+            alwaysOnLiveJob = null
+            voiceController.stopSpeaking()
+            AgentRuntimeState.update {
+                it.copy(
+                    isNormalLiveVoiceLoopActive = false,
+                    isTaskLiveVoiceLoopActive = false,
+                    liveStatusLine = "🎙️ माइक तैयार हो रहा है...",
+                    activeActionBadge = "MIC INIT 🎙️"
+                )
             }
-            return
-        }
-        lectureTickerJob?.cancel()
-        lectureTickerJob = serviceScope.launch {
-            while (isActive && lectureRecorder.isRecording) {
-                val sec = lectureRecorder.getElapsedSeconds()
-                AgentRuntimeState.update { it.copy(lectureRecordingSeconds = sec) }
-                delay(1000L)
+            voiceController.stopHeyMindWakeWordAndReleaseMic(hardwareSettleDelayMs = 420L)
+
+            acquireLongTaskWakeLock()
+            promoteToForeground(
+                title = "TapMind • 🔴 Lecture Recording चालू",
+                body = "बैकग्राउंड में क्लास/मीटिंग रिकॉर्ड हो रही है — रोकने पर ऑटो Short Notes PDF बनेगा",
+                badge = "REC 🔴",
+                isPaused = false,
+                isRunning = true,
+                showHud = false,
+                includeMicrophone = true
+            )
+            val result = withContext(Dispatchers.IO) {
+                lectureRecorder.startRecordingWithDiagnostics(source)
+            }
+            if (!result.started) {
+                releaseLongTaskWakeLock()
+                val errText = result.errorMessage.ifBlank {
+                    "ऑडियो रिकॉर्डिंग शुरू नहीं हो सकी। कृपया माइक अनुमति जाँचें।"
+                }
+                AgentRuntimeState.update {
+                    it.copy(
+                        isRecordingLecture = false,
+                        lectureRecordingSeconds = 0,
+                        liveStatusLine = errText,
+                        activeActionBadge = "MIC ERROR"
+                    )
+                }
+                chatRepository.addErrorMessage(errText)
+                syncActivationModeEngine()
+                return@launch
+            }
+            AgentRuntimeState.update {
+                it.copy(
+                    liveStatusLine = "🔴 Lecture Recording चालू है — बोलिए या क्लास रिकॉर्ड होने दें",
+                    activeActionBadge = "REC 🔴"
+                )
+            }
+            lectureTickerJob?.cancel()
+            lectureTickerJob = serviceScope.launch {
+                while (isActive && lectureRecorder.isRecording) {
+                    val sec = lectureRecorder.getElapsedSeconds()
+                    AgentRuntimeState.update { it.copy(lectureRecordingSeconds = sec) }
+                    delay(1000L)
+                }
             }
         }
     }
@@ -1593,6 +1771,7 @@ class TapMindAgentService : Service() {
         AgentRuntimeState.resetToIdle("Closed by user — all permissions intact, ready whenever you need.")
         runCatching {
             TapMindAccessibilityService.instance.value?.closeHudPreservingPermissions(explicitUserClose = true)
+            serviceFallbackHudOverlay.hide(explicitUserClose = true)
         }
         runCatching {
             notificationManager.cancel(NOTIFICATION_ID)
@@ -1604,6 +1783,7 @@ class TapMindAgentService : Service() {
 
         serviceScope.launch(Dispatchers.IO) {
             closePipeIfEphemeral(prevPipe)
+            closePersistentTaskPipe()
             runCatching {
                 chatRepository.addSystemMessage(
                     text = "✖ Closed by user. AI & notification bar turned off cleanly (all permissions & history preserved).",
@@ -1613,6 +1793,7 @@ class TapMindAgentService : Service() {
             withContext(Dispatchers.Main) {
                 runCatching {
                     TapMindAccessibilityService.instance.value?.closeHudPreservingPermissions(explicitUserClose = true)
+                    serviceFallbackHudOverlay.hide(explicitUserClose = true)
                     notificationManager.cancel(NOTIFICATION_ID)
                     notificationManager.cancelAll()
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -1840,9 +2021,17 @@ class TapMindAgentService : Service() {
         chatRepository.resetTaskExecutionMemory()
         AgentRuntimeState.ensureVaultLoaded(applicationContext)
 
-        // ULTRA-FAST LIVE PIPE ROUTER (Gemini Live WS ⚡, Gemini Direct Key WS/API ⚡, OR Groq Live Pipe ⚡):
+        // SINGLE-TUNNEL ROUTER:
+        // Use the single unified persistent Task pipe if:
+        //  - A persistent Task tunnel is already connected for the active provider, OR
+        //  - Active provider uses Live WS, Direct Gemini Key, or Groq Live Pipe.
+        // If Firebase Free + standard non-live model is selected (and user didn't open Live WS),
+        // fall through cleanly to standard fast Firebase streaming without forcing WebSocket!
         val resolvedEndpoint = AiProviderConfigStore.resolveEndpoint()
-        if (resolvedEndpoint.useGeminiLiveWebSocket ||
+        val hasMatchingOpenTaskPipe = persistentTaskPipe?.isConnected == true &&
+            persistentTaskPipeFingerprint == computeTaskPipeFingerprint(resolvedEndpoint)
+        if (hasMatchingOpenTaskPipe ||
+            resolvedEndpoint.useGeminiLiveWebSocket ||
             resolvedEndpoint.useGeminiDirectApiKey ||
             resolvedEndpoint.useGroqLivePipe
         ) {
@@ -2214,42 +2403,19 @@ class TapMindAgentService : Service() {
         val isPlayStoreOnPhone = AppLauncherHelper.isPlayStoreInstalled(applicationContext)
         val currentSessionChatContext = chatRepository.getRecentSessionConversationForAi(limit = 4)
 
-        // CRITICAL SINGLE-CONNECTION RULE:
-        // If the user's persistent Task Mode Gemini Live WebSocket is already connected (via the Task Live button),
-        // ALWAYS reuse THAT exact open WebSocket — NEVER spin up a second Gemini Live API connection!
-        val reuseOpenPersistentTaskWs = !endpoint.useGroqLivePipe &&
-            (persistentTaskLiveWsEngine.isConnected || AgentRuntimeState.state.value.isTaskLiveWsConnected)
-
-        val livePipe: LiveAgentPipe = when {
-            reuseOpenPersistentTaskWs -> persistentTaskLiveWsEngine
-            endpoint.useGroqLivePipe -> com.example.ai.GroqLivePipeEngine(
-                apiKeys = endpoint.apiKeys,
-                selectedKeyIndex = endpoint.selectedKeyIndex,
-                preferredModel = endpoint.selectedModel,
-                onActiveKeyRotated = { rotatedIdx ->
-                    com.example.ai.AiProviderConfigStore.updateProfileCacheAndSave(
-                        context = applicationContext,
-                        targetMode = com.example.ai.AiProviderMode.GROQ_LIVE_PIPE,
-                        selectedKeyIndex = rotatedIdx
-                    )
-                }
-            )
-            endpoint.useGeminiDirectApiKey -> com.example.ai.GeminiDirectKeyLiveEngine(
-                apiKeys = endpoint.apiKeys,
-                selectedKeyIndex = endpoint.selectedKeyIndex,
-                preferredModel = endpoint.selectedModel,
-                onActiveKeyRotated = { rotatedIdx ->
-                    com.example.ai.AiProviderConfigStore.updateProfileCacheAndSave(
-                        context = applicationContext,
-                        targetMode = com.example.ai.AiProviderMode.GEMINI_LIVE_WEBSOCKET,
-                        selectedKeyIndex = rotatedIdx
-                    )
-                }
-            )
-            else -> persistentTaskLiveWsEngine
-        }
+        // CRITICAL SINGLE-TUNNEL RULE FOR TASK MODE:
+        // Always acquire/reuse ONE single persistent Task tunnel for the active provider root!
+        // Zero duplicate slow WebSockets whether user clicked "Connect Live" first or typed directly!
+        val livePipe: LiveAgentPipe = acquireOrReusePersistentTaskPipe(
+            endpoint = endpoint,
+            forceLiveWebSocket = false
+        ) ?: return null
         val pipeName = livePipe.pipeLabel
-        val alreadyOpenPersistent = livePipe === persistentTaskLiveWsEngine && persistentTaskLiveWsEngine.isConnected
+        val alreadyOpenPersistent = livePipe.isConnected
+        val activePipeModel = extractConnectedModelFromPipe(
+            livePipe,
+            fallback = endpoint.selectedModel.ifBlank { endpoint.providerLabel }
+        )
 
         AgentRuntimeState.update {
             it.copy(
@@ -2257,42 +2423,42 @@ class TapMindAgentService : Service() {
                 activeGoal = initialUserCommand,
                 currentStep = 0,
                 liveStatusLine = if (alreadyOpenPersistent) {
-                    "⚡ Running on Open Task Live WS (${persistentTaskLiveWsEngine.connectedModel})..."
+                    "⚡ Running on Open Task Tunnel ($activePipeModel)..."
                 } else {
                     "⚡ Connecting $pipeName..."
                 },
-                activeActionBadge = if (alreadyOpenPersistent) "LIVE WS ⚡" else "CONNECTING ⚡",
+                activeActionBadge = if (alreadyOpenPersistent) "LIVE TUNNEL ⚡" else "CONNECTING ⚡",
                 pendingUpfrontInputs = null
             )
         }
         updateLiveNotificationAndHud(
             title = if (alreadyOpenPersistent) "TapMind • Running Task ⚡" else "TapMind • Connecting $pipeName",
             body = if (alreadyOpenPersistent) initialUserCommand else "$pipeName से जुड़ रहा हूँ...",
-            badge = if (alreadyOpenPersistent) "LIVE WS ⚡" else "CONNECTING ⚡",
+            badge = if (alreadyOpenPersistent) "LIVE ⚡" else "CONNECTING ⚡",
             isPaused = false,
             isRunning = true
         )
 
         val connectMs = try {
-            val ms = livePipe.connect()
-            if (livePipe === persistentTaskLiveWsEngine) {
-                AgentRuntimeState.update {
-                    it.copy(
-                        isTaskLiveWsConnected = true,
-                        isTaskLiveWsConnecting = false,
-                        taskLiveWsModel = persistentTaskLiveWsEngine.connectedModel.ifBlank {
-                            com.example.ai.GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL
-                        },
-                        taskLiveWsLatencyMs = if (ms > 0L) ms else it.taskLiveWsLatencyMs
-                    )
-                }
+            val ms = if (alreadyOpenPersistent) livePipe.connectLatencyMs else livePipe.connect()
+            val connectedModelNow = extractConnectedModelFromPipe(
+                livePipe,
+                fallback = endpoint.selectedModel.ifBlank { endpoint.providerLabel }
+            )
+            AgentRuntimeState.update {
+                it.copy(
+                    isTaskLiveWsConnected = true,
+                    isTaskLiveWsConnecting = false,
+                    taskLiveWsModel = connectedModelNow,
+                    taskLiveWsLatencyMs = if (ms > 0L) ms else it.taskLiveWsLatencyMs
+                )
             }
             ms
         } catch (ce: CancellationException) {
             closePipeIfEphemeral(livePipe)
             throw ce
         } catch (err: Throwable) {
-            closePipeIfEphemeral(livePipe)
+            closePersistentTaskPipe()
             val errMsg = "$pipeName connect failed: ${err.message ?: "Unknown error"}"
             Log.e(TAG, errMsg, err)
             chatRepository.addErrorMessage(errMsg)
@@ -2336,8 +2502,8 @@ class TapMindAgentService : Service() {
                     turn1Err = err
                     Log.w(TAG, "$pipeName Turn 1 attempt $turn1Attempt failed: ${err.message}")
                     if (turn1Attempt < 2) {
-                        if (livePipe === persistentTaskLiveWsEngine) {
-                            runCatching { persistentTaskLiveWsEngine.disconnect() }
+                        if (livePipe is com.example.ai.GeminiLiveWebSocketEngine) {
+                            runCatching { livePipe.disconnect() }
                         } else {
                             runCatching { livePipe.close() }
                         }
@@ -3204,14 +3370,18 @@ class TapMindAgentService : Service() {
                 // Reconnect fresh OR seamlessly fall back to standard resilient AI execution for the rest of the task.
                 Log.w(TAG, "${activePipe.pipeLabel} error on Step ${session.stepNum} (${liveErr.message}); auto-recovering via standard AI execution so task does NOT stop!")
                 session.liveVideoStreamJob?.cancel()
-                if (activePipe === persistentTaskLiveWsEngine) {
-                    // Re-establish persistent Task Live WS in background so user never loses their connected session
+                if (activePipe === persistentTaskPipe) {
+                    // Re-establish persistent Task Tunnel in background so user never loses their connected session
                     serviceScope.launch(Dispatchers.IO) {
                         runCatching {
-                            persistentTaskLiveWsEngine.disconnect()
+                            if (activePipe is com.example.ai.GeminiLiveWebSocketEngine) {
+                                activePipe.disconnect()
+                            } else {
+                                activePipe.close()
+                            }
                             delay(800L)
-                            if (AgentRuntimeState.state.value.isTaskLiveWsConnected) {
-                                persistentTaskLiveWsEngine.connect()
+                            if (AgentRuntimeState.state.value.isTaskLiveWsConnected && persistentTaskPipe === activePipe) {
+                                activePipe.connect()
                             }
                         }
                     }
@@ -5017,12 +5187,23 @@ class TapMindAgentService : Service() {
             isRunning = isRunning
         )
         if (showHud) {
-            TapMindAccessibilityService.instance.value?.showTopHudBar(
-                badge = badge,
-                statusText = body,
-                isPaused = isPaused,
-                isListeningMic = false
-            )
+            val a11y = TapMindAccessibilityService.instance.value
+            if (a11y != null) {
+                serviceFallbackHudOverlay.hide()
+                a11y.showTopHudBar(
+                    badge = badge,
+                    statusText = body,
+                    isPaused = isPaused,
+                    isListeningMic = false
+                )
+            } else if (PermissionUtils.isOverlayPermissionGranted(applicationContext)) {
+                serviceFallbackHudOverlay.showOrUpdate(
+                    badge = badge,
+                    statusText = body,
+                    isPaused = isPaused,
+                    isListeningMic = false
+                )
+            }
         }
         val micGranted = includeMicrophone && PermissionUtils.isMicrophonePermissionGranted(applicationContext)
         runCatching {
@@ -5102,19 +5283,34 @@ class TapMindAgentService : Service() {
             }
         }
         val a11y = TapMindAccessibilityService.instance.value
-        if (showHud && a11y != null) {
-            a11y.showTopHudBar(
-                badge = badge,
-                statusText = body,
-                isPaused = isPaused,
-                isListeningMic = isListeningMic,
-                suggestedNextTasks = suggestedNextTasks,
-                alternativeProposalLabel = alternativeLabel,
-                onAcceptAlternative = onAcceptAlternative,
-                onRefuseAndRetrySame = onRefuseAndRetrySame
-            )
-        } else if (!showHud) {
+        if (showHud) {
+            if (a11y != null) {
+                serviceFallbackHudOverlay.hide()
+                a11y.showTopHudBar(
+                    badge = badge,
+                    statusText = body,
+                    isPaused = isPaused,
+                    isListeningMic = isListeningMic,
+                    suggestedNextTasks = suggestedNextTasks,
+                    alternativeProposalLabel = alternativeLabel,
+                    onAcceptAlternative = onAcceptAlternative,
+                    onRefuseAndRetrySame = onRefuseAndRetrySame
+                )
+            } else if (PermissionUtils.isOverlayPermissionGranted(applicationContext)) {
+                serviceFallbackHudOverlay.showOrUpdate(
+                    badge = badge,
+                    statusText = body,
+                    isPaused = isPaused,
+                    isListeningMic = isListeningMic,
+                    suggestedNextTasks = suggestedNextTasks,
+                    alternativeProposalLabel = alternativeLabel,
+                    onAcceptAlternative = onAcceptAlternative,
+                    onRefuseAndRetrySame = onRefuseAndRetrySame
+                )
+            }
+        } else {
             a11y?.hideTopHudBar()
+            serviceFallbackHudOverlay.hide()
         }
     }
 
@@ -5403,11 +5599,12 @@ class TapMindAgentService : Service() {
         normalLiveWsEngine.disconnectAsync()
         normalLiveWsEngine.destroy()
         CoroutineScope(Dispatchers.IO).launch {
-            runCatching { persistentTaskLiveWsEngine.close() }
+            runCatching { closePersistentTaskPipe() }
         }
         lectureRecorder.cancelAndCleanup()
         releaseLongTaskWakeLock()
         TapMindAccessibilityService.instance.value?.hideTopHudBar()
+        serviceFallbackHudOverlay.hide()
         voiceController.shutdown()
         serviceScope.cancel()
         super.onDestroy()
@@ -5451,6 +5648,7 @@ class TapMindAgentService : Service() {
         const val ACTION_TOGGLE_MUTE = "com.example.tapmind.ACTION_TOGGLE_MUTE"
         const val ACTION_TOGGLE_WAKE_WORD = "com.example.tapmind.ACTION_TOGGLE_WAKE_WORD"
         const val ACTION_SYNC_WAKE_WORD = "com.example.tapmind.ACTION_SYNC_WAKE_WORD"
+        const val ACTION_PROVIDER_CONFIG_UPDATED = "com.example.tapmind.ACTION_PROVIDER_CONFIG_UPDATED"
 
         const val EXTRA_COMMAND = "extra_command"
         const val EXTRA_FROM_NOTIFICATION = "extra_from_notification"
@@ -5520,6 +5718,12 @@ class TapMindAgentService : Service() {
 
         fun syncActivationMode(context: Context) {
             sendControlAction(context, ACTION_SYNC_ACTIVATION_MODE)
+        }
+
+        fun notifyProviderConfigUpdated(context: Context) {
+            if (activeInstance != null) {
+                sendControlAction(context, ACTION_PROVIDER_CONFIG_UPDATED)
+            }
         }
 
         fun startLectureRecording(context: Context, micSource: LectureMicSource) {

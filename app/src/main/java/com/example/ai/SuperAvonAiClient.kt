@@ -140,12 +140,11 @@ object SuperAvonAiClient {
         val ep = AiProviderConfigStore.resolveEndpoint()
         activeBestModel = when {
             ep.useGeminiDirectApiKey -> ep.selectedModel
-                .takeIf { it.isNotBlank() && GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
+                .takeIf { it.isNotBlank() && GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel(it) }
                 ?: "gemini-2.5-flash"
-            ep.useGeminiLiveWebSocket -> ep.selectedModel
+            ep.useFirebaseFreeTier -> ep.selectedModel
                 .takeIf { it.isNotBlank() && GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
                 ?: GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL
-            ep.useFirebaseFreeTier -> "Gemini Free"
             ep.useGroqLivePipe -> ep.selectedModel.takeIf { it.isNotBlank() && it != "qwen/qwen3.8-27b" } ?: ep.providerLabel
             else -> ep.selectedModel.ifBlank { ep.providerLabel }
         }
@@ -165,24 +164,26 @@ object SuperAvonAiClient {
                 ).models
             }.getOrElse {
                 config.geminiProfile.cachedFetchedModels
-            }.filter { GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
+            }.filter { GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel(it) }
             cachedRankedModels = liveGeminiModels
             val chosen = endpoint.selectedModel
-                .takeIf { it.isNotBlank() && GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
+                .takeIf { it.isNotBlank() && GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel(it) }
                 ?: liveGeminiModels.firstOrNull()
                 ?: "gemini-2.5-flash"
             activeBestModel = chosen
             return@withContext chosen
         }
 
-        if (endpoint.useGeminiLiveWebSocket) {
-            cachedEndpointKey = "GEMINI_LIVE_WS"
-            val freeLiveWsModels = listOf(
-                GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL,
-                GeminiLiveWebSocketEngine.FALLBACK_LIVE_MODEL,
-                GeminiLiveWebSocketEngine.SECONDARY_FALLBACK_LIVE_MODEL
-            ).filter { GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
-            cachedRankedModels = freeLiveWsModels
+        if (endpoint.useFirebaseFreeTier) {
+            cachedEndpointKey = "FIREBASE_FREE_TIER"
+            val builtInModels = (
+                listOf(
+                    GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL,
+                    GeminiLiveWebSocketEngine.FALLBACK_LIVE_MODEL,
+                    GeminiLiveWebSocketEngine.SECONDARY_FALLBACK_LIVE_MODEL
+                ) + firebaseFreeTierModels
+                ).distinct().filter { GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
+            cachedRankedModels = builtInModels
             val chosen = endpoint.selectedModel
                 .takeIf { it.isNotBlank() && GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
                 ?: GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL
@@ -206,16 +207,6 @@ object SuperAvonAiClient {
                 .takeIf { it.isNotBlank() && it != "qwen/qwen3.8-27b" && (liveGroqModels.isEmpty() || liveGroqModels.contains(it)) }
                 ?: liveGroqModels.firstOrNull()
                 ?: ""
-            activeBestModel = chosen
-            return@withContext chosen
-        }
-
-        if (endpoint.useFirebaseFreeTier) {
-            cachedEndpointKey = "FIREBASE_FREE_TIER"
-            cachedRankedModels = firebaseFreeTierModels
-            val chosen = endpoint.selectedModel
-                .takeIf { it.isNotBlank() && GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
-                ?: "Gemini Free"
             activeBestModel = chosen
             return@withContext chosen
         }
@@ -253,16 +244,19 @@ object SuperAvonAiClient {
                     apiKeys = endpoint.apiKeys,
                     selectedKeyIndex = endpoint.selectedKeyIndex,
                     forceRefresh = true
-                ).models.filter { GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
+                ).models.filter { GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel(it) }
             }
         }
-        if (endpoint.useGeminiLiveWebSocket) {
+        if (endpoint.useFirebaseFreeTier) {
             return@withContext Result.success(
                 listOf(
                     GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL,
                     GeminiLiveWebSocketEngine.FALLBACK_LIVE_MODEL,
-                    GeminiLiveWebSocketEngine.SECONDARY_FALLBACK_LIVE_MODEL
-                ).filter { GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
+                    GeminiLiveWebSocketEngine.SECONDARY_FALLBACK_LIVE_MODEL,
+                    PRIMARY_FIREBASE_GEMINI_MODEL,
+                    FALLBACK_FIREBASE_GEMINI_MODEL,
+                    "gemini-3.8-flash"
+                ).distinct().filter { GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
             )
         }
         if (endpoint.useGroqLivePipe) {
@@ -526,12 +520,7 @@ object SuperAvonAiClient {
     ): Pair<String, String> = withContext(Dispatchers.IO) {
         val orderedKeys = profile.orderedKeysForFailover()
         if (orderedKeys.isEmpty()) {
-            return@withContext callFirebaseGeminiFreeWithFailover(
-                preferredModel = profile.selectedModel,
-                systemPrompt = systemPrompt,
-                userPrompt = userPrompt,
-                fullPageSliceScreenshots = fullPageSliceScreenshots
-            )
+            throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
         }
         val fetched = runCatching {
             GeminiDirectKeyLiveEngine.fetchLiveGeminiModels(profile.apiKeys, profile.selectedKeyIndex, forceRefresh = false).models
@@ -539,14 +528,14 @@ object SuperAvonAiClient {
 
         val candidateModels = buildList {
             if (profile.selectedModel.isNotBlank() &&
-                GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(profile.selectedModel) &&
+                GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel(profile.selectedModel) &&
                 !GeminiDirectKeyLiveEngine.isBidiOnlyModel(profile.selectedModel)
             ) {
                 add(profile.selectedModel)
             }
             addAll(
                 fetched.filter {
-                    GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) &&
+                    GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel(it) &&
                         !GeminiDirectKeyLiveEngine.isBidiOnlyModel(it)
                 }
             )
@@ -697,28 +686,6 @@ object SuperAvonAiClient {
         enableGoogleSearch: Boolean = false
     ): Pair<String, String> = withContext(Dispatchers.IO) {
         if (!TapMindDirectAiFallback.isFirebaseReady()) {
-            val cfg = AiProviderConfigStore.current()
-            if (cfg.geminiProfile.orderedKeysForFailover().isNotEmpty()) {
-                return@withContext callDirectGeminiRestWithFailover(
-                    profile = cfg.geminiProfile,
-                    systemPrompt = systemPrompt,
-                    userPrompt = userPrompt,
-                    maxTokens = 8192,
-                    fullPageSliceScreenshots = fullPageSliceScreenshots
-                )
-            }
-            if (cfg.groqProfile.orderedKeysForFailover().isNotEmpty()) {
-                val groqEndpoint = AiProviderConfigStore.resolveEndpoint(
-                    cfg.copy(mode = AiProviderMode.GROQ_LIVE_PIPE)
-                )
-                return@withContext callOpenAiCompatibleWithFailover(
-                    endpoint = groqEndpoint,
-                    systemPrompt = systemPrompt,
-                    userPrompt = userPrompt,
-                    maxTokens = 8192,
-                    fullPageSliceScreenshots = fullPageSliceScreenshots
-                )
-            }
             throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
         }
 

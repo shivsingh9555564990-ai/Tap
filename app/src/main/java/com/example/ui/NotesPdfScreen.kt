@@ -178,6 +178,29 @@ fun NotesPdfScreen(
                         }
                     }
 
+                    val showMicError = !isRecording && !liveState.isProcessingLecturePdf &&
+                        (liveState.activeActionBadge == "MIC ERROR" ||
+                            liveState.activeActionBadge == "MIC NEEDED 🎙️" ||
+                            liveState.activeActionBadge == "ERROR") &&
+                        liveState.liveStatusLine.isNotBlank()
+                    if (showMicError) {
+                        Surface(
+                            color = TapMindErrorRose.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, TapMindErrorRose.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("notes_mic_error_banner")
+                        ) {
+                            Text(
+                                text = "⚠️ ${liveState.liveStatusLine}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TapMindErrorRose,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+
                     Button(
                         onClick = { if (isRecording) onStopRecording() else onStartRecording() },
                         enabled = !liveState.isProcessingLecturePdf,

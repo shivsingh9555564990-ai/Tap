@@ -416,6 +416,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         draftConfig: AiProviderConfig,
         targetMode: AiProviderMode
     ): Pair<AiProviderConfig, AiProviderMode> {
+        if (targetMode == AiProviderMode.FIREBASE_FREE) {
+            return draftConfig.copy(mode = AiProviderMode.FIREBASE_FREE) to AiProviderMode.FIREBASE_FREE
+        }
         val activeKeys = draftConfig.profileFor(targetMode).apiKeys.map { it.trim() }.filter { it.isNotBlank() }
         val firstKey = activeKeys.firstOrNull().orEmpty()
         return when {
@@ -461,28 +464,40 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val (scopedDraft, effectiveMode) = autoNormalizeConfigByPastedKey(draftConfig, targetMode)
             val resolved = AiProviderConfigStore.resolveEndpoint(scopedDraft)
+            if (effectiveMode == AiProviderMode.FIREBASE_FREE) {
+                val builtIn = listOf(
+                    com.example.ai.GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL,
+                    com.example.ai.GeminiLiveWebSocketEngine.FALLBACK_LIVE_MODEL,
+                    com.example.ai.GeminiLiveWebSocketEngine.SECONDARY_FALLBACK_LIVE_MODEL,
+                    "gemini-4-hydrogen",
+                    "gemini-3.8-flash",
+                    "gemini-3.5-flash-lite"
+                ).distinct().filter { com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
+                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (effectiveMode to builtIn)
+                val firebaseReady = com.example.ai.TapMindDirectAiFallback.isFirebaseReady(getApplication())
+                _providerStatusMessage.value = if (firebaseReady) {
+                    "🔥 Firebase Built-in Free ready (0 keys). Live models use WebSocket; standard models use fast stream."
+                } else {
+                    "⚠️ Firebase config is not bundled in this APK — switch to 'My Gemini Key 🔑' or 'My Groq Key ⚡' to run immediately!"
+                }
+                return@launch
+            }
+            if (effectiveMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET && resolved.apiKeys.none { it.isNotBlank() }) {
+                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (effectiveMode to emptyList())
+                _providerStatusMessage.value = "Could not connect Gemini: Add at least one Gemini API key (AIza... or AQ....) above."
+                return@launch
+            }
             if (effectiveMode == AiProviderMode.GROQ_LIVE_PIPE && resolved.apiKeys.none { it.isNotBlank() }) {
                 _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (effectiveMode to emptyList())
                 _providerStatusMessage.value = "Could not connect Groq: Add at least one Groq API key (gsk_...) above."
                 return@launch
             }
-            if (effectiveMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET && !resolved.useGeminiDirectApiKey) {
-                val builtIn = listOf(
-                    com.example.ai.GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL,
-                    com.example.ai.GeminiLiveWebSocketEngine.FALLBACK_LIVE_MODEL,
-                    com.example.ai.GeminiLiveWebSocketEngine.SECONDARY_FALLBACK_LIVE_MODEL,
-                    com.example.ai.GeminiLiveWebSocketEngine.TERTIARY_FALLBACK_LIVE_MODEL
-                ).filter { com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
-                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (effectiveMode to builtIn)
-                _providerStatusMessage.value = "Built-in Free-Tier Gemini Live WS ready (0 keys). Add your own Gemini key above to fetch live Google models."
-                return@launch
-            }
             _isFetchingModels.value = true
-            _providerStatusMessage.value = "Fetching live models from ${resolved.providerLabel} (${resolved.apiKeys.size} key(s))..."
+            _providerStatusMessage.value = "Fetching ALL live models from ${resolved.providerLabel} (${resolved.apiKeys.size} key(s))..."
             val result = SuperAvonAiClient.fetchAvailableModelsForConfig(scopedDraft)
             result.onSuccess { rawModels ->
                 val models = if (effectiveMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET) {
-                    rawModels.filter { com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
+                    rawModels.filter { com.example.ai.GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel(it) }
                         .ifEmpty { rawModels }
                 } else {
                     rawModels
@@ -497,7 +512,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 val top = models.firstOrNull().orEmpty()
-                _providerStatusMessage.value = "✅ Live fetched ${models.size} models for ${effectiveMode.displayName} (Top: $top) — tap any model and Save."
+                val liveCount = models.count { com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel(it) }
+                val liveNote = if (liveCount > 0) " • $liveCount Live WS model(s)" else ""
+                _providerStatusMessage.value = "✅ Fetched ${models.size} models for ${effectiveMode.displayName}$liveNote (Top: $top)"
             }.onFailure { err ->
                 _providerStatusMessage.value = "Could not fetch live models: ${err.message ?: "Check API key or internet"}"
             }
@@ -512,17 +529,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val savedCfg = AiProviderConfigStore.current()
         val immediateLabel = savedCfg.shortBadgeLabel()
         AgentRuntimeState.update { it.copy(activeModel = immediateLabel) }
-        _providerStatusMessage.value = "Saved & Auto-Fetching: $immediateLabel..."
+        TapMindAgentService.notifyProviderConfigUpdated(getApplication())
+        _providerStatusMessage.value = "Saved active root: $immediateLabel"
 
         viewModelScope.launch(Dispatchers.IO) {
             _isFetchingModels.value = true
             val result = SuperAvonAiClient.fetchAvailableModelsForConfig(savedCfg)
             result.onSuccess { rawModels ->
-                val models = if (savedCfg.mode == AiProviderMode.GEMINI_LIVE_WEBSOCKET) {
-                    rawModels.filter { com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
-                        .ifEmpty { rawModels }
-                } else {
-                    rawModels
+                val models = when (savedCfg.mode) {
+                    AiProviderMode.GEMINI_LIVE_WEBSOCKET ->
+                        rawModels.filter { com.example.ai.GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel(it) }
+                            .ifEmpty { rawModels }
+                    AiProviderMode.FIREBASE_FREE ->
+                        rawModels.filter { com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
+                    AiProviderMode.GROQ_LIVE_PIPE -> rawModels
                 }
                 AiProviderConfigStore.updateProfileCacheAndSave(
                     context = getApplication(),
@@ -536,7 +556,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     "${AiProviderConfigStore.detectProviderLabel(savedCfg)} • ${models.firstOrNull()?.substringAfterLast('/').orEmpty()}".trimEnd(' ', '•')
                 }
                 AgentRuntimeState.update { it.copy(activeModel = active) }
-                _providerStatusMessage.value = "✅ Active & Stored (${models.size} live models): $active"
+                _providerStatusMessage.value = "✅ Active (${models.size} models): $active"
             }.onFailure { err ->
                 _providerStatusMessage.value = "Saved! Could not fetch live models: ${err.message ?: "Check API key"}"
             }

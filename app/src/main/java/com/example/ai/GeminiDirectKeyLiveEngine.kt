@@ -65,12 +65,13 @@ class GeminiDirectKeyLiveEngine(
     apiKeys: List<String>,
     selectedKeyIndex: Int = 0,
     preferredModel: String = "",
+    private val preferLiveWebSocket: Boolean = false,
     private val onActiveKeyRotated: (Int) -> Unit = {}
 ) : LiveAgentPipe {
 
     private val cleanKeys: List<String> = apiKeys.map { it.trim() }.filter { it.isNotBlank() }
     private val preferredUserModel: String = preferredModel.trim().takeIf {
-        it.isNotBlank() && isFreeTierGeminiModel(it)
+        it.isNotBlank() && isUsableDirectKeyGeminiModel(it)
     }.orEmpty()
     private val mutex = Mutex()
     private val contentsHistory = mutableListOf<JsonObject>()
@@ -87,6 +88,9 @@ class GeminiDirectKeyLiveEngine(
 
     @Volatile
     private var activeWorkingModel: String = preferredUserModel
+
+    val connectedModel: String
+        get() = bidiConnectedModel.ifBlank { activeWorkingModel }
 
     @Volatile
     private var lastToolCallName: String? = null
@@ -189,10 +193,10 @@ class GeminiDirectKeyLiveEngine(
             fetchLiveGeminiModels(
                 apiKeys = cleanKeys,
                 selectedKeyIndex = activeKeyIndex,
-                forceRefresh = true
+                forceRefresh = false
             )
         }
-        discoveredModels = fetchRes.models.filter { isFreeTierGeminiModel(it) }
+        discoveredModels = fetchRes.models.filter { isUsableDirectKeyGeminiModel(it) }
         if (fetchRes.activeKeyIndex != activeKeyIndex && fetchRes.activeKeyIndex in cleanKeys.indices) {
             activeKeyIndex = fetchRes.activeKeyIndex
             onActiveKeyRotated(activeKeyIndex)
@@ -200,22 +204,47 @@ class GeminiDirectKeyLiveEngine(
 
         val currentKey = cleanKeys[activeKeyIndex]
         val isBidiCapableKey = supportsGenerativeLanguageBidi(currentKey)
-        val freePreferred = preferredUserModel.takeIf { model ->
+        val userChosen = preferredUserModel.takeIf { model ->
             model.isNotBlank() &&
-                isFreeTierGeminiModel(model) &&
+                isUsableDirectKeyGeminiModel(model) &&
                 (isBidiCapableKey || !isBidiOnlyModel(model))
         }.orEmpty()
 
         activeWorkingModel = when {
-            freePreferred.isNotBlank() && (discoveredModels.isEmpty() || discoveredModels.contains(freePreferred)) -> freePreferred
-            discoveredModels.isNotEmpty() -> discoveredModels.first()
-            else -> throw IllegalStateException("No Free-Tier Gemini models reachable for your API key(s).")
+            preferLiveWebSocket && isBidiCapableKey -> {
+                if (userChosen.isNotBlank() && isBidiOnlyModel(userChosen)) {
+                    userChosen
+                } else {
+                    findHighestLiveModel(discoveredModels)
+                        ?: userChosen.takeIf { it.isNotBlank() }
+                        ?: discoveredModels.firstOrNull()
+                        ?: throw IllegalStateException("No Gemini models reachable for your API key(s).")
+                }
+            }
+            userChosen.isNotBlank() -> userChosen
+            discoveredModels.isNotEmpty() -> {
+                // When user did NOT explicitly pick a live model or tap Live WS button, pick highest fast standard model first
+                discoveredModels.firstOrNull { !isBidiOnlyModel(it) } ?: discoveredModels.first()
+            }
+            else -> throw IllegalStateException("No Gemini models reachable for your API key(s).")
         }
+
+        // If the chosen activeWorkingModel IS a Live/Bidi model, open the real Bidi WebSocket tunnel immediately!
+        if (isBidiCapableKey && isBidiOnlyModel(activeWorkingModel)) {
+            try {
+                ensureBidiWebSocketConnectedLocked(currentKey, activeWorkingModel)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (wsErr: Throwable) {
+                Log.w(TAG, "Direct Bidi WS handshake for '$activeWorkingModel' deferred/fallback: ${wsErr.message}")
+            }
+        }
+
         isConnected = true
         connectLatencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
         Log.i(
             TAG,
-            "Gemini Direct Key Pipe READY (keySlot=#${activeKeyIndex + 1}/${cleanKeys.size}, active=$activeWorkingModel, freeModels=${discoveredModels.size}) in ${connectLatencyMs}ms"
+            "Gemini Direct Key Pipe READY (keySlot=#${activeKeyIndex + 1}/${cleanKeys.size}, active=$activeWorkingModel, liveWs=${bidiWebSocket != null}, models=${discoveredModels.size}) in ${connectLatencyMs}ms"
         )
         return@withLock connectLatencyMs
     }
@@ -394,13 +423,13 @@ class GeminiDirectKeyLiveEngine(
                 val currentKey = cleanKeys[keyIdx]
                 val isBidiCapableKey = supportsGenerativeLanguageBidi(currentKey)
                 val rawPool = buildList {
-                    if (activeWorkingModel.isNotBlank() && isFreeTierGeminiModel(activeWorkingModel)) {
+                    if (activeWorkingModel.isNotBlank() && isUsableDirectKeyGeminiModel(activeWorkingModel)) {
                         add(activeWorkingModel)
                     }
-                    if (preferredUserModel.isNotBlank() && isFreeTierGeminiModel(preferredUserModel)) {
+                    if (preferredUserModel.isNotBlank() && isUsableDirectKeyGeminiModel(preferredUserModel)) {
                         add(preferredUserModel)
                     }
-                    addAll(discoveredModels.filter { isFreeTierGeminiModel(it) })
+                    addAll(discoveredModels.filter { isUsableDirectKeyGeminiModel(it) })
                     if (!isBidiCapableKey && discoveredModels.isEmpty()) {
                         addAll(VERTEX_EXPRESS_LIVE_PROBE_IDS)
                     }
@@ -410,7 +439,7 @@ class GeminiDirectKeyLiveEngine(
                             (isBidiCapableKey || !isBidiOnlyModel(model))
                     }
                     .ifEmpty {
-                        discoveredModels.filter { isFreeTierGeminiModel(it) && (isBidiCapableKey || !isBidiOnlyModel(it)) }
+                        discoveredModels.filter { isUsableDirectKeyGeminiModel(it) && (isBidiCapableKey || !isBidiOnlyModel(it)) }
                     }
 
                 val nowKeyMs = System.currentTimeMillis()
@@ -827,6 +856,67 @@ class GeminiDirectKeyLiveEngine(
         }
     }
 
+    private suspend fun ensureBidiWebSocketConnectedLocked(
+        apiKey: String,
+        modelId: String
+    ) {
+        val cleanModel = modelId.removePrefix("models/").substringAfterLast("/models/").trim()
+        val needsNewSocket = bidiWebSocket == null ||
+            bidiCloseError != null ||
+            bidiNeedsReconnect ||
+            bidiConnectedModel != cleanModel ||
+            bidiConnectedKey != apiKey
+
+        if (!needsNewSocket) return
+
+        closeBidiWebSocketLocked()
+        val modalities = if (
+            cleanModel.contains("native-audio", ignoreCase = true) ||
+            cleanModel.contains("gemini-4-live", ignoreCase = true) ||
+            cleanModel.contains("3.8-live", ignoreCase = true) ||
+            cleanModel.contains("3.1-flash-live", ignoreCase = true) ||
+            cleanModel.endsWith("-live", ignoreCase = true)
+        ) {
+            listOf("AUDIO", "TEXT")
+        } else {
+            listOf("TEXT", "AUDIO")
+        }
+        val setupTiers = listOf(
+            BidiSetupTier(mediaResolution = "MEDIA_RESOLUTION_HIGH", thinkingLevel = "HIGH", enableCompression = true),
+            BidiSetupTier(mediaResolution = "MEDIA_RESOLUTION_HIGH", thinkingLevel = "MEDIUM", enableCompression = true),
+            BidiSetupTier(mediaResolution = "MEDIA_RESOLUTION_HIGH", thinkingLevel = null, enableCompression = true),
+            BidiSetupTier(mediaResolution = "MEDIA_RESOLUTION_MEDIUM", thinkingLevel = null, enableCompression = true),
+            BidiSetupTier(mediaResolution = null, thinkingLevel = null, enableCompression = false)
+        )
+        var connected = false
+        var lastConnectErr: Throwable? = null
+        for (modality in modalities) {
+            for (tier in setupTiers) {
+                try {
+                    openBidiWebSocketAndSetup(
+                        apiKey = apiKey,
+                        cleanModel = cleanModel,
+                        responseModality = modality,
+                        setupTier = tier
+                    )
+                    connected = true
+                    break
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (auth: AuthFailException) {
+                    throw auth
+                } catch (t: Throwable) {
+                    lastConnectErr = t
+                    closeBidiWebSocketLocked()
+                }
+            }
+            if (connected) break
+        }
+        if (!connected) {
+            throw lastConnectErr ?: IOException("Gemini Live Bidi WebSocket setup failed ($cleanModel)")
+        }
+    }
+
     /**
      * Real Bidirectional WebSocket (`BidiGenerateContent`) for `AIza` keys when running Live WebSocket models
      * (e.g. `gemini-2.5-flash-native-audio-preview-*`, `gemini-3.1-flash-live-preview`, `gemini-2.0-flash-live-001`).
@@ -840,60 +930,7 @@ class GeminiDirectKeyLiveEngine(
         t0: Long
     ): LiveTurnDecision {
         val cleanModel = modelId.removePrefix("models/").substringAfterLast("/models/").trim()
-        val needsNewSocket = bidiWebSocket == null ||
-            bidiCloseError != null ||
-            bidiNeedsReconnect ||
-            bidiConnectedModel != cleanModel ||
-            bidiConnectedKey != apiKey
-
-        if (needsNewSocket) {
-            closeBidiWebSocketLocked()
-            val modalities = if (
-                cleanModel.contains("native-audio", ignoreCase = true) ||
-                cleanModel.contains("gemini-4-live", ignoreCase = true) ||
-                cleanModel.contains("3.8-live", ignoreCase = true) ||
-                cleanModel.contains("3.1-flash-live", ignoreCase = true) ||
-                cleanModel.endsWith("-live", ignoreCase = true)
-            ) {
-                listOf("AUDIO", "TEXT")
-            } else {
-                listOf("TEXT", "AUDIO")
-            }
-            val setupTiers = listOf(
-                BidiSetupTier(mediaResolution = "MEDIA_RESOLUTION_HIGH", thinkingLevel = "HIGH", enableCompression = true),
-                BidiSetupTier(mediaResolution = "MEDIA_RESOLUTION_HIGH", thinkingLevel = "MEDIUM", enableCompression = true),
-                BidiSetupTier(mediaResolution = "MEDIA_RESOLUTION_HIGH", thinkingLevel = null, enableCompression = true),
-                BidiSetupTier(mediaResolution = "MEDIA_RESOLUTION_MEDIUM", thinkingLevel = null, enableCompression = true),
-                BidiSetupTier(mediaResolution = null, thinkingLevel = null, enableCompression = false)
-            )
-            var connected = false
-            var lastConnectErr: Throwable? = null
-            for (modality in modalities) {
-                for (tier in setupTiers) {
-                    try {
-                        openBidiWebSocketAndSetup(
-                            apiKey = apiKey,
-                            cleanModel = cleanModel,
-                            responseModality = modality,
-                            setupTier = tier
-                        )
-                        connected = true
-                        break
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (auth: AuthFailException) {
-                        throw auth
-                    } catch (t: Throwable) {
-                        lastConnectErr = t
-                        closeBidiWebSocketLocked()
-                    }
-                }
-                if (connected) break
-            }
-            if (!connected) {
-                throw lastConnectErr ?: IOException("Gemini Live Bidi WebSocket setup failed ($cleanModel)")
-            }
-        }
+        ensureBidiWebSocketConnectedLocked(apiKey, cleanModel)
 
         val ws = bidiWebSocket ?: throw IOException("Bidi WebSocket not open")
         val ch = bidiIncoming ?: throw IOException("Bidi WebSocket channel missing")
@@ -1483,9 +1520,39 @@ class GeminiDirectKeyLiveEngine(
             "gemini-2.0-flash-lite"
         )
 
+        private val NON_CHAT_UTILITY_KEYWORDS = listOf(
+            "imagen",
+            "veo",
+            "lyria",
+            "nano-banana",
+            "-image",
+            "tts",
+            "embedding",
+            "aqa",
+            "biscuit",
+            "transcribe",
+            "live-translate",
+            "gemini-1.0",
+            "gemini-1.5",
+            "robotics"
+        )
+
+        /**
+         * Allows ALL usable Gemini chat, reasoning, and Live WebSocket models for a user's OWN API key
+         * (including Gemini 2.0, 2.5 Flash/Pro, 3.0, 3.5, 4, Live, Native Audio) — excluding only non-chat
+         * utility endpoints like embeddings, Imagen, Veo, and TTS-only models.
+         */
+        fun isUsableDirectKeyGeminiModel(modelId: String): Boolean {
+            val clean = modelId.removePrefix("models/").substringAfterLast("/models/").trim()
+            if (clean.isBlank()) return false
+            val lower = clean.lowercase()
+            if (!lower.contains("gemini")) return false
+            return NON_CHAT_UTILITY_KEYWORDS.none { bad -> lower.contains(bad) }
+        }
+
         /**
          * Strictly allows ONLY Free-Tier Gemini Flash / Flash-Lite / Live WebSocket models
-         * and blocks Pro, Ultra, Argon, Deep Research, Image-Gen, TTS, Embeddings, and deprecated 1.x models.
+         * for built-in Firebase Free Tier mode.
          */
         fun isFreeTierGeminiModel(modelId: String): Boolean {
             val clean = modelId.removePrefix("models/").substringAfterLast("/models/").trim()
@@ -1507,36 +1574,67 @@ class GeminiDirectKeyLiveEngine(
                 lower.contains("gemini-live-") ||
                 lower.contains("flash-live") ||
                 lower.contains("live-extended") ||
-                lower.endsWith("-live")
+                lower.endsWith("-live") ||
+                lower.contains("-live-")
+        }
+
+        /**
+         * Finds the highest-level available Live / Bidi WebSocket model from a fetched model list.
+         */
+        fun findHighestLiveModel(models: List<String>): String? {
+            val liveOnes = models
+                .map { it.removePrefix("models/").substringAfterLast("/models/").trim() }
+                .filter { isUsableDirectKeyGeminiModel(it) && isBidiOnlyModel(it) }
+                .distinct()
+            if (liveOnes.isEmpty()) return null
+            fun liveRank(id: String): Int {
+                val l = id.lowercase()
+                return when {
+                    l == "gemini-4-live" -> 1
+                    l.contains("gemini-4") && l.contains("live") -> 2
+                    l == "gemini-3.8-live" -> 3
+                    l.contains("gemini-3.8") && l.contains("live") -> 4
+                    l.contains("gemini-3.5") && l.contains("live") -> 5
+                    l.contains("gemini-3.1-flash-live") -> 6
+                    l.contains("gemini-3") && l.contains("live") -> 7
+                    l.contains("gemini-2.5-flash-native-audio") -> 8
+                    l.contains("gemini-2.5") && (l.contains("live") || l.contains("native-audio")) -> 9
+                    l.contains("gemini-2.0-flash-live") -> 10
+                    else -> 20
+                }
+            }
+            return liveOnes.minWithOrNull(compareBy<String>({ liveRank(it) }, { it.length }))
         }
 
         internal fun rankDiscoveredGeminiModels(rawIds: List<String>): List<String> {
             val filtered = rawIds
                 .map { it.removePrefix("models/").substringAfterLast("/models/").trim() }
-                .filter { isFreeTierGeminiModel(it) }
+                .filter { isUsableDirectKeyGeminiModel(it) }
                 .distinct()
 
             fun score(id: String): Int {
                 val lower = id.lowercase()
                 val bidiOnly = isBidiOnlyModel(id)
                 return when {
-                    lower == "gemini-2.5-flash" -> 1
-                    lower.contains("gemini-2.5-flash") && !lower.contains("lite") && !bidiOnly -> 2
-                    lower == "gemini-2.5-flash-lite" -> 3
-                    lower.contains("gemini-2.5-flash-lite") && !bidiOnly -> 4
-                    lower == "gemini-2.0-flash" -> 5
-                    lower.contains("gemini-2.0-flash") && !lower.contains("lite") && !bidiOnly -> 6
-                    lower.contains("gemini-3") && lower.contains("flash") && !bidiOnly -> 7
-                    lower.contains("gemini-4-hydrogen") -> 8
-                    lower.contains("gemini-2.0-flash-lite") -> 9
-                    lower.contains("flash") && !bidiOnly -> 10
-                    lower == "gemini-4-live" -> 11
-                    lower == "gemini-3.8-live" -> 12
-                    lower.contains("gemini-3.8-live") -> 13
+                    lower == "gemini-4-live" -> 1
+                    lower == "gemini-3.8-live" -> 2
+                    lower.contains("gemini-3.5") && !bidiOnly -> 3
+                    lower.contains("gemini-3") && lower.contains("flash") && !bidiOnly -> 4
+                    lower.contains("gemini-4-hydrogen") -> 5
+                    lower == "gemini-2.5-flash" -> 6
+                    lower.contains("gemini-2.5-flash") && !lower.contains("lite") && !bidiOnly -> 7
+                    lower == "gemini-2.5-pro" -> 8
+                    lower.contains("gemini-2.5-pro") -> 9
+                    lower == "gemini-2.5-flash-lite" -> 10
+                    lower.contains("gemini-2.5-flash-lite") && !bidiOnly -> 11
+                    lower == "gemini-2.0-flash" -> 12
+                    lower.contains("gemini-2.0-flash") && !lower.contains("lite") && !bidiOnly -> 13
                     lower.contains("gemini-3.1-flash-live") -> 14
                     lower.contains("native-audio") -> 15
                     lower.contains("live") || bidiOnly -> 16
-                    else -> 20
+                    lower.contains("flash") && !bidiOnly -> 17
+                    lower.contains("pro") -> 18
+                    else -> 22
                 }
             }
             return filtered.sortedWith(compareBy<String>({ score(it) }, { it.length }))
@@ -1913,7 +2011,7 @@ class GeminiDirectKeyLiveEngine(
                     continue
                 }
                 val clean = name.removePrefix("models/").substringAfterLast("/models/").trim()
-                if (clean.isNotBlank() && isFreeTierGeminiModel(clean)) {
+                if (clean.isNotBlank() && isUsableDirectKeyGeminiModel(clean)) {
                     discoveredModelMethods[clean] = GeminiModelMethods(
                         supportsGenerate = supportsGen,
                         supportsBidi = supportsBidi

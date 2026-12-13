@@ -33,7 +33,7 @@ enum class TapMindAppMode(val title: String, val subtitle: String) {
 }
 
 enum class BandActivationMode(val title: String, val shortHint: String) {
-    WAKE_WORD("Wake Word", "\"Hey TapMind\""),
+    WAKE_WORD("Wake Word", "\"Hey Remind\""),
     BAND_BUTTON("1-Click Button", "M3 Band Press"),
     ALWAYS_ON_LIVE("Always-On Live", "Continuous Voice")
 }
@@ -93,7 +93,7 @@ data class AgentLiveState(
     val isRecordingLecture: Boolean = false,
     val lectureRecordingSeconds: Int = 0,
     val isProcessingLecturePdf: Boolean = false,
-    val lectureMicSource: LectureMicSource = LectureMicSource.BAND_MIC,
+    val lectureMicSource: LectureMicSource = LectureMicSource.PHONE_MIC,
     val isNormalAiResponding: Boolean = false,
     val isNormalLiveWsConnected: Boolean = false,
     val isNormalLiveWsConnecting: Boolean = false,

@@ -158,6 +158,29 @@ class TapMindVoiceController(private val context: Context) {
         }
     }
 
+    /**
+     * Synchronously cancels and destroys all active SpeechRecognizers on Main thread and waits for
+     * Android's Audio HAL to release the hardware microphone lock before MediaRecorder starts.
+     */
+    suspend fun stopHeyMindWakeWordAndReleaseMic(hardwareSettleDelayMs: Long = 380L) {
+        isWakeWordLoopEnabled = false
+        isWakeWordPausedForActiveVoice = false
+        withContext(Dispatchers.Main) {
+            mainHandler.removeCallbacks(wakeRestartRunnable)
+            destroyWakeWordRecognizerOnMain()
+            runCatching {
+                activeSpeechRecognizer?.cancel()
+                activeSpeechRecognizer?.destroy()
+                activeSpeechRecognizer = null
+            }
+            bandManager.stopBandScoMic()
+            AgentRuntimeState.update { it.copy(isWakeWordListening = false, isListeningVoice = false) }
+        }
+        if (hardwareSettleDelayMs > 0L) {
+            delay(hardwareSettleDelayMs)
+        }
+    }
+
     fun resumeHeyMindWakeWordIfEnabled(delayMs: Long = 1000L) {
         if (!isWakeWordLoopEnabled) return
         mainHandler.post {
@@ -347,8 +370,8 @@ class TapMindVoiceController(private val context: Context) {
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
             } else {
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2300L)
             }
         }
     }
@@ -506,6 +529,13 @@ class TapMindVoiceController(private val context: Context) {
         private const val TAG = "TapMindVoiceCtrl"
 
         private val heyMindWakePhrases = listOf(
+            "hey remind",
+            "hey re mind",
+            "hey reminder",
+            "he remind",
+            "a remind",
+            "ok remind",
+            "hay remind",
             "hey tapmind",
             "hey tap mind",
             "hey mind",
@@ -513,6 +543,12 @@ class TapMindVoiceController(private val context: Context) {
             "ok mind",
             "hay mind",
             "hey mined",
+            "हे रिमाइंड",
+            "हे रिमाइन्ड",
+            "हे रीमाइंड",
+            "हे रीमाइन्ड",
+            "हाय रिमाइंड",
+            "ओके रिमाइंड",
             "हे टैपमाइंड",
             "हे टैप माइंड",
             "हे माइंड",
@@ -521,8 +557,49 @@ class TapMindVoiceController(private val context: Context) {
             "ओके माइंड"
         )
 
+        private val validShortVoiceWords = setOf(
+            "hi", "ok", "no", "go", "yes", "hey", "stop", "help", "back", "home", "open", "play", "next",
+            "हाँ", "हा", "हां", "नहीं", "ना", "न", "जी", "रुको", "बंद", "सुनो", "बोलो", "ठीक", "हलो", "हेलो"
+        )
+
+        private val noiseFillerWords = setOf(
+            "uh", "um", "hmm", "hm", "mm", "mmm", "ah", "ahh", "oh", "eh", "shh", "tsk",
+            "हम्म", "ह्म", "अह", "आह", "उम"
+        )
+
         /**
-         * Detects the special wakeup word "Hey TapMind" / "Hey Mind" using strict boundary matching.
+         * Filters out background noise blips, single stray characters, punctuation-only transcripts,
+         * and non-speech fillers so continuous hands-free Normal Mode only sends valid user speech to AI.
+         */
+        fun isValidVoiceUtterance(rawTranscript: String?): Boolean {
+            val cleaned = rawTranscript.orEmpty()
+                .replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (cleaned.isBlank()) return false
+
+            val lower = cleaned.lowercase(Locale.ROOT)
+            val tokens = lower.split(' ').filter { it.isNotBlank() }
+            if (tokens.isEmpty()) return false
+
+            if (tokens.size == 1) {
+                val single = tokens.first()
+                if (single in noiseFillerWords) return false
+                if (single in validShortVoiceWords) return true
+                // Reject 1-character accidental noise blips (e.g. "a", "j", "क")
+                val letterCount = single.count { it.isLetterOrDigit() }
+                return letterCount >= 2
+            }
+
+            // Multi-word: reject if EVERY token is just a filler noise word
+            if (tokens.all { it in noiseFillerWords }) return false
+            val totalLetters = cleaned.count { it.isLetterOrDigit() }
+            return totalLetters >= 2
+        }
+
+        /**
+         * Detects the wakeup words "Hey Remind" / "हे रिमाइंड" / "Hey TapMind" / "Hey Mind"
+         * using strict boundary matching.
          */
         fun detectHeyMindWakeWord(rawTranscript: String): HeyMindWakeWordMatch {
             val cleaned = rawTranscript

@@ -21,6 +21,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <queries>
         <intent>
@@ -165,6 +167,16 @@
                 <action android:name="com.example.tapmind.ACTION_VOICE_LISTEN" />
                 <action android:name="com.example.tapmind.ACTION_TOGGLE_MUTE" />
                 <action android:name="com.example.tapmind.ACTION_TOGGLE_WAKE_WORD" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".agent.TapMindBootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="com.example.tapmind.ACTION_RESTART_WAKE_SERVICE" />
             </intent-filter>
         </receiver>
 

@@ -18,13 +18,14 @@ data class PermissionStatusReport(
     val isMicrophoneEnabled: Boolean,
     val isDefaultAssistantEnabled: Boolean,
     val isBluetoothEnabled: Boolean = true,
-    val isLocationEnabled: Boolean = false
+    val isLocationEnabled: Boolean = false,
+    val isOverlayEnabled: Boolean = false
 ) {
     val allCoreGranted: Boolean
         get() = isAccessibilityEnabled && isNotificationEnabled && isMicrophoneEnabled
 
     val allGranted: Boolean
-        get() = allCoreGranted && isDefaultAssistantEnabled
+        get() = allCoreGranted && isDefaultAssistantEnabled && (isAccessibilityEnabled || isOverlayEnabled)
 }
 
 object PermissionUtils {
@@ -36,14 +37,24 @@ object PermissionUtils {
         val assistantOn = isDefaultAssistantEnabled(context)
         val bluetoothOn = isBluetoothPermissionGranted(context)
         val locationOn = isLocationPermissionGranted(context)
+        val overlayOn = isOverlayPermissionGranted(context)
         return PermissionStatusReport(
             isAccessibilityEnabled = accessibilityOn,
             isNotificationEnabled = notificationOn,
             isMicrophoneEnabled = micOn,
             isDefaultAssistantEnabled = assistantOn,
             isBluetoothEnabled = bluetoothOn,
-            isLocationEnabled = locationOn
+            isLocationEnabled = locationOn,
+            isOverlayEnabled = overlayOn
         )
+    }
+
+    fun isOverlayPermissionGranted(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
+        } else {
+            true
+        }
     }
 
     fun isBluetoothPermissionGranted(context: Context): Boolean {
@@ -192,6 +203,21 @@ object PermissionUtils {
         runCatching {
             context.startActivity(intent)
         }.onFailure {
+            openAppDetailsSettings(context)
+        }
+    }
+
+    fun openOverlaySettingsDirect(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(intent) }
+                .onFailure { openAppDetailsSettings(context) }
+        } else {
             openAppDetailsSettings(context)
         }
     }

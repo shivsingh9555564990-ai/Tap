@@ -27,7 +27,10 @@ import android.widget.TextView
  * - Use 🎙️ Mic, ⏸/▶ Pause/Resume, or ✖ Hard-Kill
  * - Approve/Reject error solutions directly from the Top Bar.
  */
-class OnScreenHudOverlay(private val context: Context) {
+class OnScreenHudOverlay(
+    private val context: Context,
+    private val useApplicationOverlay: Boolean = false
+) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -169,10 +172,20 @@ class OnScreenHudOverlay(private val context: Context) {
         }
         container.visibility = View.VISIBLE
         val safeTopY = resolveStatusBarTopOffsetPx()
+        val overlayType = if (useApplicationOverlay) {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+        } else {
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        }
         val params = windowLayoutParams ?: WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,

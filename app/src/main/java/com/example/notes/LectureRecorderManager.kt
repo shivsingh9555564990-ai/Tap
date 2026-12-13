@@ -16,11 +16,15 @@ data class RecordedLectureAudio(
     val micSource: LectureMicSource
 )
 
+data class LectureStartResult(
+    val started: Boolean,
+    val errorMessage: String = ""
+)
+
 /**
- * Continuous background Classroom / Meeting Audio Recorder.
- * Records AAC M4A (16kHz, 24kbps mono) inside app-scoped filesDir so even 60-minute
- * lectures stay ~10.8 MB (well within Firebase AI inline audio upload limits) and require
- * zero external storage permissions.
+ * Continuous background Classroom / Meeting Audio Recorder with resilient OEM hardware fallbacks.
+ * Tries 44.1kHz AAC -> 16kHz AAC -> 3GP AMR_NB so every real Android device records reliably
+ * even if a specific codec/sample-rate or Bluetooth SCO profile is unsupported.
  */
 class LectureRecorderManager(
     private val context: Context,
@@ -29,77 +33,170 @@ class LectureRecorderManager(
     private var mediaRecorder: MediaRecorder? = null
     private var currentFile: File? = null
     private var startedAtMs: Long = 0L
-    private var activeMicSource: LectureMicSource = LectureMicSource.BAND_MIC
+    private var activeMicSource: LectureMicSource = LectureMicSource.PHONE_MIC
 
     @Volatile
     var isRecording: Boolean = false
         private set
 
+    private data class RecordingProfile(
+        val label: String,
+        val audioSource: Int,
+        val outputFormat: Int,
+        val audioEncoder: Int,
+        val sampleRate: Int,
+        val bitRate: Int,
+        val fileExt: String
+    )
+
     fun startRecording(micSource: LectureMicSource): Boolean {
-        if (isRecording) return true
+        return startRecordingWithDiagnostics(micSource).started
+    }
+
+    fun startRecordingWithDiagnostics(micSource: LectureMicSource): LectureStartResult {
+        if (isRecording) return LectureStartResult(started = true)
         if (!PermissionUtils.isMicrophonePermissionGranted(context)) {
+            val msg = "Microphone permission नहीं मिली है — कृपया RECORD_AUDIO Allow करें।"
             Log.w(TAG, "Cannot start lecture recording: RECORD_AUDIO permission missing")
-            return false
+            return LectureStartResult(started = false, errorMessage = msg)
         }
 
         val dir = File(context.filesDir, "tapmind_recordings").apply { mkdirs() }
-        val outFile = File(dir, "lecture_${System.currentTimeMillis()}.m4a")
-        activeMicSource = micSource
+        val useBandSco = micSource == LectureMicSource.BAND_MIC &&
+            bandManager.state.value.isAuthorizedBandConnected
+        activeMicSource = if (useBandSco) LectureMicSource.BAND_MIC else LectureMicSource.PHONE_MIC
 
-        if (micSource == LectureMicSource.BAND_MIC && bandManager.state.value.isAuthorizedBandConnected) {
-            bandManager.startBandScoMic()
+        if (useBandSco) {
+            runCatching { bandManager.startBandScoMic() }
         } else {
-            bandManager.stopBandScoMic()
+            runCatching { bandManager.stopBandScoMic() }
         }
 
-        val recorder = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                MediaRecorder(context.applicationContext)
-            } else {
-                @Suppress("DEPRECATION")
-                MediaRecorder()
-            }
-        }.getOrNull() ?: return false
+        val primarySource = if (useBandSco) {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        } else {
+            MediaRecorder.AudioSource.MIC
+        }
 
-        return try {
-            val audioSource = if (micSource == LectureMicSource.BAND_MIC &&
-                bandManager.state.value.isAuthorizedBandConnected
-            ) {
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION
-            } else {
-                MediaRecorder.AudioSource.MIC
-            }
-            recorder.setAudioSource(audioSource)
-            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            recorder.setAudioChannels(1)
-            recorder.setAudioSamplingRate(16_000)
-            recorder.setAudioEncodingBitRate(24_000)
-            recorder.setOutputFile(outFile.absolutePath)
-            recorder.prepare()
-            recorder.start()
-
-            mediaRecorder = recorder
-            currentFile = outFile
-            startedAtMs = System.currentTimeMillis()
-            isRecording = true
-            AgentRuntimeState.update {
-                it.copy(
-                    isRecordingLecture = true,
-                    lectureRecordingSeconds = 0,
-                    lectureMicSource = micSource
+        val profiles = buildList {
+            if (useBandSco) {
+                add(
+                    RecordingProfile(
+                        label = "Band SCO 16kHz AAC",
+                        audioSource = primarySource,
+                        outputFormat = MediaRecorder.OutputFormat.MPEG_4,
+                        audioEncoder = MediaRecorder.AudioEncoder.AAC,
+                        sampleRate = 16_000,
+                        bitRate = 32_000,
+                        fileExt = "m4a"
+                    )
                 )
             }
-            true
-        } catch (e: Throwable) {
-            Log.e(TAG, "Failed to start MediaRecorder: ${e.message}")
-            runCatching { recorder.release() }
-            runCatching { outFile.delete() }
-            bandManager.stopBandScoMic()
-            isRecording = false
-            AgentRuntimeState.update { it.copy(isRecordingLecture = false, lectureRecordingSeconds = 0) }
-            false
+            add(
+                RecordingProfile(
+                    label = "Phone MIC 44.1kHz AAC",
+                    audioSource = MediaRecorder.AudioSource.MIC,
+                    outputFormat = MediaRecorder.OutputFormat.MPEG_4,
+                    audioEncoder = MediaRecorder.AudioEncoder.AAC,
+                    sampleRate = 44_100,
+                    bitRate = 64_000,
+                    fileExt = "m4a"
+                )
+            )
+            add(
+                RecordingProfile(
+                    label = "Phone MIC 16kHz AAC",
+                    audioSource = MediaRecorder.AudioSource.MIC,
+                    outputFormat = MediaRecorder.OutputFormat.MPEG_4,
+                    audioEncoder = MediaRecorder.AudioEncoder.AAC,
+                    sampleRate = 16_000,
+                    bitRate = 24_000,
+                    fileExt = "m4a"
+                )
+            )
+            add(
+                RecordingProfile(
+                    label = "Fallback 3GP AMR",
+                    audioSource = MediaRecorder.AudioSource.DEFAULT,
+                    outputFormat = MediaRecorder.OutputFormat.THREE_GPP,
+                    audioEncoder = MediaRecorder.AudioEncoder.AMR_NB,
+                    sampleRate = 8_000,
+                    bitRate = 12_200,
+                    fileExt = "3gp"
+                )
+            )
         }
+
+        var lastErrorMsg = "MediaRecorder start failed"
+        for (profile in profiles) {
+            val outFile = File(dir, "lecture_${System.currentTimeMillis()}.${profile.fileExt}")
+            val recorder = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    MediaRecorder(context.applicationContext)
+                } else {
+                    @Suppress("DEPRECATION")
+                    MediaRecorder()
+                }
+            }.getOrNull()
+
+            if (recorder == null) {
+                lastErrorMsg = "Could not create MediaRecorder instance"
+                continue
+            }
+
+            try {
+                if (profile.audioSource == MediaRecorder.AudioSource.MIC ||
+                    profile.audioSource == MediaRecorder.AudioSource.DEFAULT
+                ) {
+                    runCatching { bandManager.stopBandScoMic() }
+                }
+                recorder.setAudioSource(profile.audioSource)
+                recorder.setOutputFormat(profile.outputFormat)
+                recorder.setAudioEncoder(profile.audioEncoder)
+                if (profile.outputFormat == MediaRecorder.OutputFormat.MPEG_4) {
+                    recorder.setAudioChannels(1)
+                    recorder.setAudioSamplingRate(profile.sampleRate)
+                    recorder.setAudioEncodingBitRate(profile.bitRate)
+                }
+                recorder.setOutputFile(outFile.absolutePath)
+                recorder.prepare()
+                recorder.start()
+
+                mediaRecorder = recorder
+                currentFile = outFile
+                startedAtMs = System.currentTimeMillis()
+                isRecording = true
+                val resolvedSource = if (profile.audioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
+                    LectureMicSource.BAND_MIC
+                } else {
+                    LectureMicSource.PHONE_MIC
+                }
+                activeMicSource = resolvedSource
+                AgentRuntimeState.update {
+                    it.copy(
+                        isRecordingLecture = true,
+                        lectureRecordingSeconds = 0,
+                        lectureMicSource = resolvedSource
+                    )
+                }
+                Log.i(TAG, "Lecture recording started using profile '${profile.label}' -> ${outFile.name}")
+                return LectureStartResult(started = true)
+            } catch (e: Throwable) {
+                lastErrorMsg = "${profile.label}: ${e.message ?: e.javaClass.simpleName}"
+                Log.w(TAG, "Recording profile '${profile.label}' failed: ${e.message}")
+                runCatching { recorder.reset() }
+                runCatching { recorder.release() }
+                runCatching { outFile.delete() }
+            }
+        }
+
+        runCatching { bandManager.stopBandScoMic() }
+        isRecording = false
+        AgentRuntimeState.update { it.copy(isRecordingLecture = false, lectureRecordingSeconds = 0) }
+        return LectureStartResult(
+            started = false,
+            errorMessage = "माइक रिकॉर्डिंग शुरू नहीं हो सकी ($lastErrorMsg)। यदि कोई अन्य ऐप माइक उपयोग कर रहा है तो उसे बंद करके पुनः प्रयास करें।"
+        )
     }
 
     fun getElapsedSeconds(): Int {

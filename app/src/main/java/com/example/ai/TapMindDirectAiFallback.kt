@@ -67,25 +67,29 @@ object TapMindDirectAiFallback {
     }
 
     /**
-     * Returns true when requests should prefer direct HTTPS user-key routing
-     * (either the user explicitly saved an API key in Settings, or Firebase isn't initialized).
+     * Returns true ONLY when the user explicitly selected a Direct API Key mode (My Gemini Key / My Groq Key).
+     * Never silently mixes Firebase Free mode with user API keys!
      */
     fun shouldPreferDirectUserKey(context: Context? = null): Boolean {
         val cfg = AiProviderConfigStore.current()
-        val endpoint = AiProviderConfigStore.resolveEndpoint(cfg)
-        if (endpoint.useGeminiDirectApiKey || endpoint.useGroqLivePipe) {
-            if (endpoint.apiKeys.any { it.isNotBlank() }) return true
-        }
-        return !isFirebaseReady(context)
+        return cfg.mode == AiProviderMode.GEMINI_LIVE_WEBSOCKET ||
+            cfg.mode == AiProviderMode.GROQ_LIVE_PIPE
     }
 
     fun missingSetupGuidanceHindi(): String {
-        return "⚙️ Firebase config इस APK में शामिल नहीं है। ऊपर दायें कोने में Settings (⚙️) खोलें और अपनी Gemini (AIza...) या Groq (gsk_...) API Key सेव करें — फिर तुरंत बिना किसी एरर के AI चलने लगेगा!"
+        return when (AiProviderConfigStore.current().mode) {
+            AiProviderMode.GEMINI_LIVE_WEBSOCKET ->
+                "🔑 My Gemini Key मोड चुना गया है लेकिन कोई Gemini API Key सेव नहीं है। Settings (⚙️) में अपनी Gemini Key (AIza...) डालें या Firebase Free 🔥 मोड चुनें।"
+            AiProviderMode.GROQ_LIVE_PIPE ->
+                "⚡ My Groq Key मोड चुना गया है लेकिन कोई Groq API Key सेव नहीं है। Settings (⚙️) में अपनी Groq Key (gsk_...) डालें या Firebase Free 🔥 मोड चुनें।"
+            AiProviderMode.FIREBASE_FREE ->
+                "🔥 Firebase config इस APK में शामिल नहीं है। ऊपर Settings (⚙️) में 'My Gemini Key 🔑' या 'My Groq Key ⚡' चुनकर अपनी API Key सेव करें — फिर तुरंत चलेगा!"
+        }
     }
 
     /**
-     * Generates a complete text response using the user's saved Gemini API key(s) or Groq API key(s)
-     * with ZERO token limits and optional native Google Search grounding.
+     * Generates a complete text response strictly through the user's selected Direct API Key provider
+     * (ZERO cross-provider mixing and ZERO token limits!).
      */
     suspend fun generateTextWithUserKey(
         systemPrompt: String,
@@ -94,56 +98,40 @@ object TapMindDirectAiFallback {
         temperature: Double = 0.35
     ): Pair<String, String> = withContext(Dispatchers.IO) {
         val cfg = AiProviderConfigStore.current()
-        val activeMode = cfg.mode
-        val geminiKeys = cfg.geminiProfile.orderedKeysForFailover()
-        val groqKeys = cfg.groqProfile.orderedKeysForFailover()
-
-        if (geminiKeys.isEmpty() && groqKeys.isEmpty()) {
-            throw IllegalStateException(missingSetupGuidanceHindi())
-        }
-
-        val tryOrder = if (activeMode == AiProviderMode.GROQ_LIVE_PIPE) {
-            listOf("GROQ", "GEMINI")
-        } else {
-            listOf("GEMINI", "GROQ")
-        }
-
-        var lastError: Throwable? = null
-        for (provider in tryOrder) {
-            try {
-                when (provider) {
-                    "GEMINI" -> if (geminiKeys.isNotEmpty()) {
-                        return@withContext callGeminiDirectText(
-                            keys = geminiKeys,
-                            preferredModel = cfg.geminiProfile.selectedModel,
-                            cachedModels = cfg.geminiProfile.cachedFetchedModels,
-                            systemPrompt = systemPrompt,
-                            userPrompt = userPrompt,
-                            enableGoogleSearch = enableGoogleSearch,
-                            temperature = temperature
-                        )
-                    }
-                    "GROQ" -> if (groqKeys.isNotEmpty()) {
-                        return@withContext callGroqDirectText(
-                            keys = groqKeys,
-                            preferredModel = cfg.groqProfile.selectedModel,
-                            cachedModels = cfg.groqProfile.cachedFetchedModels,
-                            systemPrompt = systemPrompt,
-                            userPrompt = userPrompt,
-                            temperature = temperature
-                        )
-                    }
+        when (cfg.mode) {
+            AiProviderMode.GEMINI_LIVE_WEBSOCKET -> {
+                val geminiKeys = cfg.geminiProfile.orderedKeysForFailover()
+                if (geminiKeys.isEmpty()) {
+                    throw IllegalStateException(missingSetupGuidanceHindi())
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                lastError = t
-                Log.w(TAG, "Direct provider $provider failed: ${t.message}")
+                callGeminiDirectText(
+                    keys = geminiKeys,
+                    preferredModel = cfg.geminiProfile.selectedModel,
+                    cachedModels = cfg.geminiProfile.cachedFetchedModels,
+                    systemPrompt = systemPrompt,
+                    userPrompt = userPrompt,
+                    enableGoogleSearch = enableGoogleSearch,
+                    temperature = temperature
+                )
+            }
+            AiProviderMode.GROQ_LIVE_PIPE -> {
+                val groqKeys = cfg.groqProfile.orderedKeysForFailover()
+                if (groqKeys.isEmpty()) {
+                    throw IllegalStateException(missingSetupGuidanceHindi())
+                }
+                callGroqDirectText(
+                    keys = groqKeys,
+                    preferredModel = cfg.groqProfile.selectedModel,
+                    cachedModels = cfg.groqProfile.cachedFetchedModels,
+                    systemPrompt = systemPrompt,
+                    userPrompt = userPrompt,
+                    temperature = temperature
+                )
+            }
+            AiProviderMode.FIREBASE_FREE -> {
+                throw IllegalStateException(missingSetupGuidanceHindi())
             }
         }
-        throw IllegalStateException(
-            "API Key connection error: ${lastError?.message?.take(180) ?: "Check API key & internet"}"
-        )
     }
 
     /**

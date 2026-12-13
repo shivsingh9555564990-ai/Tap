@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -108,6 +109,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -254,21 +257,35 @@ fun TapMindChatScreen(
     }
 
     var pendingEnableWakeWordAfterMicGrant by remember { mutableStateOf(false) }
+    var pendingStartLectureRecordingAfterMicGrant by remember { mutableStateOf(false) }
+    var pendingConnectLiveModeAfterMicGrant by remember { mutableStateOf<TapMindNavTab?>(null) }
+    var showPermissionsPanelExpanded by remember { mutableStateOf(false) }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         viewModel.refreshPermissions()
-        if (granted && pendingEnableWakeWordAfterMicGrant) {
-            pendingEnableWakeWordAfterMicGrant = false
-            if (!liveState.isHeyMindWakeWordEnabled) {
+        val startWake = pendingEnableWakeWordAfterMicGrant
+        val startLecture = pendingStartLectureRecordingAfterMicGrant
+        val connectLiveTab = pendingConnectLiveModeAfterMicGrant
+        pendingEnableWakeWordAfterMicGrant = false
+        pendingStartLectureRecordingAfterMicGrant = false
+        pendingConnectLiveModeAfterMicGrant = null
+
+        if (granted) {
+            if (startWake && !liveState.isHeyMindWakeWordEnabled) {
                 viewModel.toggleHeyMindWakeWord()
             }
-        } else {
-            pendingEnableWakeWordAfterMicGrant = false
-            if (!granted) {
-                PermissionUtils.openAppDetailsSettings(context)
+            if (startLecture) {
+                viewModel.startLectureRecording()
             }
+            when (connectLiveTab) {
+                TapMindNavTab.NORMAL_AI -> viewModel.connectNormalLiveVoiceSession(startVoiceLoop = true)
+                TapMindNavTab.TASK_AGENT -> viewModel.connectTaskLiveVoiceSession(startVoiceLoop = true)
+                else -> Unit
+            }
+        } else {
+            PermissionUtils.openAppDetailsSettings(context)
         }
     }
 
@@ -446,15 +463,21 @@ fun TapMindChatScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Persistent Bluetooth Smart Band & Zero-Phone-Speaker Status Strip
-            SmartBandStatusStrip(
-                bandState = bandState,
-                liveState = liveState,
-                onOpenBandHub = {
-                    activeTab = TapMindNavTab.BAND_HUB
-                    viewModel.refreshBandState()
-                }
-            )
+            // Show Band Status Strip only when relevant (Band connected, Band Hub tab, or active timer/recording)
+            val showBandStrip = activeTab == TapMindNavTab.BAND_HUB ||
+                bandState.isAuthorizedBandConnected ||
+                liveState.activeTimerRemainingSec > 0 ||
+                liveState.isRecordingLecture
+            if (showBandStrip) {
+                SmartBandStatusStrip(
+                    bandState = bandState,
+                    liveState = liveState,
+                    onOpenBandHub = {
+                        activeTab = TapMindNavTab.BAND_HUB
+                        viewModel.refreshBandState()
+                    }
+                )
+            }
 
             when (activeTab) {
                 TapMindNavTab.BAND_HUB -> {
@@ -514,6 +537,7 @@ fun TapMindChatScreen(
                         onSelectMicSource = { viewModel.selectLectureMicSource(it) },
                         onStartRecording = {
                             if (!permissionStatus.isMicrophoneEnabled) {
+                                pendingStartLectureRecordingAfterMicGrant = true
                                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             } else {
                                 viewModel.startLectureRecording()
@@ -526,78 +550,91 @@ fun TapMindChatScreen(
                 }
 
                 TapMindNavTab.TASK_AGENT, TapMindNavTab.NORMAL_AI -> {
-                    if (activeTab == TapMindNavTab.TASK_AGENT) {
-                        // 1. Live Permission Check & Direct Settings Redirect Banner
-                        AnimatedVisibility(
-                            visible = !permissionStatus.allGranted,
-                            enter = expandVertically() + fadeIn(),
-                            exit = shrinkVertically() + fadeOut()
-                        ) {
-                            PermissionRedirectBanner(
-                                permissionStatus = permissionStatus,
-                                onEnableAccessibility = {
-                                    PermissionUtils.openAccessibilitySettingsDirect(context)
-                                },
-                                onEnableNotifications = {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                    } else {
-                                        PermissionUtils.openNotificationSettingsDirect(context)
-                                    }
-                                },
-                                onEnableMicrophone = {
-                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                },
-                                onEnableDefaultAssistant = {
-                                    val roleIntent = PermissionUtils.createAssistantRoleRequestIntent(context)
-                                    if (roleIntent != null) {
-                                        runCatching { assistantRoleLauncher.launch(roleIntent) }.onFailure {
-                                            PermissionUtils.openDefaultAssistantSettingsDirect(context)
-                                        }
-                                    } else {
-                                        PermissionUtils.openDefaultAssistantSettingsDirect(context)
-                                    }
-                                }
-                            )
-                        }
-                    }
-
-                    // 1b. AI Auto-Intent Routing Strip (Zero Hardcoding — Task vs Normal)
-                    AutoIntentRoutingStrip(
-                        isEnabled = liveState.isAutoIntentRoutingEnabled,
-                        lastDecision = liveState.lastAutoRouteDecision,
-                        onToggle = { viewModel.setAutoIntentRoutingEnabled(!liveState.isAutoIntentRoutingEnabled) }
-                    )
-
-                    // 1c. Voice-First Persistent Gemini Live WebSocket Hero Card (100% Parity in BOTH Normal AI & Task Mode)
-                    if (activeTab == TapMindNavTab.NORMAL_AI) {
-                        NormalLiveVoiceHeroCard(
-                            liveState = liveState,
-                            isLockedByBand = !bandState.isAppUnlockedForBand,
-                            onConnectLiveVoice = {
-                                if (!permissionStatus.isMicrophoneEnabled) {
+                    // Sleek, unobstructed Quick Control Dock (gives 75%+ of the screen to chat!)
+                    TapMindQuickControlDock(
+                        isNormalTab = activeTab == TapMindNavTab.NORMAL_AI,
+                        liveState = liveState,
+                        isLockedByBand = activeTab == TapMindNavTab.NORMAL_AI && !bandState.isAppUnlockedForBand,
+                        missingPermissionsCount = listOf(
+                            !permissionStatus.isAccessibilityEnabled,
+                            !permissionStatus.isMicrophoneEnabled,
+                            !permissionStatus.isNotificationEnabled,
+                            !permissionStatus.isOverlayEnabled
+                        ).count { it },
+                        isPermissionsExpanded = showPermissionsPanelExpanded,
+                        onTogglePermissionsExpanded = { showPermissionsPanelExpanded = !showPermissionsPanelExpanded },
+                        onToggleLiveSession = {
+                            if (activeTab == TapMindNavTab.NORMAL_AI) {
+                                if (liveState.isNormalLiveWsConnected) {
+                                    viewModel.disconnectNormalLiveVoiceSession()
+                                } else if (!permissionStatus.isMicrophoneEnabled) {
+                                    pendingConnectLiveModeAfterMicGrant = TapMindNavTab.NORMAL_AI
                                     micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 } else {
                                     viewModel.connectNormalLiveVoiceSession(startVoiceLoop = true)
                                 }
-                            },
-                            onDisconnectLive = { viewModel.disconnectNormalLiveVoiceSession() }
-                        )
-                    } else if (activeTab == TapMindNavTab.TASK_AGENT) {
-                        TaskLiveVoiceHeroCard(
-                            liveState = liveState,
-                            onConnectLiveTask = {
-                                if (!permissionStatus.isMicrophoneEnabled) {
+                            } else {
+                                if (liveState.isTaskLiveWsConnected) {
+                                    viewModel.disconnectTaskLiveVoiceSession()
+                                } else if (!permissionStatus.isMicrophoneEnabled) {
+                                    pendingConnectLiveModeAfterMicGrant = TapMindNavTab.TASK_AGENT
                                     micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 } else {
                                     viewModel.connectTaskLiveVoiceSession(startVoiceLoop = true)
                                 }
+                            }
+                        },
+                        onToggleHeyRemind = {
+                            if (!permissionStatus.isMicrophoneEnabled) {
+                                pendingEnableWakeWordAfterMicGrant = true
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else {
+                                viewModel.toggleHeyMindWakeWord()
+                            }
+                        },
+                        onToggleAutoDetect = {
+                            viewModel.setAutoIntentRoutingEnabled(!liveState.isAutoIntentRoutingEnabled)
+                        }
+                    )
+
+                    // Collapsible Permission Setup Card (expands cleanly only when user taps Setup)
+                    AnimatedVisibility(
+                        visible = showPermissionsPanelExpanded && !permissionStatus.allGranted,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
+                        PermissionRedirectBanner(
+                            permissionStatus = permissionStatus,
+                            onEnableAccessibility = {
+                                PermissionUtils.openAccessibilitySettingsDirect(context)
                             },
-                            onDisconnectLiveTask = { viewModel.disconnectTaskLiveVoiceSession() }
+                            onEnableOverlay = {
+                                PermissionUtils.openOverlaySettingsDirect(context)
+                            },
+                            onEnableNotifications = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    PermissionUtils.openNotificationSettingsDirect(context)
+                                }
+                            },
+                            onEnableMicrophone = {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            },
+                            onEnableDefaultAssistant = {
+                                val roleIntent = PermissionUtils.createAssistantRoleRequestIntent(context)
+                                if (roleIntent != null) {
+                                    runCatching { assistantRoleLauncher.launch(roleIntent) }.onFailure {
+                                        PermissionUtils.openDefaultAssistantSettingsDirect(context)
+                                    }
+                                } else {
+                                    PermissionUtils.openDefaultAssistantSettingsDirect(context)
+                                }
+                            }
                         )
                     }
 
-                    // 1c-2. Real-Time Live Google Search Status Pill (Active in BOTH Normal AI & Task Mode)
+                    // Real-Time Live Google Search Status Pill (visible only while actively searching web)
                     AnimatedVisibility(
                         visible = liveState.liveGoogleSearchStatus.isNotBlank(),
                         enter = expandVertically() + fadeIn(),
@@ -605,20 +642,6 @@ fun TapMindChatScreen(
                     ) {
                         LiveGoogleSearchStatusBanner(statusText = liveState.liveGoogleSearchStatus)
                     }
-
-                    // 1d. "Hey TapMind" Hands-Free Wake Word Control Strip
-                    HeyMindWakeWordStrip(
-                        isEnabled = liveState.isHeyMindWakeWordEnabled,
-                        isActivelyListening = liveState.isWakeWordListening,
-                        onToggle = {
-                            if (!permissionStatus.isMicrophoneEnabled) {
-                                pendingEnableWakeWordAfterMicGrant = true
-                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            } else {
-                                viewModel.toggleHeyMindWakeWord()
-                            }
-                        }
-                    )
 
                     // 1e. Band Hardware Lock Banner in Normal AI Mode when Hardware Lock is explicitly ON & Band disconnected
                     AnimatedVisibility(
@@ -862,7 +885,8 @@ private fun TapMindTopHeader(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -876,12 +900,12 @@ private fun TapMindTopHeader(
                     contentDescription = "TapMind Agent Avatar",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(36.dp)
                         .clip(CircleShape)
                         .border(1.5.dp, TapMindCyan, CircleShape)
                 )
 
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -889,6 +913,7 @@ private fun TapMindTopHeader(
                         Text(
                             text = stringResource(R.string.app_name),
                             style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             softWrap = false,
@@ -935,38 +960,19 @@ private fun TapMindTopHeader(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                horizontalArrangement = Arrangement.spacedBy(0.dp)
             ) {
-                // + New Chat button (creates a separate fresh chat without losing previous chats!)
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(onClick = onNewChat)
-                        .testTag("new_chat_button"),
-                    color = TapMindCyan.copy(alpha = 0.16f),
-                    border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.6f))
+                IconButton(
+                    onClick = onNewChat,
+                    modifier = Modifier.testTag("new_chat_button")
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.AddComment,
-                            contentDescription = "New Chat",
-                            tint = TapMindCyan,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "New Chat",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TapMindCyan,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Default.AddComment,
+                        contentDescription = "New Chat",
+                        tint = TapMindCyan
+                    )
                 }
 
-                // Saved Chat Sessions switcher button
                 IconButton(
                     onClick = onOpenChatSessions,
                     modifier = Modifier.testTag("open_chat_sessions_button")
@@ -1001,6 +1007,215 @@ private fun TapMindTopHeader(
                         },
                         contentDescription = if (liveState.isVoiceMuted) "Unmute Voice" else "Mute Voice",
                         tint = if (liveState.isVoiceMuted) TapMindWarningAmber else TapMindCyan
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TapMindQuickControlDock(
+    isNormalTab: Boolean,
+    liveState: AgentLiveState,
+    isLockedByBand: Boolean,
+    missingPermissionsCount: Int,
+    isPermissionsExpanded: Boolean,
+    onTogglePermissionsExpanded: () -> Unit,
+    onToggleLiveSession: () -> Unit,
+    onToggleHeyRemind: () -> Unit,
+    onToggleAutoDetect: () -> Unit
+) {
+    val isLiveConnected = if (isNormalTab) liveState.isNormalLiveWsConnected else liveState.isTaskLiveWsConnected
+    val isLiveConnecting = if (isNormalTab) liveState.isNormalLiveWsConnecting else liveState.isTaskLiveWsConnecting
+    val liveModel = if (isNormalTab) liveState.normalLiveWsModel else liveState.taskLiveWsModel
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // 1. Compact Primary Live Voice / Tunnel Pill Button
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(enabled = !isLockedByBand && !isLiveConnecting, onClick = onToggleLiveSession)
+                    .testTag(if (isNormalTab) "normal_live_voice_button" else "task_live_ws_button"),
+                color = when {
+                    isLiveConnected -> TapMindErrorRose.copy(alpha = 0.18f)
+                    isLiveConnecting -> TapMindIndigo.copy(alpha = 0.2f)
+                    else -> TapMindCyan.copy(alpha = 0.16f)
+                },
+                border = BorderStroke(
+                    1.dp,
+                    when {
+                        isLiveConnected -> TapMindErrorRose.copy(alpha = 0.7f)
+                        isLiveConnecting -> TapMindIndigo
+                        else -> TapMindCyan.copy(alpha = 0.7f)
+                    }
+                ),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (isLiveConnecting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = TapMindCyan
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (isLiveConnected) Icons.Default.Stop else Icons.Default.Mic,
+                            contentDescription = "Live Voice Session",
+                            tint = if (isLiveConnected) TapMindErrorRose else TapMindCyan,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                    Text(
+                        text = when {
+                            isLiveConnecting -> "Connecting..."
+                            isLiveConnected && isNormalTab -> "Live Voice ON • Stop"
+                            isLiveConnected -> "Task Live ON • Stop"
+                            isNormalTab -> "Live Voice"
+                            else -> "Task Live ⚡"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isLiveConnected) TapMindErrorRose else TapMindCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // 2. Compact "Hey Remind" Background Wake Word Pill
+            val wakeOn = liveState.isHeyMindWakeWordEnabled
+            Surface(
+                modifier = Modifier
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onToggleHeyRemind)
+                    .testTag("hey_mind_wake_word_strip"),
+                color = if (wakeOn) TapMindSuccessGreen.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(
+                    1.dp,
+                    if (wakeOn) TapMindSuccessGreen.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                ),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.RecordVoiceOver,
+                        contentDescription = "Hey Remind Wake Word",
+                        tint = if (wakeOn) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = if (wakeOn) "Remind ON" else "Remind",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (wakeOn) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            // 3. Compact AI Auto-Detect Pill
+            val autoOn = liveState.isAutoIntentRoutingEnabled
+            Surface(
+                modifier = Modifier
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onToggleAutoDetect)
+                    .testTag("auto_intent_routing_strip"),
+                color = if (autoOn) TapMindIndigo.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(
+                    1.dp,
+                    if (autoOn) TapMindCyan.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                ),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (autoOn) "Auto ON" else "Manual",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (autoOn) TapMindCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        // Ultra-slim status line only when Live is connected or permissions are missing
+        if (isLiveConnected && liveModel.isNotBlank()) {
+            Text(
+                text = if (isNormalTab) {
+                    "⚡ $liveModel • Hands-free mic auto-opens after AI speaks"
+                } else {
+                    "⚡ Single Tunnel: $liveModel • Ready for tasks"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = TapMindSuccessGreen,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        }
+
+        if (missingPermissionsCount > 0) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onTogglePermissionsExpanded)
+                    .testTag("toggle_permissions_setup_chip"),
+                color = TapMindWarningAmber.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, TapMindWarningAmber.copy(alpha = 0.45f)),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "⚙️ $missingPermissionsCount setup permission${if (missingPermissionsCount > 1) "s" else ""} recommended (Top HUD / Mic / Touch)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TapMindWarningAmber,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = if (isPermissionsExpanded) "Hide ▲" else "Setup ▼",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TapMindCyan,
+                        fontWeight = FontWeight.Bold
                     )
                 }
             }
@@ -1178,92 +1393,10 @@ private fun ChatSessionsHistorySheet(
 }
 
 @Composable
-private fun HeyMindWakeWordStrip(
-    isEnabled: Boolean,
-    isActivelyListening: Boolean,
-    onToggle: () -> Unit
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onToggle)
-            .testTag("hey_mind_wake_word_toggle"),
-        color = if (isEnabled) {
-            TapMindSuccessGreen.copy(alpha = 0.14f)
-        } else {
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-        },
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (isEnabled) TapMindSuccessGreen else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-        )
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.RecordVoiceOver,
-                    contentDescription = "Hey Mind Wake Word",
-                    tint = if (isEnabled) TapMindSuccessGreen else TapMindCyan,
-                    modifier = Modifier.size(20.dp)
-                )
-                Column {
-                    Text(
-                        text = if (isEnabled) {
-                            if (isActivelyListening) "\"Hey Mind\" Listening 🎙️" else "\"Hey Mind\" Wake Word ON"
-                        } else {
-                            "\"Hey Mind\" Hands-Free Wake Word"
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = if (isEnabled) {
-                            "बोलें \"Hey Mind\" या \"Hey Mind Chrome open karo\""
-                        } else {
-                            "Tap to enable hands-free wakeup by saying \"Hey Mind\""
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            Surface(
-                color = if (isEnabled) TapMindSuccessGreen else MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(10.dp),
-                border = if (isEnabled) null else BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.6f))
-            ) {
-                Text(
-                    text = if (isEnabled) "ON" else "OFF",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = if (isEnabled) Color(0xFF080D1A) else TapMindCyan,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun PermissionRedirectBanner(
     permissionStatus: PermissionStatusReport,
     onEnableAccessibility: () -> Unit,
+    onEnableOverlay: () -> Unit,
     onEnableNotifications: () -> Unit,
     onEnableMicrophone: () -> Unit,
     onEnableDefaultAssistant: () -> Unit
@@ -1271,19 +1404,19 @@ private fun PermissionRedirectBanner(
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .padding(horizontal = 12.dp, vertical = 4.dp)
             .testTag("permission_redirect_banner"),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceVariant
         ),
         border = BorderStroke(1.dp, TapMindWarningAmber.copy(alpha = 0.6f)),
-        shape = RoundedCornerShape(16.dp)
+        shape = RoundedCornerShape(14.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1300,6 +1433,40 @@ private fun PermissionRedirectBanner(
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface
                 )
+            }
+
+            if (!permissionStatus.isOverlayEnabled) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Top HUD Bar Overlay (\"Hey Remind\")",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Pops up Top HUD + Mic over any screen even when app is closed",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Button(
+                        onClick = onEnableOverlay,
+                        modifier = Modifier.testTag("enable_overlay_button"),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = TapMindCyan,
+                            contentColor = Color(0xFF080D1A)
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Allow HUD", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
             }
 
             if (!permissionStatus.isAccessibilityEnabled) {
@@ -1483,137 +1650,6 @@ private fun PermissionRedirectBanner(
                             style = MaterialTheme.typography.labelLarge
                         )
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LiveExecutionBanner(
-    liveState: AgentLiveState,
-    onSpeakNow: () -> Unit,
-    onPauseResume: () -> Unit,
-    onStop: () -> Unit
-) {
-    val isPaused = liveState.status == AgentRunStatus.PAUSED
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp)
-            .testTag("live_execution_banner"),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-        ),
-        border = BorderStroke(
-            1.dp,
-            when {
-                liveState.isListeningVoice -> TapMindSuccessGreen
-                isPaused -> TapMindWarningAmber
-                else -> TapMindCyan
-            }
-        ),
-        shape = RoundedCornerShape(14.dp)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Surface(
-                        color = when {
-                            liveState.isListeningVoice -> TapMindSuccessGreen
-                            isPaused -> TapMindWarningAmber
-                            else -> TapMindCyan
-                        },
-                        shape = RoundedCornerShape(6.dp)
-                    ) {
-                        Text(
-                            text = liveState.activeActionBadge,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF080D1A),
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
-                    Text(
-                        text = when {
-                            liveState.isListeningVoice -> "🎙️ माइक चालू है — अभी बोलिए"
-                            liveState.isSpeaking -> "🔊 बोल रहा है (Devanagari Male Voice)"
-                            isPaused -> "Bot Paused in Notification"
-                            else -> "Bot Running in Notification"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = liveState.liveStatusLine,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                FilledIconButton(
-                    onClick = onSpeakNow,
-                    modifier = Modifier
-                        .size(38.dp)
-                        .testTag("banner_speak_now_button"),
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    )
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Mic,
-                        contentDescription = "Speak to Agent Now",
-                        tint = TapMindCyan
-                    )
-                }
-
-                FilledIconButton(
-                    onClick = onPauseResume,
-                    modifier = Modifier
-                        .size(38.dp)
-                        .testTag("pause_resume_button"),
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    )
-                ) {
-                    Icon(
-                        imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                        contentDescription = if (isPaused) "Resume Agent" else "Pause Agent",
-                        tint = if (isPaused) TapMindSuccessGreen else TapMindWarningAmber
-                    )
-                }
-
-                FilledIconButton(
-                    onClick = onStop,
-                    modifier = Modifier
-                        .size(38.dp)
-                        .testTag("stop_agent_button"),
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    )
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Stop,
-                        contentDescription = "Stop Agent",
-                        tint = TapMindErrorRose
-                    )
                 }
             }
         }
@@ -2189,6 +2225,15 @@ private fun TapMindChatInputBar(
     onStopAiClick: () -> Unit = {},
     onMicClick: () -> Unit
 ) {
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    fun dispatchSendAndDismissKeyboard() {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        onSendClick()
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 4.dp,
@@ -2233,7 +2278,7 @@ private fun TapMindChatInputBar(
                         text = when {
                             isLockedByBand -> "🔒 Connect M3 Smart Band to unlock Normal AI..."
                             isListeningVoice -> "🎙️ सुन रहा हूँ... बोलिए"
-                            isNormalMode -> "Type message (Secondary) • Live Voice WS above…"
+                            isNormalMode -> "Message TapMind or tap Live Voice..."
                             else -> stringResource(R.string.chat_input_placeholder)
                         },
                         style = MaterialTheme.typography.bodyMedium,
@@ -2248,7 +2293,7 @@ private fun TapMindChatInputBar(
                 keyboardActions = KeyboardActions(
                     onSend = {
                         if (inputText.isNotBlank() && !isLockedByBand && !isAiRunning) {
-                            onSendClick()
+                            dispatchSendAndDismissKeyboard()
                         }
                     }
                 ),
@@ -2265,7 +2310,7 @@ private fun TapMindChatInputBar(
                     if (isAiRunning) {
                         onStopAiClick()
                     } else {
-                        onSendClick()
+                        dispatchSendAndDismissKeyboard()
                     }
                 },
                 enabled = isAiRunning || (inputText.isNotBlank() && !isLockedByBand),
@@ -2298,341 +2343,6 @@ private fun TapMindChatInputBar(
                         imageVector = Icons.AutoMirrored.Filled.Send,
                         contentDescription = stringResource(R.string.action_send_start)
                     )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AutoIntentRoutingStrip(
-    isEnabled: Boolean,
-    lastDecision: String,
-    onToggle: () -> Unit
-) {
-    val accent = if (isEnabled) TapMindCyan else MaterialTheme.colorScheme.onSurfaceVariant
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onToggle)
-            .testTag("auto_intent_routing_strip"),
-        color = if (isEnabled) TapMindIndigo.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (isEnabled) {
-                        "🤖 AI Auto-Detect Mode: ON (Task vs Normal)"
-                    } else {
-                        "🤖 AI Auto-Detect Mode: OFF (Manual Tab)"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = accent,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (lastDecision.isNotBlank() && isEnabled) {
-                    Text(
-                        text = lastDecision,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = if (isEnabled) TapMindCyan.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant
-            ) {
-                Text(
-                    text = if (isEnabled) "AUTO ON" else "MANUAL",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = accent,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun NormalLiveVoiceHeroCard(
-    liveState: AgentLiveState,
-    isLockedByBand: Boolean,
-    onConnectLiveVoice: () -> Unit,
-    onDisconnectLive: () -> Unit
-) {
-    val isConnected = liveState.isNormalLiveWsConnected
-    val isConnecting = liveState.isNormalLiveWsConnecting
-    val borderColor = when {
-        isConnected -> TapMindSuccessGreen.copy(alpha = 0.65f)
-        isConnecting -> TapMindWarningAmber.copy(alpha = 0.65f)
-        else -> TapMindCyan.copy(alpha = 0.55f)
-    }
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-            .testTag("normal_live_voice_hero_card"),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isConnected) {
-                TapMindSuccessGreen.copy(alpha = 0.11f)
-            } else {
-                TapMindCyan.copy(alpha = 0.09f)
-            }
-        ),
-        border = BorderStroke(1.2.dp, borderColor)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.RecordVoiceOver,
-                        contentDescription = "Gemini Live Voice WebSocket",
-                        tint = if (isConnected) TapMindSuccessGreen else TapMindCyan,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Column {
-                        Text(
-                            text = when {
-                                isConnected -> "⚡ Gemini Live Voice Connected"
-                                isConnecting -> "⚡ Connecting Live WebSocket..."
-                                else -> "🎙️ Voice-First Normal AI (Live WS)"
-                            },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = when {
-                                isConnected -> buildString {
-                                    append(liveState.normalLiveWsModel.ifBlank { "gemini-4-live" })
-                                    if (liveState.normalLiveWsLatencyMs > 0) append(" • ${liveState.normalLiveWsLatencyMs}ms")
-                                    append(" • Live Search • Stays Open")
-                                }
-                                else -> "Connect once for continuous hands-free voice + Live Google Search & Memory"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (isConnected) {
-                    Button(
-                        onClick = onDisconnectLive,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("disconnect_normal_live_ws_button"),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = TapMindErrorRose,
-                            contentColor = Color.White
-                        ),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Stop,
-                            contentDescription = "Disconnect Live Session",
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Disconnect Live Session",
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                } else {
-                    Button(
-                        onClick = onConnectLiveVoice,
-                        enabled = !isConnecting && !isLockedByBand,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("connect_normal_live_ws_button"),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = TapMindCyan,
-                            contentColor = Color(0xFF080D1A)
-                        ),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Mic,
-                            contentDescription = "Start Live Voice",
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isConnecting) "Connecting..." else "Start Live Voice (Connect Once)",
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TaskLiveVoiceHeroCard(
-    liveState: AgentLiveState,
-    onConnectLiveTask: () -> Unit,
-    onDisconnectLiveTask: () -> Unit
-) {
-    val isConnected = liveState.isTaskLiveWsConnected
-    val isConnecting = liveState.isTaskLiveWsConnecting
-    val borderColor = when {
-        isConnected -> TapMindSuccessGreen.copy(alpha = 0.65f)
-        isConnecting -> TapMindWarningAmber.copy(alpha = 0.65f)
-        else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-    }
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-            .testTag("task_live_voice_hero_card"),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isConnected) {
-                TapMindSuccessGreen.copy(alpha = 0.11f)
-            } else {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.09f)
-            }
-        ),
-        border = BorderStroke(1.2.dp, borderColor)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AutoAwesome,
-                        contentDescription = "Task Mode Gemini Live WebSocket",
-                        tint = if (isConnected) TapMindSuccessGreen else MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Column {
-                        Text(
-                            text = when {
-                                isConnected -> "⚡ Task Live WebSocket Connected"
-                                isConnecting -> "⚡ Connecting Task Live WS..."
-                                else -> "🎙️ Persistent Task Mode (Gemini Live WS)"
-                            },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = when {
-                                isConnected -> buildString {
-                                    append(liveState.taskLiveWsModel.ifBlank { "gemini-4-live" })
-                                    if (liveState.taskLiveWsLatencyMs > 0) append(" • ${liveState.taskLiveWsLatencyMs}ms")
-                                    append(" • 🌐 Live Search • Stays Open Across Tasks")
-                                }
-                                else -> "Connect once — runs unlimited phone tasks + Live Google Search in 1 open session"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (isConnected) {
-                    Button(
-                        onClick = onDisconnectLiveTask,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("disconnect_task_live_ws_button"),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = TapMindErrorRose,
-                            contentColor = Color.White
-                        ),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Stop,
-                            contentDescription = "Disconnect Task Live Session",
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Disconnect Task Live Session",
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                } else {
-                    Button(
-                        onClick = onConnectLiveTask,
-                        enabled = !isConnecting,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("connect_task_live_ws_button"),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        ),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Mic,
-                            contentDescription = "Start Live Task Session",
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isConnecting) "Connecting..." else "Start Live Task Session (Connect Once)",
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
                 }
             }
         }

@@ -166,7 +166,10 @@ class GeminiLiveWebSocketEngine(
             throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
         }
         val startMs = System.currentTimeMillis()
-        val preferredFree = modelName.takeIf { GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
+        val preferredFree = modelName.takeIf {
+            GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) &&
+                GeminiDirectKeyLiveEngine.isBidiOnlyModel(it)
+        }
         val candidates = buildList {
             if (preferredFree != null) add(preferredFree)
             add(PRIMARY_LIVE_MODEL)

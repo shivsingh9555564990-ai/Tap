@@ -297,21 +297,34 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun aiProviderConfigStore_exposesStrictlyTwoLivePipeModesOnly() {
+    fun aiProviderConfigStore_exposesStrictlyThreeIsolatedRoots() {
         assertEquals(
-            listOf(AiProviderMode.GEMINI_LIVE_WEBSOCKET, AiProviderMode.GROQ_LIVE_PIPE),
+            listOf(
+                AiProviderMode.FIREBASE_FREE,
+                AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+                AiProviderMode.GROQ_LIVE_PIPE
+            ),
             AiProviderMode.entries
         )
 
-        val geminiFreeEp = AiProviderConfigStore.resolveEndpoint(
-            AiProviderConfig(mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET)
+        val firebaseAutoEp = AiProviderConfigStore.resolveEndpoint(
+            AiProviderConfig(mode = AiProviderMode.FIREBASE_FREE)
         )
-        assertTrue(geminiFreeEp.useGeminiLiveWebSocket)
-        assertTrue(geminiFreeEp.useFirebaseFreeTier)
-        assertFalse(geminiFreeEp.useGeminiDirectApiKey)
-        assertFalse(geminiFreeEp.useGroqLivePipe)
+        assertTrue(firebaseAutoEp.useGeminiLiveWebSocket)
+        assertTrue(firebaseAutoEp.useFirebaseFreeTier)
+        assertFalse(firebaseAutoEp.useGeminiDirectApiKey)
+        assertFalse(firebaseAutoEp.useGroqLivePipe)
 
-        val geminiDirectEp = AiProviderConfigStore.resolveEndpoint(
+        val firebaseStdEp = AiProviderConfigStore.resolveEndpoint(
+            AiProviderConfig(
+                mode = AiProviderMode.FIREBASE_FREE,
+                firebaseProfile = com.example.ai.ProviderProfileConfig(selectedModel = "gemini-2.5-flash")
+            )
+        )
+        assertTrue(firebaseStdEp.useFirebaseFreeTier)
+        assertFalse(firebaseStdEp.useGeminiLiveWebSocket)
+
+        val geminiLiveKeyEp = AiProviderConfigStore.resolveEndpoint(
             AiProviderConfig(
                 mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
                 geminiProfile = com.example.ai.ProviderProfileConfig(
@@ -321,11 +334,25 @@ class ExampleUnitTest {
                 )
             )
         )
-        assertTrue(geminiDirectEp.useGeminiDirectApiKey)
-        assertFalse(geminiDirectEp.useFirebaseFreeTier)
-        assertEquals("AQ.test_express_key", geminiDirectEp.apiKey)
-        assertEquals(AiProviderConfig.GEMINI_GL_BASE_URL, geminiDirectEp.baseUrl)
-        assertEquals("gemini-4-live", geminiDirectEp.selectedModel)
+        assertTrue(geminiLiveKeyEp.useGeminiDirectApiKey)
+        assertTrue(geminiLiveKeyEp.useGeminiLiveWebSocket)
+        assertFalse(geminiLiveKeyEp.useFirebaseFreeTier)
+        assertEquals("AQ.test_express_key", geminiLiveKeyEp.apiKey)
+        assertEquals(AiProviderConfig.GEMINI_GL_BASE_URL, geminiLiveKeyEp.baseUrl)
+        assertEquals("gemini-4-live", geminiLiveKeyEp.selectedModel)
+
+        val geminiProKeyEp = AiProviderConfigStore.resolveEndpoint(
+            AiProviderConfig(
+                mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+                geminiProfile = com.example.ai.ProviderProfileConfig(
+                    apiKeys = listOf("AIza_pro_key"),
+                    selectedKeyIndex = 0,
+                    selectedModel = "gemini-2.5-pro"
+                )
+            )
+        )
+        assertTrue(geminiProKeyEp.useGeminiDirectApiKey)
+        assertFalse(geminiProKeyEp.useGeminiLiveWebSocket)
 
         val groqEp = AiProviderConfigStore.resolveEndpoint(
             AiProviderConfig(
@@ -338,6 +365,7 @@ class ExampleUnitTest {
         )
         assertFalse(groqEp.useGeminiLiveWebSocket)
         assertFalse(groqEp.useFirebaseFreeTier)
+        assertFalse(groqEp.useGeminiDirectApiKey)
         assertTrue(groqEp.useGroqLivePipe)
         assertEquals(AiProviderConfig.GROQ_BASE_URL, groqEp.baseUrl)
         assertEquals("llama-3.3-70b-versatile", groqEp.selectedModel)
@@ -439,7 +467,7 @@ class ExampleUnitTest {
     @Test
     fun geminiLiveWebSocket_resolvesModeAndParsesToolBatchesStoppingAfterScroll() {
         val liveEp = AiProviderConfigStore.resolveEndpoint(
-            AiProviderConfig(mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET)
+            AiProviderConfig(mode = AiProviderMode.FIREBASE_FREE)
         )
         assertTrue(liveEp.useGeminiLiveWebSocket)
         assertTrue(liveEp.useFirebaseFreeTier)
@@ -801,23 +829,33 @@ class ExampleUnitTest {
         )
         val rankedGemini = com.example.ai.GeminiDirectKeyLiveEngine.rankDiscoveredGeminiModels(parsedGeminiModels)
         assertTrue(rankedGemini.contains("gemini-2.5-flash"))
+        assertTrue(rankedGemini.contains("gemini-2.5-pro"))
         assertTrue(rankedGemini.contains("gemini-3.1-flash-live-preview"))
         assertTrue(rankedGemini.contains("gemini-4-live"))
         assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel("gemini-4-live"))
         assertFalse(rankedGemini.contains("gemini-4-live-translate"))
-        assertFalse(rankedGemini.contains("gemini-2.5-pro"))
         assertFalse(rankedGemini.contains("gemini-2.5-flash-image"))
         assertFalse(rankedGemini.contains("gemini-2.5-flash-preview-tts"))
         assertFalse(rankedGemini.contains("text-embedding-004"))
 
-        // Strict Free-Tier filter & config sanitizer remove paid Gemini models and stale non-existent Groq IDs
+        // User's own Gemini Key supports Pro/Reasoning models while Firebase Free Profile keeps free-tier safety filter
         assertFalse(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-3-pro-preview"))
         assertFalse(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-4-argon"))
+        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel("gemini-2.5-pro"))
         assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-2.5-flash-lite"))
         assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-2.5-flash-native-audio-preview-12-2025"))
-        val sanitized = AiProviderConfigStore.sanitizeConfig(original)
-        assertEquals("", sanitized.geminiProfile.selectedModel)
-        assertEquals(listOf("gemini-2.5-flash"), sanitized.geminiProfile.cachedFetchedModels)
+
+        val withProFirebase = original.copy(
+            firebaseProfile = com.example.ai.ProviderProfileConfig(
+                selectedModel = "gemini-2.5-pro",
+                cachedFetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro")
+            )
+        )
+        val sanitized = AiProviderConfigStore.sanitizeConfig(withProFirebase)
+        assertEquals("", sanitized.firebaseProfile.selectedModel)
+        assertEquals(listOf("gemini-2.5-flash"), sanitized.firebaseProfile.cachedFetchedModels)
+        assertEquals("gemini-2.5-pro", sanitized.geminiProfile.selectedModel)
+        assertEquals(listOf("gemini-2.5-flash", "gemini-2.5-pro"), sanitized.geminiProfile.cachedFetchedModels)
         assertEquals("", sanitized.groqProfile.selectedModel)
         assertEquals(listOf("openai/gpt-oss-20b"), sanitized.groqProfile.cachedFetchedModels)
 
@@ -830,7 +868,10 @@ class ExampleUnitTest {
             ]}""",
             vertexPublisherParsed
         )
-        assertEquals(listOf("gemini-2.5-flash", "gemini-3.8-flash"), vertexPublisherParsed)
+        assertEquals(
+            listOf("gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.5-pro"),
+            vertexPublisherParsed
+        )
     }
 
     @Test
@@ -1348,5 +1389,34 @@ class ExampleUnitTest {
 
         // 3. Hardcoded max 12 words cap is removed from LivePipeProtocol
         assertFalse(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("max 12 words"))
+    }
+
+    @Test
+    fun heyRemindWakeWordAndVoiceNoiseFilter_workAccurately() {
+        val r1 = TapMindVoiceController.detectHeyMindWakeWord("Hey Remind")
+        assertTrue(r1.detected)
+        assertEquals("", r1.inlineCommand)
+
+        val r2 = TapMindVoiceController.detectHeyMindWakeWord("Hey Remind Chrome open karo")
+        assertTrue(r2.detected)
+        assertEquals("Chrome open karo", r2.inlineCommand)
+
+        val r3 = TapMindVoiceController.detectHeyMindWakeWord("हे रिमाइंड, यूट्यूब चलाओ")
+        assertTrue(r3.detected)
+        assertEquals("यूट्यूब चलाओ", r3.inlineCommand)
+
+        // Noise / filler utterances are rejected cleanly
+        assertFalse(TapMindVoiceController.isValidVoiceUtterance(""))
+        assertFalse(TapMindVoiceController.isValidVoiceUtterance("   "))
+        assertFalse(TapMindVoiceController.isValidVoiceUtterance("hmm"))
+        assertFalse(TapMindVoiceController.isValidVoiceUtterance("uh"))
+        assertFalse(TapMindVoiceController.isValidVoiceUtterance("हम्म"))
+        assertFalse(TapMindVoiceController.isValidVoiceUtterance("j"))
+        assertFalse(TapMindVoiceController.isValidVoiceUtterance("..."))
+
+        // Meaningful short and normal utterances are accepted cleanly
+        assertTrue(TapMindVoiceController.isValidVoiceUtterance("हाँ"))
+        assertTrue(TapMindVoiceController.isValidVoiceUtterance("ok"))
+        assertTrue(TapMindVoiceController.isValidVoiceUtterance("Open Chrome and search weather"))
     }
 }
