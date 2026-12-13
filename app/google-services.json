@@ -1,0 +1,124 @@
+{
+  "project_info": {
+    "project_number": "220740474762",
+    "project_id": "gen-lang-client-0106376378",
+    "storage_bucket": "gen-lang-client-0106376378.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:220740474762:android:67e21019b4e19369979a73",
+        "android_client_info": {
+          "package_name": "com.ai.assistance.operit"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBVqv-H4bxj_VtzAcfhQvahKSPrbbnI66U"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:220740474762:android:ab96d6d6e3110af2979a73",
+        "android_client_info": {
+          "package_name": "com.aistudio.tapmind.awikvj"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBVqv-H4bxj_VtzAcfhQvahKSPrbbnI66U"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:220740474762:android:fa8291b809fc8c3a979a73",
+        "android_client_info": {
+          "package_name": "com.aistudio.tapmind.ogluoq"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBVqv-H4bxj_VtzAcfhQvahKSPrbbnI66U"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:220740474762:android:84e3c7bbc8ea9508979a73",
+        "android_client_info": {
+          "package_name": "com.aistudio.tapmind.tuuars"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBVqv-H4bxj_VtzAcfhQvahKSPrbbnI66U"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:220740474762:android:d7649214c29b931f979a73",
+        "android_client_info": {
+          "package_name": "com.aistudio.tapmind.vqxkpm"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBVqv-H4bxj_VtzAcfhQvahKSPrbbnI66U"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:220740474762:android:12f777f89445b8aa979a73",
+        "android_client_info": {
+          "package_name": "com.aistudio.tapmind.zjtbgv"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBVqv-H4bxj_VtzAcfhQvahKSPrbbnI66U"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
