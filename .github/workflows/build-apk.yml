@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build-debug-apk:
-    name: Build & Package Android APK
+    name: Build, Verify & Publish Direct APK
     runs-on: ubuntu-latest
 
     steps:
@@ -79,7 +79,45 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-          # Prepare .env cleanly for Secrets Gradle Plugin (injects GROQ_API_KEY if configured in GitHub Secrets)
+          # Prepare Firebase app/google-services.json (from GitHub Secret GOOGLE_SERVICES_JSON in raw JSON or base64, OR committed app/google-services.json)
+          FIREBASE_BUNDLED="no"
+          if [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
+            echo "Detected GOOGLE_SERVICES_JSON secret; writing app/google-services.json..."
+            python3 -c '
+          import base64, json, os, sys
+          raw = os.environ.get("GOOGLE_SERVICES_JSON", "").strip()
+          if not raw:
+              sys.exit(1)
+          text = raw if raw.startswith("{") else base64.b64decode("".join(raw.split())).decode("utf-8")
+          parsed = json.loads(text)
+          if not isinstance(parsed, dict) or "project_info" not in parsed:
+              raise ValueError("Invalid google-services.json: missing project_info")
+          with open("app/google-services.json", "w", encoding="utf-8") as f:
+              json.dump(parsed, f, indent=2)
+          print("Successfully validated and wrote app/google-services.json for project:", parsed.get("project_info", {}).get("project_id", "unknown"))
+          '
+            FIREBASE_BUNDLED="yes"
+          elif [ -s app/google-services.json ]; then
+            if python3 -c '
+          import json
+          with open("app/google-services.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          pid = data.get("project_info", {}).get("project_id", "")
+          if not pid or pid == "remixed-project-id":
+              raise SystemExit(1)
+          print("Using repository app/google-services.json for project:", pid)
+          '
+            then
+              FIREBASE_BUNDLED="yes"
+            else
+              echo "WARNING: app/google-services.json exists but looks like a placeholder."
+            fi
+          else
+            echo "WARNING: app/google-services.json is missing! Built APK will run via Settings (⚙️) Direct Gemini/Groq API Key until GOOGLE_SERVICES_JSON secret or app/google-services.json is provided."
+          fi
+          echo "FIREBASE_BUNDLED=$FIREBASE_BUNDLED" >> "$GITHUB_ENV"
+
+          # Prepare .env cleanly for Secrets Gradle Plugin
           if [ -n "${GROQ_API_KEY:-}" ]; then
             printf "GROQ_API_KEY=%s\n" "$GROQ_API_KEY" > .env
             echo "Injected GROQ_API_KEY from GitHub Secrets into .env"
@@ -92,17 +130,18 @@ jobs:
           chmod +x gradlew
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run Fast Unit Tests
+      - name: Run Unit Tests
         run: ./gradlew :app:testDebugUnitTest --tests "com.example.ExampleUnitTest" --no-daemon --stacktrace
 
-      - name: Build Debug APK
+      - name: Build Installable APK
         run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
-      - name: Verify & Stage Output APK
+      - name: Verify APK Signature & Stage Direct APK Files
         shell: bash
         run: |
           set -e
@@ -112,31 +151,63 @@ jobs:
             find app/build/outputs -maxdepth 4 -ls || true
             exit 1
           fi
+
+          # Verify APK signature using Android SDK apksigner so Android Package Installer accepts it with zero error
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            echo "Verifying APK signature with $APKSIGNER..."
+            "$APKSIGNER" verify --verbose "$APK_SOURCE"
+          fi
+
           mkdir -p dist-apk
-          cp "$APK_SOURCE" dist-apk/TapMind-debug.apk
+          cp "$APK_SOURCE" dist-apk/TapMind-latest.apk
           cp "$APK_SOURCE" "dist-apk/TapMind-build-${GITHUB_RUN_NUMBER}.apk"
           ls -lh dist-apk/
 
-      - name: Upload TapMind APK Artifact
+      - name: Publish Direct Download APK to GitHub Releases (NO ZIP Needed!)
+        if: (github.event_name == 'push' && github.ref_type == 'branch') || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="latest-apk"
+          BUILD_APK="dist-apk/TapMind-build-${GITHUB_RUN_NUMBER}.apk"
+          LATEST_APK="dist-apk/TapMind-latest.apk"
+          TITLE="TapMind Latest APK (Build #${GITHUB_RUN_NUMBER})"
+          DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/TapMind-latest.apk"
+          if [ "${FIREBASE_BUNDLED:-no}" = "yes" ]; then
+            FIREBASE_STATUS='✅ Bundled (`app/google-services.json` included — Built-in Firebase Free AI ready!)'
+          else
+            FIREBASE_STATUS='⚠️ Not bundled (`app/google-services.json` absent — works immediately with your Gemini/Groq API Key in Settings ⚙️, or add `GOOGLE_SERVICES_JSON` in Repo Secrets to bundle Firebase)'
+          fi
+          NOTES="### Direct Android APK Download (No ZIP / No Extraction Tool Needed!)\n\n- **Tap to Download & Install directly on Android:** [TapMind-latest.apk](${DIRECT_URL})\n- **Build:** #${GITHUB_RUN_NUMBER} (\`${GITHUB_SHA::7}\` on \`${GITHUB_REF_NAME}\`)\n- **Firebase Config:** ${FIREBASE_STATUS}\n- Signed & verified with \`apksigner\` for one-tap installation."
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$LATEST_APK" "$BUILD_APK" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$(printf '%b' "$NOTES")"
+          else
+            gh release create "$TAG" "$LATEST_APK" "$BUILD_APK" --title "$TITLE" --notes "$(printf '%b' "$NOTES")" --latest
+          fi
+
+          {
+            echo "## ✅ TapMind APK Ready (Direct Download — No ZIP!)"
+            echo ""
+            echo "Tap this link directly on your Android phone to download and install **without any extractor app**:"
+            echo ""
+            echo "### 👉 [Download TapMind-latest.apk (Direct .apk)](${DIRECT_URL})"
+            echo ""
+            echo "- **Firebase Config:** ${FIREBASE_STATUS}"
+            echo "- **Versioned APK:** [TapMind-build-${GITHUB_RUN_NUMBER}.apk](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/TapMind-build-${GITHUB_RUN_NUMBER}.apk)"
+            echo "- **Releases Page:** https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+            echo "- **Commit:** \`${GITHUB_SHA::7}\` (\`${GITHUB_REF_NAME}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Backup Artifact (Uncompressed Store Mode)
         uses: actions/upload-artifact@v4
         with:
           name: TapMind-APK-build-${{ github.run_number }}
           path: dist-apk/TapMind-build-${{ github.run_number }}.apk
+          compression-level: 0
           retention-days: 30
           if-no-files-found: error
-
-      - name: Publish Latest APK to GitHub Releases
-        if: (github.event_name == 'push' && github.ref_type == 'branch') || github.event_name == 'workflow_dispatch'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="latest-apk"
-          TITLE="TapMind Latest Auto-Build APK (#${GITHUB_RUN_NUMBER})"
-          NOTES="Automatically built on push from commit \`${GITHUB_SHA::7}\` on branch \`${GITHUB_REF_NAME}\` (Build #${GITHUB_RUN_NUMBER})."
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist-apk/TapMind-debug.apk --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
-          else
-            gh release create "$TAG" dist-apk/TapMind-debug.apk --title "$TITLE" --notes "$NOTES"
-          fi

@@ -1653,48 +1653,102 @@ class GeminiDirectKeyLiveEngine(
         }
 
         private fun fetchFromGenerativeLanguageListing(apiKey: String, slotIdx: Int): GeminiFetchModelsResult {
+            val cleanKey = apiKey.trim().trim('"', '\'', ' ')
+            val encodedKey = java.net.URLEncoder.encode(cleanKey, "UTF-8")
             val urls = listOf(
-                "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
-                "https://generativelanguage.googleapis.com/v1alpha/models?pageSize=100"
+                "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=$encodedKey",
+                "https://generativelanguage.googleapis.com/v1/models?pageSize=100&key=$encodedKey",
+                "https://generativelanguage.googleapis.com/v1alpha/models?pageSize=100&key=$encodedKey"
             )
             val discovered = mutableListOf<String>()
             var lastErrorMsg = ""
+            var sawInvalidKeyError = false
             var sawAuthOrQuotaError = false
 
             for (url in urls) {
-                val req = Request.Builder()
-                    .url(url)
-                    .get()
-                    .header("x-goog-api-key", apiKey)
-                    .header("Accept", "application/json")
-                    .header("Connection", "keep-alive")
-                    .build()
-                sharedKeepAliveClient.newCall(req).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        if (resp.code == 401 || resp.code == 403 || resp.code == 429) {
-                            sawAuthOrQuotaError = true
+                try {
+                    val req = Request.Builder()
+                        .url(url)
+                        .get()
+                        .header("x-goog-api-key", cleanKey)
+                        .header("Accept", "application/json")
+                        .header("Connection", "keep-alive")
+                        .build()
+                    sharedKeepAliveClient.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            val lower = body.lowercase()
+                            if (lower.contains("api_key_invalid") || lower.contains("api key not valid")) {
+                                sawInvalidKeyError = true
+                            }
+                            if (resp.code == 401 || resp.code == 403 || resp.code == 429) {
+                                sawAuthOrQuotaError = true
+                            }
+                            lastErrorMsg = "HTTP ${resp.code}: ${body.take(180)}"
+                            return@use
                         }
-                        lastErrorMsg = "HTTP ${resp.code}: ${body.take(180)}"
-                        return@use
+                        parseGeminiModelsJson(body, discovered)
                     }
-                    parseGeminiModelsJson(body, discovered)
+                    if (discovered.isNotEmpty()) break
+                } catch (t: Throwable) {
+                    lastErrorMsg = t.message ?: "Network error"
+                }
+            }
+
+            // If models.list endpoint is restricted on this key (not invalid key), probe core Gemini models directly via :generateContent
+            if (discovered.isEmpty() && !sawInvalidKeyError) {
+                val directProbes = listOf(
+                    "gemini-2.5-flash",
+                    "gemini-2.5-flash-lite",
+                    "gemini-2.0-flash",
+                    "gemini-2.0-flash-lite"
+                )
+                for (candidate in directProbes) {
+                    try {
+                        val probeUrl = "https://generativelanguage.googleapis.com/v1beta/models/$candidate:generateContent?key=$encodedKey"
+                        val probeBody = """{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"""
+                        val req = Request.Builder()
+                            .url(probeUrl)
+                            .post(probeBody.toRequestBody(JSON_MEDIA_TYPE))
+                            .header("x-goog-api-key", cleanKey)
+                            .header("Content-Type", "application/json")
+                            .build()
+                        sharedKeepAliveClient.newCall(req).execute().use { resp ->
+                            val body = resp.body?.string().orEmpty()
+                            if (resp.isSuccessful || resp.code == 429) {
+                                discoveredModelMethods[candidate] = GeminiModelMethods(
+                                    supportsGenerate = true,
+                                    supportsBidi = false
+                                )
+                                discovered.add(candidate)
+                            } else {
+                                val lower = body.lowercase()
+                                if (lower.contains("api_key_invalid") || lower.contains("api key not valid")) {
+                                    sawInvalidKeyError = true
+                                }
+                                lastErrorMsg = "HTTP ${resp.code}: ${body.take(180)}"
+                            }
+                        }
+                        if (sawInvalidKeyError) break
+                    } catch (t: Throwable) {
+                        lastErrorMsg = t.message ?: lastErrorMsg
+                    }
                 }
             }
 
             val ranked = rankDiscoveredGeminiModels(discovered)
             if (ranked.isEmpty()) {
-                val detail = if (sawAuthOrQuotaError) {
+                val detail = if (sawInvalidKeyError || sawAuthOrQuotaError) {
                     "API key rejected or quota exceeded ($lastErrorMsg)"
                 } else {
-                    lastErrorMsg.ifBlank { "No Free-Tier generative Gemini models returned" }
+                    lastErrorMsg.ifBlank { "No generative Gemini models returned" }
                 }
                 throw IOException(detail)
             }
             return GeminiFetchModelsResult(
                 models = ranked,
                 activeKeyIndex = slotIdx,
-                sourceLabel = "Gemini AI Studio (Live WS + Free-Tier)"
+                sourceLabel = "Gemini AI Studio (Live API)"
             )
         }
 

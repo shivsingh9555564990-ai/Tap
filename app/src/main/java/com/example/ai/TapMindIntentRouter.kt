@@ -91,6 +91,30 @@ OR
             append(cleanInput)
         }
 
+        if (TapMindDirectAiFallback.shouldPreferDirectUserKey()) {
+            if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
+                runCatching {
+                    val (rawText, usedModel) = TapMindDirectAiFallback.generateTextWithUserKey(
+                        systemPrompt = routerSystemPrompt,
+                        userPrompt = prompt,
+                        enableGoogleSearch = false,
+                        temperature = 0.0
+                    )
+                    if (rawText.isNotBlank()) {
+                        val parsed = parseIntentRouteJson(rawText)
+                        return@withContext parsed.copy(modelUsed = usedModel)
+                    }
+                }
+            }
+            if (!TapMindDirectAiFallback.isFirebaseReady()) {
+                return@withContext IntentRouteDecision(
+                    target = AutoRouteTarget.NORMAL,
+                    reason = "Direct API routing active",
+                    modelUsed = "DirectFallback"
+                )
+            }
+        }
+
         for ((modelId, thinkingLvl) in routerModels) {
             try {
                 val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(

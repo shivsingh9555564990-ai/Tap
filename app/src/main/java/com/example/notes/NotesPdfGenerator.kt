@@ -222,6 +222,20 @@ CRITICAL QUALITY RULES (ZERO ARTIFICIAL LIMITS!):
 }
         """.trimIndent()
 
+        if (com.example.ai.TapMindDirectAiFallback.shouldPreferDirectUserKey()) {
+            if (com.example.ai.TapMindDirectAiFallback.hasUserDirectApiKey()) {
+                val (rawText, usedModel) = com.example.ai.TapMindDirectAiFallback.analyzeAudioWithUserKey(
+                    audioBytes = audioBytes,
+                    mimeType = mimeType,
+                    prompt = prompt
+                )
+                return@withContext parseStructuredNotesJson(rawText) to usedModel
+            }
+            if (!com.example.ai.TapMindDirectAiFallback.isFirebaseReady()) {
+                throw IllegalStateException(com.example.ai.TapMindDirectAiFallback.missingSetupGuidanceHindi())
+            }
+        }
+
         var lastErr: Throwable? = null
         for ((modelName, thinkingLvl) in candidateModels) {
             try {

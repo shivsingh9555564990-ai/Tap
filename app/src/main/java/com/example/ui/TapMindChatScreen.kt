@@ -889,7 +889,10 @@ private fun TapMindTopHeader(
                         Text(
                             text = stringResource(R.string.app_name),
                             style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                         val dotColor = when {
                             !permissionStatus.allGranted -> TapMindWarningAmber

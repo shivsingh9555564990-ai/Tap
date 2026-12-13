@@ -412,49 +412,92 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun autoNormalizeConfigByPastedKey(
+        draftConfig: AiProviderConfig,
+        targetMode: AiProviderMode
+    ): Pair<AiProviderConfig, AiProviderMode> {
+        val activeKeys = draftConfig.profileFor(targetMode).apiKeys.map { it.trim() }.filter { it.isNotBlank() }
+        val firstKey = activeKeys.firstOrNull().orEmpty()
+        return when {
+            targetMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET && firstKey.startsWith("gsk_") -> {
+                val movedGroq = draftConfig.groqProfile.copy(
+                    apiKeys = (activeKeys + draftConfig.groqProfile.apiKeys).distinct(),
+                    selectedKeyIndex = 0
+                ).sanitizedForPersistence()
+                val cleanedGemini = draftConfig.geminiProfile.copy(
+                    apiKeys = draftConfig.geminiProfile.apiKeys.filterNot { it.trim().startsWith("gsk_") }
+                ).sanitizedForPersistence()
+                draftConfig.copy(
+                    mode = AiProviderMode.GROQ_LIVE_PIPE,
+                    geminiProfile = cleanedGemini,
+                    groqProfile = movedGroq
+                ) to AiProviderMode.GROQ_LIVE_PIPE
+            }
+            targetMode == AiProviderMode.GROQ_LIVE_PIPE && (firstKey.startsWith("AIza") || firstKey.startsWith("AQ.")) -> {
+                val movedGemini = draftConfig.geminiProfile.copy(
+                    apiKeys = (activeKeys + draftConfig.geminiProfile.apiKeys).distinct(),
+                    selectedKeyIndex = 0
+                ).sanitizedForPersistence()
+                val cleanedGroq = draftConfig.groqProfile.copy(
+                    apiKeys = draftConfig.groqProfile.apiKeys.filterNot {
+                        val t = it.trim()
+                        t.startsWith("AIza") || t.startsWith("AQ.")
+                    }
+                ).sanitizedForPersistence()
+                draftConfig.copy(
+                    mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+                    geminiProfile = movedGemini,
+                    groqProfile = cleanedGroq
+                ) to AiProviderMode.GEMINI_LIVE_WEBSOCKET
+            }
+            else -> draftConfig.copy(mode = targetMode) to targetMode
+        }
+    }
+
     fun fetchModelsForDraft(
         draftConfig: AiProviderConfig,
         targetMode: AiProviderMode = draftConfig.mode
     ) {
         viewModelScope.launch {
-            val scopedDraft = draftConfig.copy(mode = targetMode)
+            val (scopedDraft, effectiveMode) = autoNormalizeConfigByPastedKey(draftConfig, targetMode)
             val resolved = AiProviderConfigStore.resolveEndpoint(scopedDraft)
-            if (targetMode == AiProviderMode.GROQ_LIVE_PIPE && resolved.apiKeys.none { it.isNotBlank() }) {
-                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (targetMode to emptyList())
+            if (effectiveMode == AiProviderMode.GROQ_LIVE_PIPE && resolved.apiKeys.none { it.isNotBlank() }) {
+                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (effectiveMode to emptyList())
                 _providerStatusMessage.value = "Could not connect Groq: Add at least one Groq API key (gsk_...) above."
                 return@launch
             }
-            if (targetMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET && !resolved.useGeminiDirectApiKey) {
+            if (effectiveMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET && !resolved.useGeminiDirectApiKey) {
                 val builtIn = listOf(
                     com.example.ai.GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL,
                     com.example.ai.GeminiLiveWebSocketEngine.FALLBACK_LIVE_MODEL,
                     com.example.ai.GeminiLiveWebSocketEngine.SECONDARY_FALLBACK_LIVE_MODEL,
                     com.example.ai.GeminiLiveWebSocketEngine.TERTIARY_FALLBACK_LIVE_MODEL
                 ).filter { com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
-                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (targetMode to builtIn)
-                _providerStatusMessage.value = "Built-in Free-Tier Gemini Live WS ready (0 keys). Add your own Gemini key above to fetch live Google Free-Tier models."
+                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (effectiveMode to builtIn)
+                _providerStatusMessage.value = "Built-in Free-Tier Gemini Live WS ready (0 keys). Add your own Gemini key above to fetch live Google models."
                 return@launch
             }
             _isFetchingModels.value = true
             _providerStatusMessage.value = "Fetching live models from ${resolved.providerLabel} (${resolved.apiKeys.size} key(s))..."
             val result = SuperAvonAiClient.fetchAvailableModelsForConfig(scopedDraft)
             result.onSuccess { rawModels ->
-                val models = if (targetMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET) {
+                val models = if (effectiveMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET) {
                     rawModels.filter { com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
+                        .ifEmpty { rawModels }
                 } else {
                     rawModels
                 }
-                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (targetMode to models)
+                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (effectiveMode to models)
                 val persisted = AiProviderConfigStore.current()
-                if (persisted.profileFor(targetMode).apiKeys == scopedDraft.profileFor(targetMode).sanitizedForPersistence().apiKeys) {
+                if (persisted.profileFor(effectiveMode).apiKeys == scopedDraft.profileFor(effectiveMode).sanitizedForPersistence().apiKeys) {
                     AiProviderConfigStore.updateProfileCacheAndSave(
                         context = getApplication(),
-                        targetMode = targetMode,
+                        targetMode = effectiveMode,
                         fetchedModels = models
                     )
                 }
                 val top = models.firstOrNull().orEmpty()
-                _providerStatusMessage.value = "Live fetched ${models.size} models for ${targetMode.displayName} (Top: $top) — tap any model and Save."
+                _providerStatusMessage.value = "✅ Live fetched ${models.size} models for ${effectiveMode.displayName} (Top: $top) — tap any model and Save."
             }.onFailure { err ->
                 _providerStatusMessage.value = "Could not fetch live models: ${err.message ?: "Check API key or internet"}"
             }
@@ -463,7 +506,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveProviderConfigAndRunDirect(newConfig: AiProviderConfig) {
-        AiProviderConfigStore.updateAndSave(getApplication(), newConfig)
+        val (normalizedConfig, _) = autoNormalizeConfigByPastedKey(newConfig, newConfig.mode)
+        AiProviderConfigStore.updateAndSave(getApplication(), normalizedConfig)
         SuperAvonAiClient.invalidateModelCache()
         val savedCfg = AiProviderConfigStore.current()
         val immediateLabel = savedCfg.shortBadgeLabel()
@@ -476,6 +520,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             result.onSuccess { rawModels ->
                 val models = if (savedCfg.mode == AiProviderMode.GEMINI_LIVE_WEBSOCKET) {
                     rawModels.filter { com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
+                        .ifEmpty { rawModels }
                 } else {
                     rawModels
                 }
@@ -491,7 +536,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     "${AiProviderConfigStore.detectProviderLabel(savedCfg)} • ${models.firstOrNull()?.substringAfterLast('/').orEmpty()}".trimEnd(' ', '•')
                 }
                 AgentRuntimeState.update { it.copy(activeModel = active) }
-                _providerStatusMessage.value = "Active & Stored (${models.size} live models): $active"
+                _providerStatusMessage.value = "✅ Active & Stored (${models.size} live models): $active"
             }.onFailure { err ->
                 _providerStatusMessage.value = "Saved! Could not fetch live models: ${err.message ?: "Check API key"}"
             }

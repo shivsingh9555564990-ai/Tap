@@ -174,6 +174,21 @@ class TapMindNormalAiEngine(
         userPrompt: String,
         enableGoogleSearch: Boolean
     ): Pair<String, String> {
+        // 1. If user entered their own Gemini/Groq API key OR Firebase isn't initialized in this APK, route directly!
+        if (TapMindDirectAiFallback.shouldPreferDirectUserKey(context)) {
+            if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
+                return TapMindDirectAiFallback.generateTextWithUserKey(
+                    systemPrompt = systemPrompt,
+                    userPrompt = userPrompt,
+                    enableGoogleSearch = enableGoogleSearch,
+                    temperature = 0.4
+                )
+            }
+            if (!TapMindDirectAiFallback.isFirebaseReady(context)) {
+                throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
+            }
+        }
+
         var lastError: Throwable? = null
         for ((index, slot) in modelSlots.withIndex()) {
             try {
@@ -237,8 +252,17 @@ class TapMindNormalAiEngine(
                 if (isNonTransient && index == modelSlots.lastIndex) break
             }
         }
+        // Final fallback to user's direct key if Firebase attestation/network failed
+        if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
+            return TapMindDirectAiFallback.generateTextWithUserKey(
+                systemPrompt = systemPrompt,
+                userPrompt = userPrompt,
+                enableGoogleSearch = enableGoogleSearch,
+                temperature = 0.4
+            )
+        }
         throw IllegalStateException(
-            "Normal AI connection error: ${lastError?.message?.take(120) ?: "Unable to reach Firebase AI Logic"}"
+            "Normal AI connection error: ${lastError?.message?.take(140) ?: TapMindDirectAiFallback.missingSetupGuidanceHindi()}"
         )
     }
 

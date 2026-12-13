@@ -696,6 +696,32 @@ object SuperAvonAiClient {
         fullPageSliceScreenshots: List<Pair<String, Bitmap>>,
         enableGoogleSearch: Boolean = false
     ): Pair<String, String> = withContext(Dispatchers.IO) {
+        if (!TapMindDirectAiFallback.isFirebaseReady()) {
+            val cfg = AiProviderConfigStore.current()
+            if (cfg.geminiProfile.orderedKeysForFailover().isNotEmpty()) {
+                return@withContext callDirectGeminiRestWithFailover(
+                    profile = cfg.geminiProfile,
+                    systemPrompt = systemPrompt,
+                    userPrompt = userPrompt,
+                    maxTokens = 8192,
+                    fullPageSliceScreenshots = fullPageSliceScreenshots
+                )
+            }
+            if (cfg.groqProfile.orderedKeysForFailover().isNotEmpty()) {
+                val groqEndpoint = AiProviderConfigStore.resolveEndpoint(
+                    cfg.copy(mode = AiProviderMode.GROQ_LIVE_PIPE)
+                )
+                return@withContext callOpenAiCompatibleWithFailover(
+                    endpoint = groqEndpoint,
+                    systemPrompt = systemPrompt,
+                    userPrompt = userPrompt,
+                    maxTokens = 8192,
+                    fullPageSliceScreenshots = fullPageSliceScreenshots
+                )
+            }
+            throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
+        }
+
         val scaledSlices = fullPageSliceScreenshots.mapNotNull { (title, bmp) ->
             scaleBitmapForVision(bmp, 1440)?.let { (scaledBmp, shouldRecycle) ->
                 Triple(title, scaledBmp, shouldRecycle)

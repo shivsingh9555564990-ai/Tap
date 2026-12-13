@@ -185,6 +185,59 @@ class GeminiMaleVoiceTtsEngine private constructor(
     ): Boolean {
         val readPrompt = "Read the following message aloud naturally, clearly, and warmly in a human male voice (preserving the exact language, Hindi/Hinglish/English words, and tone without adding any extra commentary):\n\n$chunkText"
 
+        // If user entered a direct Gemini API key OR Firebase isn't initialized, synthesize via direct Gemini TTS REST API
+        if (TapMindDirectAiFallback.shouldPreferDirectUserKey(appContext)) {
+            val directAudio = TapMindDirectAiFallback.generateMaleVoiceAudioWithUserKey(
+                promptText = readPrompt,
+                voiceName = "Charon"
+            )
+            if (directAudio != null) {
+                val (rawBytes, mimeType) = directAudio
+                val decoded = decodeAudioPayload(rawBytes, mimeType)
+                if (decoded.length > 0) {
+                    val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: preferredBtDevice
+                    val track = createAudioTrack(
+                        sampleRate = decoded.sampleRate,
+                        channels = decoded.channels,
+                        preferredBtDevice = liveBt,
+                        requireBtPin = hardwareLocked
+                    )
+                    if (track != null) {
+                        activeTrack = track
+                        try {
+                            track.play()
+                            if (playbackEpoch.get() == myEpoch) {
+                                _state.value = MaleVoicePlaybackState(
+                                    activeMessageId = messageId,
+                                    isLoading = false,
+                                    isPlaying = true,
+                                    errorHint = ""
+                                )
+                            }
+                            writePcmInSmallSlices(
+                                track = track,
+                                pcmBytes = decoded.bytes,
+                                startOffset = decoded.offset,
+                                totalLength = decoded.length,
+                                hardwareLocked = hardwareLocked,
+                                myEpoch = myEpoch
+                            )
+                            if (playbackEpoch.get() == myEpoch) {
+                                runCatching { Thread.sleep(120L) }
+                            }
+                            return true
+                        } finally {
+                            releaseTrackSafely(track)
+                            if (activeTrack === track) activeTrack = null
+                        }
+                    }
+                }
+            }
+            if (!TapMindDirectAiFallback.isFirebaseReady(appContext)) {
+                return false
+            }
+        }
+
         for ((modelName, voiceName) in MALE_VOICE_MODEL_CHAIN) {
             currentCoroutineContext().ensureActive()
             if (playbackEpoch.get() != myEpoch) return false

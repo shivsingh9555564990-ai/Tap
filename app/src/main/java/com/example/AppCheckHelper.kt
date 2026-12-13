@@ -21,7 +21,11 @@ fun configureAppCheck(context: Context, intent: Intent?) {
     try {
         // 1. Ensure FirebaseApp is initialized
         if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+            val initialized = FirebaseApp.initializeApp(context)
+            if (initialized == null) {
+                Log.w(TAG, "FirebaseApp not configured in this build (google-services.json absent); skipping App Check init.")
+                return
+            }
         }
 
         if (BuildConfig.DEBUG) {

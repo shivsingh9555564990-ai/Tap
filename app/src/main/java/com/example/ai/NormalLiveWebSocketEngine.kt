@@ -202,6 +202,19 @@ class NormalLiveWebSocketEngine(
             }
 
             closeInternal()
+            if (TapMindDirectAiFallback.shouldPreferDirectUserKey(context)) {
+                return@withContext NormalLiveConnectInfo(
+                    connected = false,
+                    modelName = AiProviderConfigStore.current().shortBadgeLabel(),
+                    latencyMs = 0L,
+                    googleSearchEnabled = true,
+                    fallbackNote = if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
+                        "Direct API Key active (instant HTTPS mode)"
+                    } else {
+                        TapMindDirectAiFallback.missingSetupGuidanceHindi()
+                    }
+                )
+            }
             val memoryContext = runCatching { chatRepository.getFormattedPersonalMemories(30) }.getOrDefault("")
             val recentHistory = runCatching { chatRepository.getRecentNormalConversationForAi(8) }.getOrDefault("")
             val systemPrompt = buildSystemPrompt(memoryContext, recentHistory)

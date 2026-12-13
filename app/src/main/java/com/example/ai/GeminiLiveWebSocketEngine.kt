@@ -162,6 +162,9 @@ class GeminiLiveWebSocketEngine(
             ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         }
 
+        if (!TapMindDirectAiFallback.isFirebaseReady()) {
+            throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
+        }
         val startMs = System.currentTimeMillis()
         val preferredFree = modelName.takeIf { GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
         val candidates = buildList {

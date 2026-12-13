@@ -161,6 +161,39 @@ INSTRUCTIONS:
 2. Return COMPLETE, factual, accurate live Google results — include every relevant detail such as full schedules/timetables, all dates & subjects, exact match names, teams, scores, temperatures, prices, official URLs, or full step-by-step instructions. Never artificially truncate useful details.
         """.trimIndent()
 
+        if (TapMindDirectAiFallback.shouldPreferDirectUserKey() || !TapMindDirectAiFallback.isFirebaseReady()) {
+            val cfg = AiProviderConfigStore.current()
+            if (cfg.geminiProfile.orderedKeysForFailover().isNotEmpty()) {
+                val directResult = runCatching {
+                    withTimeout(22_000L) {
+                        TapMindDirectAiFallback.generateTextWithUserKey(
+                            systemPrompt = systemInstruction,
+                            userPrompt = "Search live Google right now for: $cleanQuery",
+                            enableGoogleSearch = true,
+                            temperature = 0.1
+                        )
+                    }
+                }.getOrNull()
+                if (directResult != null && directResult.first.isNotBlank() &&
+                    directResult.second.contains("Gemini", ignoreCase = true)
+                ) {
+                    val isGrounded = directResult.second.contains("Live Search", ignoreCase = true)
+                    return LiveGoogleSearchResult(
+                        query = cleanQuery,
+                        summaryText = directResult.first.trim(),
+                        sources = emptyList(),
+                        modelUsed = directResult.second,
+                        succeeded = isGrounded,
+                        groundedViaWeb = isGrounded
+                    )
+                }
+            }
+            if (!TapMindDirectAiFallback.isFirebaseReady()) {
+                // Skip Firebase tier cleanly so Tier-2 real HTTPS Live Web + Google News RSS runs immediately
+                return null
+            }
+        }
+
         var bestUngroundedFallback: LiveGoogleSearchResult? = null
         for (slot in searchModelSlots) {
             currentCoroutineContext().ensureActive()
@@ -279,6 +312,26 @@ INSTRUCTIONS:
     }
 
     private suspend fun synthesizeDigestWithGemini(query: String, rawDigest: String): String {
+        val digestSystemPrompt =
+            "You are a factual live-web research synthesizer. Using the LIVE FETCHED WEB & GOOGLE NEWS RESULTS below, extract ALL accurate, up-to-date facts that answer the user's search query completely (including full lists, dates, schedules, team names, scores, numbers, prices, or steps found in the results). Never artificially cut off useful facts."
+
+        if (TapMindDirectAiFallback.shouldPreferDirectUserKey() || !TapMindDirectAiFallback.isFirebaseReady()) {
+            if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
+                val direct = runCatching {
+                    withTimeout(18_000L) {
+                        TapMindDirectAiFallback.generateTextWithUserKey(
+                            systemPrompt = digestSystemPrompt,
+                            userPrompt = "SEARCH QUERY: $query\n\n$rawDigest",
+                            enableGoogleSearch = false,
+                            temperature = 0.1
+                        ).first.trim()
+                    }
+                }.getOrDefault("")
+                if (direct.isNotBlank()) return direct
+            }
+            if (!TapMindDirectAiFallback.isFirebaseReady()) return ""
+        }
+
         val slots = listOf(
             SearchModelSlot("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, 10_000L),
             SearchModelSlot("gemini-4-hydrogen", ThinkingLevel.LOW, 12_000L)
@@ -355,6 +408,26 @@ ${contextBlock}USER_MESSAGE: $cleanUser
 AI_DRAFT_REPLY: $cleanDraft
         """.trimIndent()
 
+        if (TapMindDirectAiFallback.shouldPreferDirectUserKey() || !TapMindDirectAiFallback.isFirebaseReady()) {
+            if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
+                val direct = runCatching {
+                    withTimeout(10_000L) {
+                        TapMindDirectAiFallback.generateTextWithUserKey(
+                            systemPrompt = "Return ONLY strict JSON matching the requested schema.",
+                            userPrompt = prompt,
+                            enableGoogleSearch = false,
+                            temperature = 0.0
+                        ).first
+                    }
+                }.getOrNull()
+                val parsed = direct?.let { parseRescueEvaluationJson(it) }
+                if (parsed != null) return@withContext parsed
+            }
+            if (!TapMindDirectAiFallback.isFirebaseReady()) {
+                return@withContext LiveSearchRescueEvaluation(needsLiveSearch = false)
+            }
+        }
+
         val slots = listOf(
             SearchModelSlot("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, 7_000L),
             SearchModelSlot("gemini-4-hydrogen", ThinkingLevel.LOW, 9_000L)
@@ -412,6 +485,26 @@ RULES:
         val contextSection = if (recentConversation.isNotBlank()) {
             "RECENT CONVERSATION:\n${recentConversation.takeLast(1200)}\n\n"
         } else ""
+
+        if (TapMindDirectAiFallback.shouldPreferDirectUserKey() || !TapMindDirectAiFallback.isFirebaseReady()) {
+            if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
+                val directReply = runCatching {
+                    withTimeout(22_000L) {
+                        TapMindDirectAiFallback.generateTextWithUserKey(
+                            systemPrompt = sysPrompt,
+                            userPrompt = "${contextSection}USER_QUESTION: $userMessage\n\nVERIFIED LIVE WEB SEARCH RESULTS:\n${searchResult.toToolPayloadText()}",
+                            enableGoogleSearch = false,
+                            temperature = 0.35
+                        ).first.trim()
+                    }
+                }.getOrDefault("")
+                if (directReply.isNotBlank()) return@withContext directReply
+            }
+            if (!TapMindDirectAiFallback.isFirebaseReady()) {
+                return@withContext searchResult.summaryText
+            }
+        }
+
         for (slot in slots) {
             currentCoroutineContext().ensureActive()
             try {
@@ -469,6 +562,24 @@ CURRENT_APP: ${currentPackage.ifBlank { "Unknown" }}
 PAUSE_REASON: $pauseReason
 REMAINING_STEPS: ${remainingMilestones.take(4).joinToString(" -> ").ifBlank { "None" }}
         """.trimIndent()
+        if (TapMindDirectAiFallback.shouldPreferDirectUserKey() || !TapMindDirectAiFallback.isFirebaseReady()) {
+            if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
+                val directList = runCatching {
+                    withTimeout(8_000L) {
+                        val raw = TapMindDirectAiFallback.generateTextWithUserKey(
+                            systemPrompt = "Return ONLY strict JSON matching {\"suggestions\": [...]}.",
+                            userPrompt = prompt,
+                            enableGoogleSearch = false,
+                            temperature = 0.25
+                        ).first
+                        parsePauseSuggestionsJson(raw)
+                    }
+                }.getOrDefault(emptyList())
+                if (directList.isNotEmpty()) return@withContext directList
+            }
+            if (!TapMindDirectAiFallback.isFirebaseReady()) return@withContext emptyList()
+        }
+
         return@withContext runCatching {
             val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
                 modelName = "gemini-3.5-flash-lite",

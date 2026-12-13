@@ -89,30 +89,30 @@ fun AiProviderSettingsSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var selectedMode by remember(currentConfig) { mutableStateOf(currentConfig.mode) }
+    var selectedMode by remember { mutableStateOf(currentConfig.mode) }
 
-    // Completely independent editable drafts for Gemini & Groq — switching never clears either!
-    var geminiKeys by remember(currentConfig) {
+    // Completely independent editable drafts for Gemini & Groq — never wiped while user is typing/fetching!
+    var geminiKeys by remember {
         mutableStateOf(
             currentConfig.geminiProfile.apiKeys.ifEmpty { listOf("") }
         )
     }
-    var geminiSelectedKeyIdx by remember(currentConfig) {
+    var geminiSelectedKeyIdx by remember {
         mutableIntStateOf(currentConfig.geminiProfile.selectedKeyIndex)
     }
-    var geminiSelectedModel by remember(currentConfig) {
+    var geminiSelectedModel by remember {
         mutableStateOf(currentConfig.geminiProfile.selectedModel)
     }
 
-    var groqKeys by remember(currentConfig) {
+    var groqKeys by remember {
         mutableStateOf(
             currentConfig.groqProfile.apiKeys.ifEmpty { listOf("") }
         )
     }
-    var groqSelectedKeyIdx by remember(currentConfig) {
+    var groqSelectedKeyIdx by remember {
         mutableIntStateOf(currentConfig.groqProfile.selectedKeyIndex)
     }
-    var groqSelectedModel by remember(currentConfig) {
+    var groqSelectedModel by remember {
         mutableStateOf(currentConfig.groqProfile.selectedModel)
     }
 
