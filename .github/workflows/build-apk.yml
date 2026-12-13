@@ -117,11 +117,17 @@ jobs:
           fi
           echo "FIREBASE_BUNDLED=$FIREBASE_BUNDLED" >> "$GITHUB_ENV"
 
-          # Prepare .env cleanly for Secrets Gradle Plugin
+          # Prepare .env cleanly for Secrets Gradle Plugin (supports GROQ_API_KEY and GEMINI_API_KEY from GitHub Secrets)
+          rm -f .env
           if [ -n "${GROQ_API_KEY:-}" ]; then
-            printf "GROQ_API_KEY=%s\n" "$GROQ_API_KEY" > .env
+            printf "GROQ_API_KEY=%s\n" "$GROQ_API_KEY" >> .env
             echo "Injected GROQ_API_KEY from GitHub Secrets into .env"
-          elif [ ! -f .env ] && [ ! -f .env.example ]; then
+          fi
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            printf "GEMINI_API_KEY=%s\n" "$GEMINI_API_KEY" >> .env
+            echo "Injected GEMINI_API_KEY from GitHub Secrets into .env"
+          fi
+          if [ ! -f .env ] && [ ! -f .env.example ]; then
             touch .env.example
           fi
 
@@ -130,6 +136,7 @@ jobs:
           chmod +x gradlew
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
 
       - name: Set up Gradle
