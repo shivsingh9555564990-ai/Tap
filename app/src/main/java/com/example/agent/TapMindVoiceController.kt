@@ -1,0 +1,639 @@
+package com.example.agent
+
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.util.Log
+import com.example.band.TapMindBandAudioEngine
+import com.example.band.TapMindBluetoothBandManager
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
+
+data class HeyMindWakeWordMatch(
+    val detected: Boolean,
+    val inlineCommand: String = ""
+)
+
+/**
+ * Unified Voice Controller for TapMind Smart Band & Mobile Agent.
+ *
+ * STRICT HARDWARE AUDIO RULE:
+ * - ALL speech output routes exclusively through [TapMindBandAudioEngine] -> Bluetooth-pinned AudioTrack.
+ * - Direct phone speaker output is 100% disabled. If the Bluetooth Smart Band is disconnected,
+ *   audio playback is cleanly suppressed.
+ * - Microphone listening routes through Bluetooth Band SCO mic when connected, and cleanly
+ *   releases SCO afterward so A2DP Band speaker output remains loud and crisp.
+ */
+class TapMindVoiceController(private val context: Context) {
+
+    private val bandManager = TapMindBluetoothBandManager.getInstance(context.applicationContext)
+    private val bandAudioEngine = TapMindBandAudioEngine(context.applicationContext, bandManager)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var activeSpeechRecognizer: SpeechRecognizer? = null
+    private var wakeWordRecognizer: SpeechRecognizer? = null
+
+    @Volatile
+    private var isWakeWordLoopEnabled = false
+
+    @Volatile
+    private var isWakeWordPausedForActiveVoice = false
+
+    @Volatile
+    private var wakeWordCallback: ((String) -> Unit)? = null
+
+    @Volatile
+    private var lastWakeTriggerUptimeMs: Long = 0L
+
+    private val wakeRestartRunnable = Runnable {
+        startWakeWordRecognizerSessionOnMain()
+    }
+
+    /**
+     * Speaks Devanagari Hindi strictly on the connected Bluetooth Smart Band (non-blocking queue).
+     * Never plays through the phone speaker.
+     */
+    fun speakDevanagariNonBlocking(devanagariText: String, flushQueue: Boolean = false) {
+        val cleanText = normalizeToClearDevanagariSpeech(devanagariText)
+        if (cleanText.isBlank() || AgentRuntimeState.state.value.isVoiceMuted) {
+            return
+        }
+        bandAudioEngine.enqueueNonBlocking(
+            cleanText = cleanText,
+            flushQueue = flushQueue,
+            languageTag = "hi-IN"
+        )
+    }
+
+    /**
+     * Speaks natural English or Hindi strictly on the connected Bluetooth Smart Band (non-blocking).
+     */
+    fun speakSmartBandTextNonBlocking(text: String, languageTag: String = "hi-IN", flushQueue: Boolean = false) {
+        val cleanText = if (languageTag.startsWith("en", ignoreCase = true)) {
+            text.trim().replace(Regex("[*_`~#\\[\\]<>]"), " ").replace(Regex("\\s+"), " ").trim()
+        } else {
+            normalizeToClearDevanagariSpeech(text)
+        }
+        if (cleanText.isBlank() || AgentRuntimeState.state.value.isVoiceMuted) return
+        bandAudioEngine.enqueueNonBlocking(cleanText = cleanText, flushQueue = flushQueue, languageTag = languageTag)
+    }
+
+    /**
+     * Suspends until all queued Smart Band voice utterances finish playing.
+     */
+    suspend fun awaitSpeakingComplete() {
+        if (AgentRuntimeState.state.value.isVoiceMuted) return
+        bandAudioEngine.awaitSpeakingComplete()
+    }
+
+    /**
+     * Speaks Devanagari Hindi strictly on the Bluetooth Smart Band and suspends until complete.
+     */
+    suspend fun speakDevanagariAndWait(
+        devanagariText: String,
+        flushQueue: Boolean = false,
+        languageTag: String = "hi-IN"
+    ): Boolean {
+        val cleanText = if (languageTag.startsWith("en", ignoreCase = true)) {
+            devanagariText.trim().replace(Regex("[*_`~#\\[\\]<>]"), " ").replace(Regex("\\s+"), " ").trim()
+        } else {
+            normalizeToClearDevanagariSpeech(devanagariText)
+        }
+        if (cleanText.isBlank() || AgentRuntimeState.state.value.isVoiceMuted) {
+            return false
+        }
+        return bandAudioEngine.speakAndWait(
+            cleanText = cleanText,
+            flushQueue = flushQueue,
+            languageTag = languageTag
+        )
+    }
+
+    fun stopSpeaking() {
+        bandAudioEngine.stopAllAudioImmediately()
+    }
+
+    /**
+     * Starts continuous hands-free "Hey TapMind" / "Hey Mind" wake-word listening on Android's Main Thread.
+     */
+    fun startHeyMindWakeWordListening(onWakeWordDetected: (inlineCommand: String) -> Unit) {
+        wakeWordCallback = onWakeWordDetected
+        if (!PermissionUtils.isMicrophonePermissionGranted(context)) {
+            Log.w(TAG, "Cannot start wake word: RECORD_AUDIO permission not granted")
+            isWakeWordLoopEnabled = false
+            AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(context.applicationContext)) {
+            Log.w(TAG, "Cannot start wake word: SpeechRecognizer service unavailable")
+            isWakeWordLoopEnabled = false
+            AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
+            return
+        }
+        isWakeWordLoopEnabled = true
+        isWakeWordPausedForActiveVoice = false
+        mainHandler.removeCallbacks(wakeRestartRunnable)
+        mainHandler.post {
+            startWakeWordRecognizerSessionOnMain()
+        }
+    }
+
+    fun stopHeyMindWakeWordListening() {
+        isWakeWordLoopEnabled = false
+        isWakeWordPausedForActiveVoice = false
+        mainHandler.removeCallbacks(wakeRestartRunnable)
+        mainHandler.post {
+            destroyWakeWordRecognizerOnMain()
+            bandManager.stopBandScoMic()
+            AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
+        }
+    }
+
+    fun resumeHeyMindWakeWordIfEnabled(delayMs: Long = 1000L) {
+        if (!isWakeWordLoopEnabled) return
+        mainHandler.post {
+            resumeWakeWordAfterActiveVoiceOnMain(delayMs = delayMs)
+        }
+    }
+
+    private fun pauseWakeWordForActiveVoiceOnMain() {
+        if (!isWakeWordLoopEnabled) return
+        isWakeWordPausedForActiveVoice = true
+        mainHandler.removeCallbacks(wakeRestartRunnable)
+        destroyWakeWordRecognizerOnMain()
+        AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
+    }
+
+    private fun resumeWakeWordAfterActiveVoiceOnMain(delayMs: Long = 650L) {
+        if (!isWakeWordLoopEnabled) return
+        isWakeWordPausedForActiveVoice = false
+        scheduleWakeWordRestartOnMain(delayMs)
+    }
+
+    private fun scheduleWakeWordRestartOnMain(delayMs: Long) {
+        if (!isWakeWordLoopEnabled || isWakeWordPausedForActiveVoice) return
+        mainHandler.removeCallbacks(wakeRestartRunnable)
+        mainHandler.postDelayed(wakeRestartRunnable, delayMs)
+    }
+
+    private fun destroyWakeWordRecognizerOnMain() {
+        runCatching {
+            wakeWordRecognizer?.cancel()
+            wakeWordRecognizer?.destroy()
+        }
+        wakeWordRecognizer = null
+    }
+
+    private fun startWakeWordRecognizerSessionOnMain() {
+        if (!isWakeWordLoopEnabled || isWakeWordPausedForActiveVoice) return
+        if (!PermissionUtils.isMicrophonePermissionGranted(context)) {
+            isWakeWordLoopEnabled = false
+            AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
+            return
+        }
+        val live = AgentRuntimeState.state.value
+        if (live.isSpeaking || live.isListeningVoice || live.isRecordingLecture || bandAudioEngine.isSpeakingNow()) {
+            scheduleWakeWordRestartOnMain(700L)
+            return
+        }
+
+        // Route mic to Bluetooth Smart Band (M3) when connected
+        if (bandManager.state.value.isAuthorizedBandConnected) {
+            bandManager.startBandScoMic()
+        }
+
+        destroyWakeWordRecognizerOnMain()
+        val recognizer = runCatching {
+            SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+        }.getOrNull()
+
+        if (recognizer == null) {
+            AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
+            scheduleWakeWordRestartOnMain(1800L)
+            return
+        }
+
+        wakeWordRecognizer = recognizer
+        var triggeredInThisSession = false
+        var pendingPartialMatchCommand: String? = null
+        var pendingPartialRunnable: Runnable? = null
+
+        fun fireHeyMindMatchNow(rawCandidate: String, inlineCommand: String) {
+            if (triggeredInThisSession) return
+            val now = android.os.SystemClock.uptimeMillis()
+            if (now - lastWakeTriggerUptimeMs < 1500L) return
+            triggeredInThisSession = true
+            lastWakeTriggerUptimeMs = now
+            pendingPartialRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingPartialRunnable = null
+            Log.i(TAG, "Hey TapMind wake word detected! raw='$rawCandidate', inline='$inlineCommand'")
+            pauseWakeWordForActiveVoiceOnMain()
+            bandManager.stopBandScoMic()
+            wakeWordCallback?.invoke(inlineCommand)
+        }
+
+        fun inspectCandidatesForHeyMind(candidates: List<String>?, isFinalResult: Boolean): Boolean {
+            if (triggeredInThisSession || candidates.isNullOrEmpty()) return false
+            val liveState = AgentRuntimeState.state.value
+            if (liveState.isSpeaking || liveState.isListeningVoice || liveState.isRecordingLecture || bandAudioEngine.isSpeakingNow()) {
+                return false
+            }
+            for (candidate in candidates) {
+                val match = detectHeyMindWakeWord(candidate)
+                if (match.detected) {
+                    if (isFinalResult) {
+                        fireHeyMindMatchNow(candidate, match.inlineCommand)
+                        return true
+                    }
+                    pendingPartialMatchCommand = match.inlineCommand
+                    pendingPartialRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val capturedCandidate = candidate
+                    val runnable = Runnable {
+                        val finalInline = pendingPartialMatchCommand.orEmpty()
+                        fireHeyMindMatchNow(capturedCandidate, finalInline)
+                    }
+                    pendingPartialRunnable = runnable
+                    mainHandler.postDelayed(runnable, 550L)
+                    return false
+                }
+            }
+            return false
+        }
+
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                AgentRuntimeState.update { it.copy(isWakeWordListening = true) }
+            }
+
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                inspectCandidatesForHeyMind(partials, isFinalResult = false)
+            }
+
+            override fun onResults(results: Bundle?) {
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val fired = inspectCandidatesForHeyMind(matches, isFinalResult = true)
+                if (!fired) {
+                    val savedPartial = pendingPartialMatchCommand
+                    if (savedPartial != null) {
+                        fireHeyMindMatchNow("Hey Mind $savedPartial".trim(), savedPartial)
+                    } else {
+                        scheduleWakeWordRestartOnMain(380L)
+                    }
+                }
+            }
+
+            override fun onError(error: Int) {
+                if (triggeredInThisSession) return
+                val savedPartial = pendingPartialMatchCommand
+                if (savedPartial != null) {
+                    fireHeyMindMatchNow("Hey Mind $savedPartial".trim(), savedPartial)
+                    return
+                }
+                val restartDelay = when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 380L
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                    SpeechRecognizer.ERROR_AUDIO -> 1150L
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                        isWakeWordLoopEnabled = false
+                        AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
+                        return
+                    }
+                    else -> 1300L
+                }
+                scheduleWakeWordRestartOnMain(restartDelay)
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+
+        val intent = buildSpeechRecognizerIntent(isWakeWordMode = true)
+        runCatching {
+            recognizer.startListening(intent)
+        }.onFailure { e ->
+            Log.w(TAG, "Wake-word startListening failed: ${e.message}")
+            AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
+            scheduleWakeWordRestartOnMain(1500L)
+        }
+    }
+
+    private fun buildSpeechRecognizerIntent(isWakeWordMode: Boolean, languageTag: String = "hi-IN"): Intent {
+        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
+            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+            if (isWakeWordMode) {
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+            } else {
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+            }
+        }
+    }
+
+    suspend fun listenForUserVoiceReply(
+        timeoutMs: Long = 10_500L,
+        languageTag: String = "hi-IN",
+        updateAgentStatusToAsking: Boolean = true
+    ): String? = withContext(Dispatchers.Main) {
+        if (!PermissionUtils.isMicrophonePermissionGranted(context)) {
+            Log.w(TAG, "RECORD_AUDIO permission not granted; cannot listen")
+            return@withContext null
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(context.applicationContext)) {
+            Log.w(TAG, "SpeechRecognizer is unavailable on this device")
+            return@withContext null
+        }
+
+        val wasWakeWordEnabled = isWakeWordLoopEnabled
+        if (wasWakeWordEnabled) {
+            pauseWakeWordForActiveVoiceOnMain()
+        }
+
+        stopSpeaking()
+        if (bandManager.state.value.isAuthorizedBandConnected) {
+            bandManager.startBandScoMic()
+        }
+        delay(240L)
+
+        try {
+            for (attempt in 0..1) {
+                val deferred = CompletableDeferred<Pair<String?, Int>>()
+                var latestPartialText: String? = null
+
+                val recognizer = runCatching {
+                    activeSpeechRecognizer?.cancel()
+                    activeSpeechRecognizer?.destroy()
+                    SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+                }.getOrNull() ?: return@withContext null
+
+                activeSpeechRecognizer = recognizer
+                AgentRuntimeState.update {
+                    it.copy(
+                        status = if (updateAgentStatusToAsking) AgentRunStatus.ASKING_USER_VOICE else it.status,
+                        isListeningVoice = true,
+                        liveStatusLine = "🎙️ सुन रहा हूँ... बोलिए",
+                        activeActionBadge = "LISTENING MIC"
+                    )
+                }
+
+                recognizer.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        Log.i(TAG, "Band/Device mic ready for voice (attempt=${attempt + 1})")
+                    }
+
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+
+                    override fun onEndOfSpeech() {
+                        AgentRuntimeState.update { it.copy(isListeningVoice = false) }
+                    }
+
+                    override fun onError(error: Int) {
+                        Log.w(TAG, "SpeechRecognizer error code: $error (partial=$latestPartialText)")
+                        AgentRuntimeState.update { it.copy(isListeningVoice = false) }
+                        if (!deferred.isCompleted) {
+                            deferred.complete(latestPartialText?.takeIf { it.isNotBlank() } to error)
+                        }
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        AgentRuntimeState.update { it.copy(isListeningVoice = false) }
+                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val bestMatch = matches?.firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
+                            .ifBlank { latestPartialText.orEmpty() }
+                        if (!deferred.isCompleted) {
+                            deferred.complete(bestMatch.takeIf { it.isNotBlank() } to 0)
+                        }
+                    }
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val partial = partials?.firstOrNull { !it.isNullOrBlank() }?.trim()
+                        if (!partial.isNullOrBlank()) {
+                            latestPartialText = partial
+                        }
+                    }
+
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+
+                val recognizerIntent = buildSpeechRecognizerIntent(
+                    isWakeWordMode = false,
+                    languageTag = languageTag
+                )
+                runCatching {
+                    recognizer.startListening(recognizerIntent)
+                }.onFailure { e ->
+                    Log.e(TAG, "Failed to start SpeechRecognizer: ${e.message}")
+                    AgentRuntimeState.update { it.copy(isListeningVoice = false) }
+                    if (!deferred.isCompleted) deferred.complete(null to SpeechRecognizer.ERROR_CLIENT)
+                }
+
+                val (spokenResult, errorCode) = withTimeoutOrNull(timeoutMs) {
+                    deferred.await()
+                } ?: (latestPartialText to SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+
+                runCatching {
+                    recognizer.stopListening()
+                    recognizer.destroy()
+                }
+                if (activeSpeechRecognizer === recognizer) {
+                    activeSpeechRecognizer = null
+                }
+                AgentRuntimeState.update { it.copy(isListeningVoice = false) }
+
+                val cleaned = spokenResult?.trim()?.takeIf { it.isNotBlank() }
+                if (cleaned != null) {
+                    return@withContext cleaned
+                }
+
+                val shouldRetry = attempt == 0 && (
+                    errorCode == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                        errorCode == SpeechRecognizer.ERROR_AUDIO ||
+                        errorCode == SpeechRecognizer.ERROR_CLIENT
+                    )
+                if (!shouldRetry) {
+                    return@withContext null
+                }
+                delay(300L)
+            }
+            null
+        } finally {
+            bandManager.stopBandScoMic()
+            AgentRuntimeState.update { it.copy(isListeningVoice = false) }
+            if (wasWakeWordEnabled) {
+                resumeWakeWordAfterActiveVoiceOnMain(delayMs = 900L)
+            }
+        }
+    }
+
+    fun shutdown() {
+        stopHeyMindWakeWordListening()
+        runCatching {
+            activeSpeechRecognizer?.cancel()
+            activeSpeechRecognizer?.destroy()
+            activeSpeechRecognizer = null
+        }
+        bandManager.stopBandScoMic()
+        bandAudioEngine.shutdown()
+    }
+
+    companion object {
+        private const val TAG = "TapMindVoiceCtrl"
+
+        private val heyMindWakePhrases = listOf(
+            "hey tapmind",
+            "hey tap mind",
+            "hey mind",
+            "ok tapmind",
+            "ok mind",
+            "hay mind",
+            "hey mined",
+            "हे टैपमाइंड",
+            "हे टैप माइंड",
+            "हे माइंड",
+            "हेमाइंड",
+            "हाय माइंड",
+            "ओके माइंड"
+        )
+
+        /**
+         * Detects the special wakeup word "Hey TapMind" / "Hey Mind" using strict boundary matching.
+         */
+        fun detectHeyMindWakeWord(rawTranscript: String): HeyMindWakeWordMatch {
+            val cleaned = rawTranscript
+                .replace(Regex("[,!?.।;:\"]+"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (cleaned.isBlank()) return HeyMindWakeWordMatch(detected = false)
+
+            val lower = cleaned.lowercase(Locale.ROOT)
+            for (phrase in heyMindWakePhrases) {
+                val isAsciiPhrase = phrase.all { it.code < 128 }
+                val matchResult = if (isAsciiPhrase) {
+                    Regex("(?:^|\\s)${Regex.escape(phrase)}(?:\\s|$)").find(lower)
+                } else {
+                    val idx = lower.indexOf(phrase)
+                    if (idx >= 0) {
+                        val endExclusive = idx + phrase.length
+                        val validStart = idx == 0 || lower[idx - 1].isWhitespace()
+                        val validEnd = endExclusive == lower.length || lower[endExclusive].isWhitespace()
+                        if (validStart && validEnd) {
+                            Regex(Regex.escape(phrase)).find(lower, idx)
+                        } else null
+                    } else null
+                }
+                if (matchResult != null) {
+                    val afterStart = matchResult.range.last + 1
+                    val afterRaw = cleaned.substring(afterStart.coerceAtMost(cleaned.length)).trim()
+                    val inlineCmd = afterRaw
+                        .removePrefix("-")
+                        .removePrefix(":")
+                        .trim()
+                    return HeyMindWakeWordMatch(
+                        detected = true,
+                        inlineCommand = inlineCmd
+                    )
+                }
+            }
+            return HeyMindWakeWordMatch(detected = false)
+        }
+
+        private val romanToDevanagariPhoneticMap = listOf(
+            "tapmind" to "टैपमाइंड",
+            "chrome" to "क्रोम",
+            "youtube" to "यूट्यूब",
+            "whatsapp" to "व्हाट्सऐप",
+            "instagram" to "इंस्टाग्राम",
+            "telegram" to "टेलीग्राम",
+            "settings" to "सेटिंग्स",
+            "setting" to "सेटिंग",
+            "search" to "सर्च",
+            "open" to "ओपन",
+            "click" to "क्लिक",
+            "type" to "टाइप",
+            "scroll" to "स्क्रॉल",
+            "weather" to "मौसम",
+            "temperature" to "तापमान",
+            "play store" to "प्ले स्टोर",
+            "google" to "गूगल",
+            "gmail" to "जीमेल",
+            "camera" to "कैमरा",
+            "gallery" to "गैलरी",
+            "photos" to "फोटोज़",
+            "phone" to "फ़ोन",
+            "message" to "मैसेज",
+            "notification" to "नोटिफिकेशन",
+            "otp" to "ओटीपी",
+            "browser" to "ब्राउज़र",
+            "wifi" to "वाई-फाई",
+            "wi-fi" to "वाई-फाई",
+            "bluetooth" to "ब्लूटूथ",
+            "battery" to "बैटरी",
+            "alarm" to "अलार्म",
+            "clock" to "क्लॉक",
+            "maps" to "मैप्स",
+            "facebook" to "फेसबुक",
+            "amazon" to "अमेज़न",
+            "flipkart" to "फ्लिपकार्ट",
+            "step" to "स्टेप",
+            "task" to "टास्क",
+            "complete" to "पूरा",
+            "loading" to "लोडिंग",
+            "wait" to "इंतज़ार",
+            "permission" to "अनुमति",
+            "button" to "बटन",
+            "screen" to "स्क्रीन",
+            "link" to "लिंक",
+            "video" to "वीडियो",
+            "audio" to "ऑडियो",
+            "file" to "फ़ाइल",
+            "document" to "डॉक्यूमेंट",
+            "number" to "नंबर",
+            "timer" to "टाइमर",
+            "notes" to "नोट्स",
+            "pdf" to "पीडीएफ",
+            "band" to "बैंड",
+            "speaker" to "स्पीकर"
+        )
+
+        /**
+         * Cleans and normalizes spoken text into crystal-clear Devanagari Hindi for the Band TTS engine.
+         */
+        fun normalizeToClearDevanagariSpeech(rawText: String): String {
+            var text = rawText.trim()
+                .replace(Regex("[*_`~#\\[\\]<>]"), " ")
+                .replace(Regex("https?://\\S+"), "लिंक")
+            if (text.isBlank()) return ""
+
+            for ((eng, dev) in romanToDevanagariPhoneticMap) {
+                text = text.replace(Regex("\\b${Regex.escape(eng)}\\b", RegexOption.IGNORE_CASE), dev)
+            }
+            return text.replace(Regex("\\s+"), " ").trim()
+        }
+    }
+}

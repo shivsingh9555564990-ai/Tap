@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">TapMind</string>
+    <string name="accessibility_service_label">TapMind Autonomous UI Agent</string>
+    <string name="accessibility_service_description">TapMind reads screen UI elements and performs exact taps, typing, and scroll gestures across apps and Chrome browser when you start a task from the TapMind chat or notification.</string>
+    <string name="chat_input_placeholder">Tell TapMind what to do (e.g. Open YouTube &amp; play lofi song)…</string>
+    <string name="action_send_start">Start</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_reply_hint">Send command or instruction to TapMind…</string>
+    <string name="action_reply_label">Send Command</string>
+    <string name="permission_banner_title">Permissions Needed for Full Control</string>
+    <string name="permission_accessibility_missing">Touch &amp; Screen Control (Accessibility) is OFF</string>
+    <string name="permission_notification_missing">Live Notification Control is OFF</string>
+    <string name="permission_fix_now">Enable in Settings</string>
+    <string name="status_online">Agent Ready</string>
+    <string name="status_running">Executing in Background &amp; Notification</string>
+    <string name="status_paused">Paused</string>
+    <string name="clear_chat">Clear History</string>
+    <string name="ai_provider_settings_desc">AI Provider and API Key Settings</string>
+    <string name="ai_provider_sheet_title">AI Connections &amp; Multi-Key Vault</string>
+    <string name="ai_provider_sheet_subtitle">Separate Gemini &amp; Groq roots • Auto-fetch live models • Auto-fallback backup keys.</string>
+    <string name="fetch_models_action">Fetch Live Models</string>
+    <string name="save_provider_run_direct">Save, Auto-Fetch &amp; Activate</string>
+</resources>

@@ -1,0 +1,142 @@
+name: Auto Build TapMind APK
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug-apk:
+    name: Build & Package Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Accept Android SDK Licenses & Prepare SDK
+        shell: bash
+        run: |
+          set -e
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "Using Android SDK at: $SDK_ROOT"
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/cmdline-tools/bin/sdkmanager" \
+            "$SDK_ROOT/tools/bin/sdkmanager"; do
+            if [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+          if [ -n "$SDKMANAGER" ]; then
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" --install "platform-tools" "build-tools;36.0.0" "platforms;android-36" "platforms;android-36.1" || true
+          else
+            mkdir -p "$SDK_ROOT/licenses"
+            printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n" > "$SDK_ROOT/licenses/android-sdk-license"
+          fi
+
+      - name: Prepare Signing Keystore & Environment
+        shell: bash
+        run: |
+          set -e
+          # Restore debug.keystore from committed debug.keystore.base64 (required by app/build.gradle.kts debugConfig)
+          if [ -s debug.keystore.base64 ]; then
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
+            echo "Restored debug.keystore from debug.keystore.base64"
+          fi
+
+          # Verify keystore integrity; if missing or corrupted, generate a fresh matching debug.keystore
+          if ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+            echo "Generating valid debug.keystore fallback..."
+            rm -f debug.keystore
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          # Prepare .env cleanly for Secrets Gradle Plugin (injects GROQ_API_KEY if configured in GitHub Secrets)
+          if [ -n "${GROQ_API_KEY:-}" ]; then
+            printf "GROQ_API_KEY=%s\n" "$GROQ_API_KEY" > .env
+            echo "Injected GROQ_API_KEY from GitHub Secrets into .env"
+          elif [ ! -f .env ] && [ ! -f .env.example ]; then
+            touch .env.example
+          fi
+
+          # Normalize line endings & grant execute permission to gradlew
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Fast Unit Tests
+        run: ./gradlew :app:testDebugUnitTest --tests "com.example.ExampleUnitTest" --no-daemon --stacktrace
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify & Stage Output APK
+        shell: bash
+        run: |
+          set -e
+          APK_SOURCE="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_SOURCE" ]; then
+            echo "ERROR: Expected APK not found at $APK_SOURCE"
+            find app/build/outputs -maxdepth 4 -ls || true
+            exit 1
+          fi
+          mkdir -p dist-apk
+          cp "$APK_SOURCE" dist-apk/TapMind-debug.apk
+          cp "$APK_SOURCE" "dist-apk/TapMind-build-${GITHUB_RUN_NUMBER}.apk"
+          ls -lh dist-apk/
+
+      - name: Upload TapMind APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TapMind-APK-build-${{ github.run_number }}
+          path: dist-apk/TapMind-build-${{ github.run_number }}.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish Latest APK to GitHub Releases
+        if: (github.event_name == 'push' && github.ref_type == 'branch') || github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest-apk"
+          TITLE="TapMind Latest Auto-Build APK (#${GITHUB_RUN_NUMBER})"
+          NOTES="Automatically built on push from commit \`${GITHUB_SHA::7}\` on branch \`${GITHUB_REF_NAME}\` (Build #${GITHUB_RUN_NUMBER})."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-apk/TapMind-debug.apk --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+          else
+            gh release create "$TAG" dist-apk/TapMind-debug.apk --title "$TITLE" --notes "$NOTES"
+          fi

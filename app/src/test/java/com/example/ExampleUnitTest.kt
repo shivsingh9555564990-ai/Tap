@@ -1,0 +1,1352 @@
+package com.example
+
+import com.example.agent.AppLauncherHelper
+import com.example.agent.TapMindAccessibilityService
+import com.example.agent.TapMindVoiceController
+import com.example.ai.AgentActionDecision
+import com.example.ai.AgentActionType
+import com.example.ai.AgentPlanResult
+import com.example.ai.AiProviderConfig
+import com.example.ai.AiProviderConfigStore
+import com.example.ai.AiProviderMode
+import com.example.ai.ChainedSubAction
+import com.example.ai.SuperAvonAiClient
+import com.example.ai.UpfrontInputFieldSpec
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ExampleUnitTest {
+    @Test
+    fun rankModels_prioritizesGemini37FlashFirstWhenAvailable() {
+        val ranked = SuperAvonAiClient.rankModels(
+            listOf(
+                "gemini-2.5-flash",
+                "gpt-4o",
+                "gemini-3.7-flash",
+                "gemini-3.5-flash"
+            )
+        )
+        assertTrue(ranked.isNotEmpty())
+        assertEquals("gemini-3.7-flash", ranked.first())
+    }
+
+    @Test
+    fun rankModels_prioritizesGemini37FlashThinkingOrLatestVariantsFirst() {
+        val ranked = SuperAvonAiClient.rankModels(
+            listOf(
+                "gemini-2.5-pro",
+                "gemini-3.7-flash-preview",
+                "claude-3.7-sonnet"
+            )
+        )
+        assertEquals("gemini-3.7-flash-preview", ranked.first())
+    }
+
+    @Test
+    fun aiProviderConfigStore_normalizesBaseUrlAndResolvesGroqLivePipeEndpoint() {
+        assertEquals(
+            "https://api.groq.com/openai/v1",
+            AiProviderConfigStore.normalizeBaseUrl("https://api.groq.com/openai/v1/chat/completions")
+        )
+        val cfg = AiProviderConfig(
+            mode = AiProviderMode.GROQ_LIVE_PIPE,
+            groqProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("gsk_test_key_1"),
+                selectedModel = "llama-3.3-70b-versatile"
+            )
+        )
+        val resolved = AiProviderConfigStore.resolveEndpoint(cfg)
+        assertFalse(resolved.useFirebaseFreeTier)
+        assertFalse(resolved.useGeminiLiveWebSocket)
+        assertTrue(resolved.useGroqLivePipe)
+        assertEquals(AiProviderConfig.GROQ_BASE_URL, resolved.baseUrl)
+        assertEquals("gsk_test_key_1", resolved.apiKey)
+    }
+
+    @Test
+    fun extractOtpCodesFromText_detectsFourToEightDigitOtps() {
+        val otps1 = TapMindAccessibilityService.extractOtpCodesFromText(
+            "Your verification code for login is 482910. Do not share this OTP with anyone."
+        )
+        assertTrue(otps1.contains("482910"))
+
+        val otps2 = TapMindAccessibilityService.extractOtpCodesFromText(
+            "5931 is your One Time Password for transaction."
+        )
+        assertTrue(otps2.contains("5931"))
+    }
+
+    @Test
+    fun fullPageScrollAndRealAiControlIntentModels_supportScrollParamsAndControlIntents() {
+        val scrollDecision = AgentActionDecision(
+            thought = "Scroll down 2 slices (2560px) to reach Option 120",
+            action = AgentActionType.SCROLL,
+            direction = "DOWN",
+            scrollSteps = 2,
+            scrollPixels = 2560
+        )
+        assertEquals(2, scrollDecision.scrollSteps)
+        assertEquals(2560, scrollDecision.scrollPixels)
+
+        val closePlan = AgentPlanResult(
+            goalSummary = "Close TapMind assistant",
+            firstSingleStep = "",
+            steps = emptyList(),
+            initialActionHint = null,
+            modelUsed = "gemini-3.7-flash",
+            spokenHindiIntro = "ठीक है दोस्त, मैं बंद हो रहा हूँ।",
+            agentControlIntent = com.example.ai.UserAgentControlIntent.CLOSE_AGENT
+        )
+        assertEquals(com.example.ai.UserAgentControlIntent.CLOSE_AGENT, closePlan.agentControlIntent)
+
+        val adCloseTaskPlan = AgentPlanResult(
+            goalSummary = "Close ad popup on screen",
+            firstSingleStep = "Tap ad close button",
+            steps = listOf("Tap ad close button"),
+            initialActionHint = "CLICK",
+            modelUsed = "gemini-3.7-flash",
+            agentControlIntent = com.example.ai.UserAgentControlIntent.NONE
+        )
+        assertEquals(com.example.ai.UserAgentControlIntent.NONE, adCloseTaskPlan.agentControlIntent)
+
+        val voiceEval = com.example.ai.VoiceReplyAiEvaluation(
+            intent = com.example.ai.UserVoiceReplyIntent.NEW_TASK_OR_INSTRUCTION,
+            spokenHindiResponse = "ठीक है, एड बंद कर रहा हूँ।",
+            extractedCommand = "ads band karo"
+        )
+        assertEquals(com.example.ai.UserVoiceReplyIntent.NEW_TASK_OR_INSTRUCTION, voiceEval.intent)
+        assertEquals("ads band karo", voiceEval.extractedCommand)
+    }
+
+    @Test
+    fun voiceController_normalizesEnglishTechTermsIntoClearDevanagariHindi() {
+        val normalized = TapMindVoiceController.normalizeToClearDevanagariSpeech(
+            "दोस्त मैं Chrome open करके weather search कर रहा हूँ"
+        )
+        assertTrue(normalized.contains("क्रोम"))
+        assertTrue(normalized.contains("ओपन"))
+        assertTrue(normalized.contains("मौसम"))
+        assertTrue(normalized.contains("सर्च"))
+        assertFalse(normalized.contains("Chrome"))
+    }
+
+    @Test
+    fun resolveExpectedPackage_extractsPackageInsideParenthesesFromInstalledSummary() {
+        assertEquals(
+            "com.whatsapp",
+            AppLauncherHelper.resolveExpectedPackage("WhatsApp (com.whatsapp)")
+        )
+        assertEquals(
+            "com.google.android.youtube",
+            AppLauncherHelper.resolveExpectedPackage("YouTube")
+        )
+        assertEquals(
+            "com.google.android.apps.youtube.music",
+            AppLauncherHelper.resolveExpectedPackage("YouTube Music")
+        )
+        assertEquals(
+            "com.whatsapp.w4b",
+            AppLauncherHelper.resolveExpectedPackage("WhatsApp Business")
+        )
+        // Must NOT hijack unrelated multi-word app names to hardcoded system packages
+        assertEquals(null, AppLauncherHelper.resolveExpectedPackage("Samsung Gallery"))
+        assertEquals(null, AppLauncherHelper.resolveExpectedPackage("Google Settings"))
+
+        // Strict isTargetAppAlreadyOpen checks (never falsely skip Chrome when a random WebView or partial string matches)
+        assertTrue(AppLauncherHelper.isTargetAppAlreadyOpen("com.android.chrome", "Chrome"))
+        assertFalse(AppLauncherHelper.isTargetAppAlreadyOpen("com.example.webviewapp", "Chrome"))
+        assertFalse(AppLauncherHelper.isTargetAppAlreadyOpen("com.google.android.apps.youtube.music", "YouTube"))
+    }
+
+    @Test
+    fun chainedActions_formatsMultiActionBadgeAndSupportsTeleportAndPeek() {
+        val decision = AgentActionDecision(
+            thought = "Open Chrome and type weather query",
+            action = AgentActionType.OPEN_APP,
+            appNameOrPackage = "Chrome (com.android.chrome)",
+            chainedActions = listOf(
+                ChainedSubAction(
+                    subAgentName = "SubAgent-1 (Open Chrome)",
+                    action = AgentActionType.OPEN_APP,
+                    appNameOrPackage = "Chrome (com.android.chrome)"
+                ),
+                ChainedSubAction(
+                    subAgentName = "SubAgent-2 (Type Search)",
+                    action = AgentActionType.TYPE,
+                    elementId = 4,
+                    targetViewIdName = "url_bar",
+                    targetLabel = "Search or type web address",
+                    text = "Delhi weather today",
+                    pressEnter = true
+                )
+            ),
+            extractedMemoryNote = "Searched Delhi weather on Chrome"
+        )
+        assertTrue(decision.toActionBadge().contains("CHAIN x2"))
+        assertEquals("SubAgent-2 (Type Search)", decision.chainedActions[1].subAgentName)
+        assertEquals("url_bar", decision.chainedActions[1].targetViewIdName)
+        assertEquals("Searched Delhi weather on Chrome", decision.extractedMemoryNote)
+
+        val teleportDecision = AgentActionDecision(
+            thought = "Teleport directly to Wifi settings activity",
+            action = AgentActionType.OPEN_ACTIVITY,
+            appNameOrPackage = "com.android.settings",
+            activityName = "com.android.settings.Settings\$WifiSettingsActivity"
+        )
+        assertTrue(teleportDecision.toActionBadge().startsWith("TELEPORT"))
+
+        val pauseDecision = AgentActionDecision(
+            thought = "Pause for user to solve captcha",
+            action = AgentActionType.PAUSE_FOR_USER,
+            pauseReasonHindi = "दोस्त, कृपया कैप्चा पूरा करें।"
+        )
+        assertEquals("PAUSED BY AI ⏸️", pauseDecision.toActionBadge())
+    }
+
+    @Test
+    fun agentPlanResult_supportsUpfrontInputFieldsDeepAppXRayAndSensitivePermission() {
+        val plan = AgentPlanResult(
+            goalSummary = "Fill form and submit",
+            firstSingleStep = "Open Chrome",
+            steps = listOf("Open Chrome", "Fill form", "Submit"),
+            initialActionHint = "OPEN_APP:Chrome (com.android.chrome)",
+            modelUsed = "gemini-3.7-flash",
+            milestones = listOf("Open Chrome", "Fill form", "Submit"),
+            requestDeepAppInfo = listOf("com.android.chrome"),
+            requiredUserInputsUpfront = listOf(
+                UpfrontInputFieldSpec(
+                    key = "phone_number",
+                    labelHindi = "मोबाइल नंबर यहाँ डालें",
+                    placeholder = "10 अंकों का नंबर"
+                )
+            ),
+            needsPreTaskPermission = false
+        )
+        assertFalse(plan.needsPreTaskPermission)
+        assertEquals(1, plan.requiredUserInputsUpfront.size)
+        assertEquals("phone_number", plan.requiredUserInputsUpfront.first().key)
+    }
+
+    @Test
+    fun highScrollStepsAndChainedActions_supportedWithoutLowHardcodedCaps() {
+        val decision = AgentActionDecision(
+            thought = "Scroll 10 slices down and tap final button",
+            action = AgentActionType.SCROLL,
+            direction = "DOWN",
+            scrollSteps = 10,
+            scrollPixels = 9500,
+            chainedActions = listOf(
+                ChainedSubAction(
+                    subAgentName = "Sub-1",
+                    action = AgentActionType.SCROLL,
+                    direction = "DOWN",
+                    scrollSteps = 10,
+                    scrollPixels = 9500
+                ),
+                ChainedSubAction(
+                    subAgentName = "Sub-2",
+                    action = AgentActionType.CLICK,
+                    targetLabel = "Confirm",
+                    targetViewIdName = "confirm_btn"
+                )
+            )
+        )
+        assertEquals(AgentActionType.SCROLL, decision.action)
+        assertEquals(10, decision.scrollSteps)
+        assertEquals(9500, decision.scrollPixels)
+        assertEquals(2, decision.chainedActions.size)
+        assertEquals(10, decision.chainedActions[0].scrollSteps)
+        assertEquals("confirm_btn", decision.chainedActions[1].targetViewIdName)
+        assertEquals("{\"ok\":true}", SuperAvonAiClient.extractJsonString("```json\n{\"ok\":true}\n```"))
+    }
+
+    @Test
+    fun buildDefaultNextTaskSuggestions_alwaysGeneratesTaskRelatedSuggestionsOnPause() {
+        val suggestions = SuperAvonAiClient.buildDefaultNextTaskSuggestions(
+            goal = "WhatsApp me privacy settings khol kar read receipts off karo",
+            currentPackage = "com.whatsapp",
+            remainingMilestones = listOf(
+                "Click Privacy option in Settings",
+                "Toggle off Read receipts switch"
+            ),
+            searchKeywords = "Privacy Read receipts"
+        )
+        assertEquals(3, suggestions.size)
+        assertTrue(suggestions.first().contains("Click Privacy option in Settings"))
+        assertTrue(suggestions[1].contains("Toggle off Read receipts switch"))
+    }
+
+    @Test
+    fun detectHeyMindWakeWord_matchesEnglishHindiAndExtractsInlineCommand() {
+        val m1 = TapMindVoiceController.detectHeyMindWakeWord("Hey Mind")
+        assertTrue(m1.detected)
+        assertEquals("", m1.inlineCommand)
+
+        val m2 = TapMindVoiceController.detectHeyMindWakeWord("Hey Mind Chrome open karo")
+        assertTrue(m2.detected)
+        assertEquals("Chrome open karo", m2.inlineCommand)
+
+        val m3 = TapMindVoiceController.detectHeyMindWakeWord("हे माइंड, यूट्यूब चलाओ")
+        assertTrue(m3.detected)
+        assertEquals("यूट्यूब चलाओ", m3.inlineCommand)
+
+        val m4 = TapMindVoiceController.detectHeyMindWakeWord("Hello dost aaj mausam kaisa hai")
+        assertFalse(m4.detected)
+    }
+
+    @Test
+    fun aiProviderConfigStore_exposesStrictlyTwoLivePipeModesOnly() {
+        assertEquals(
+            listOf(AiProviderMode.GEMINI_LIVE_WEBSOCKET, AiProviderMode.GROQ_LIVE_PIPE),
+            AiProviderMode.entries
+        )
+
+        val geminiFreeEp = AiProviderConfigStore.resolveEndpoint(
+            AiProviderConfig(mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET)
+        )
+        assertTrue(geminiFreeEp.useGeminiLiveWebSocket)
+        assertTrue(geminiFreeEp.useFirebaseFreeTier)
+        assertFalse(geminiFreeEp.useGeminiDirectApiKey)
+        assertFalse(geminiFreeEp.useGroqLivePipe)
+
+        val geminiDirectEp = AiProviderConfigStore.resolveEndpoint(
+            AiProviderConfig(
+                mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+                geminiProfile = com.example.ai.ProviderProfileConfig(
+                    apiKeys = listOf("AQ.test_express_key", "AIza_backup_key"),
+                    selectedKeyIndex = 0,
+                    selectedModel = "gemini-4-live"
+                )
+            )
+        )
+        assertTrue(geminiDirectEp.useGeminiDirectApiKey)
+        assertFalse(geminiDirectEp.useFirebaseFreeTier)
+        assertEquals("AQ.test_express_key", geminiDirectEp.apiKey)
+        assertEquals(AiProviderConfig.GEMINI_GL_BASE_URL, geminiDirectEp.baseUrl)
+        assertEquals("gemini-4-live", geminiDirectEp.selectedModel)
+
+        val groqEp = AiProviderConfigStore.resolveEndpoint(
+            AiProviderConfig(
+                mode = AiProviderMode.GROQ_LIVE_PIPE,
+                groqProfile = com.example.ai.ProviderProfileConfig(
+                    apiKeys = listOf("gsk_demo_1"),
+                    selectedModel = "llama-3.3-70b-versatile"
+                )
+            )
+        )
+        assertFalse(groqEp.useGeminiLiveWebSocket)
+        assertFalse(groqEp.useFirebaseFreeTier)
+        assertTrue(groqEp.useGroqLivePipe)
+        assertEquals(AiProviderConfig.GROQ_BASE_URL, groqEp.baseUrl)
+        assertEquals("llama-3.3-70b-versatile", groqEp.selectedModel)
+    }
+
+    @Test
+    fun explicitSelfCloseTapMindCommand_onlyMatchesDirectSelfCloseCommands() {
+        assertTrue(SuperAvonAiClient.isExplicitSelfCloseTapMindCommand("TapMind close karo"))
+        assertTrue(SuperAvonAiClient.isExplicitSelfCloseTapMindCommand("Hey Mind band karo"))
+        assertTrue(SuperAvonAiClient.isExplicitSelfCloseTapMindCommand("khud band ho jao"))
+        assertTrue(SuperAvonAiClient.isExplicitSelfCloseTapMindCommand("close yourself"))
+        assertTrue(SuperAvonAiClient.isExplicitSelfCloseTapMindCommand("टैपमाइंड बंद करो"))
+
+        assertFalse(SuperAvonAiClient.isExplicitSelfCloseTapMindCommand("ads band karo"))
+        assertFalse(SuperAvonAiClient.isExplicitSelfCloseTapMindCommand("Hey Mind ads band karo"))
+        assertFalse(SuperAvonAiClient.isExplicitSelfCloseTapMindCommand("TapMind Chrome close karo"))
+        assertFalse(SuperAvonAiClient.isExplicitSelfCloseTapMindCommand("popup band karo"))
+        assertFalse(SuperAvonAiClient.isExplicitSelfCloseTapMindCommand("band karo"))
+        assertFalse(SuperAvonAiClient.isExplicitSelfCloseTapMindCommand("close karo"))
+        assertFalse(SuperAvonAiClient.isExplicitSelfCloseTapMindCommand("stop"))
+    }
+
+    @Test
+    fun nanobrowserTurboEngine_supportsInitialActionsMultiBatchAndSmartAutoVision() {
+        val sparseSnapshot = com.example.agent.ScreenUiSnapshot(
+            packageName = "com.android.chrome",
+            elements = emptyList(),
+            isSensitiveScreen = false
+        )
+        assertTrue(sparseSnapshot.needsVisionScreenshot(lastStepFailed = false, identicalScreenCount = 0, stepNum = 1))
+
+        val ownAppSnapshot = com.example.agent.ScreenUiSnapshot(
+            packageName = "com.aistudio.tapmind.vqxkpm",
+            elements = emptyList(),
+            isSensitiveScreen = false,
+            isOwnTapMindAppScreen = true
+        )
+        assertFalse(ownAppSnapshot.needsVisionScreenshot(lastStepFailed = true, identicalScreenCount = 2, stepNum = 4))
+
+        val planWithInitialActions = AgentPlanResult(
+            goalSummary = "Open Chrome and search weather",
+            firstSingleStep = "Open Chrome",
+            steps = listOf("Open Chrome", "Search weather"),
+            initialActionHint = "OPEN_APP:Chrome (com.android.chrome)",
+            modelUsed = "gemini-3.7-flash",
+            initialActions = listOf(
+                ChainedSubAction(
+                    subAgentName = "Step-1 (OPEN_APP)",
+                    action = AgentActionType.OPEN_APP,
+                    appNameOrPackage = "Chrome (com.android.chrome)"
+                ),
+                ChainedSubAction(
+                    subAgentName = "Step-2 (TYPE)",
+                    action = AgentActionType.TYPE,
+                    targetLabel = "Search or type web address",
+                    text = "Delhi weather today",
+                    pressEnter = true
+                )
+            )
+        )
+        assertEquals(2, planWithInitialActions.initialActions.size)
+        assertEquals(AgentActionType.OPEN_APP, planWithInitialActions.initialActions[0].action)
+        assertEquals(AgentActionType.TYPE, planWithInitialActions.initialActions[1].action)
+
+        val multiActionDecision = AgentActionDecision(
+            thought = "Fill email, fill password, and click Login in one turn",
+            action = AgentActionType.TYPE,
+            elementId = 3,
+            text = "user@example.com",
+            chainedActions = listOf(
+                ChainedSubAction(
+                    subAgentName = "Step-1 (TYPE)",
+                    action = AgentActionType.TYPE,
+                    elementId = 3,
+                    text = "user@example.com",
+                    pressEnter = false,
+                    targetLabel = "Email"
+                ),
+                ChainedSubAction(
+                    subAgentName = "Step-2 (TYPE)",
+                    action = AgentActionType.TYPE,
+                    elementId = 4,
+                    text = "secret123",
+                    pressEnter = false,
+                    targetLabel = "Password"
+                ),
+                ChainedSubAction(
+                    subAgentName = "Step-3 (CLICK)",
+                    action = AgentActionType.CLICK,
+                    elementId = 7,
+                    targetLabel = "Login"
+                )
+            )
+        )
+        assertEquals(3, multiActionDecision.chainedActions.size)
+        assertTrue(multiActionDecision.toActionBadge().contains("CHAIN x3"))
+    }
+
+    @Test
+    fun geminiLiveWebSocket_resolvesModeAndParsesToolBatchesStoppingAfterScroll() {
+        val liveEp = AiProviderConfigStore.resolveEndpoint(
+            AiProviderConfig(mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET)
+        )
+        assertTrue(liveEp.useGeminiLiveWebSocket)
+        assertTrue(liveEp.useFirebaseFreeTier)
+        assertTrue(liveEp.providerLabel.contains("Live WS"))
+
+        val batchArray = kotlinx.serialization.json.JsonArray(
+            listOf(
+                kotlinx.serialization.json.JsonObject(
+                    mapOf(
+                        "action" to kotlinx.serialization.json.JsonPrimitive("CLICK"),
+                        "elementId" to kotlinx.serialization.json.JsonPrimitive(5),
+                        "targetLabel" to kotlinx.serialization.json.JsonPrimitive("Search")
+                    )
+                ),
+                kotlinx.serialization.json.JsonObject(
+                    mapOf(
+                        "action" to kotlinx.serialization.json.JsonPrimitive("SCROLL"),
+                        "direction" to kotlinx.serialization.json.JsonPrimitive("DOWN")
+                    )
+                ),
+                kotlinx.serialization.json.JsonObject(
+                    mapOf(
+                        "action" to kotlinx.serialization.json.JsonPrimitive("CLICK"),
+                        "elementId" to kotlinx.serialization.json.JsonPrimitive(99)
+                    )
+                )
+            )
+        )
+        val parsed = com.example.ai.GeminiLiveWebSocketEngine.parseLiveActionsJsonArray(batchArray)
+        assertEquals(3, parsed.size)
+        assertEquals(AgentActionType.CLICK, parsed[0].action)
+        assertEquals(5, parsed[0].elementId)
+        assertEquals(AgentActionType.SCROLL, parsed[1].action)
+        assertEquals(AgentActionType.CLICK, parsed[2].action)
+        assertEquals(99, parsed[2].elementId)
+
+        val upfrontTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "request_upfront_inputs",
+            args = mapOf(
+                "reasonHindi" to kotlinx.serialization.json.JsonPrimitive("दोस्त, लॉगिन के लिए ईमेल चाहिए।"),
+                "fields" to kotlinx.serialization.json.JsonArray(
+                    listOf(
+                        kotlinx.serialization.json.JsonObject(
+                            mapOf(
+                                "key" to kotlinx.serialization.json.JsonPrimitive("email"),
+                                "labelHindi" to kotlinx.serialization.json.JsonPrimitive("आपका ईमेल आईडी"),
+                                "placeholder" to kotlinx.serialization.json.JsonPrimitive("name@example.com")
+                            )
+                        )
+                    )
+                )
+            ),
+            roundTripMs = 120L,
+            stepNumber = 1,
+            modelTag = "gemini-3.8-live",
+            batchPrefix = "LiveWS"
+        )
+        assertEquals(1, upfrontTurn.upfrontInputsRequested.size)
+        assertEquals("email", upfrontTurn.upfrontInputsRequested.first().key)
+        assertTrue(upfrontTurn.upfrontInputsReasonHindi.contains("ईमेल"))
+    }
+
+    @Test
+    fun groqLivePipe_ranksDiscoveredModelsAndFiltersAudioGuardModels() {
+        // Dynamic metadata ranking sorts purely by contextWindow desc -> created desc with ZERO hardcoded model names
+        val metadataRanked = com.example.ai.GroqLivePipeEngine.rankDiscoveredGroqModelsWithMetadata(
+            listOf(
+                com.example.ai.GroqLivePipeEngine.Companion.GroqModelDescriptor("whisper-large-v3-turbo", contextWindow = 131_072L, created = 999L),
+                com.example.ai.GroqLivePipeEngine.Companion.GroqModelDescriptor("meta-llama/llama-prompt-guard-2-86m", contextWindow = 131_072L, created = 999L),
+                com.example.ai.GroqLivePipeEngine.Companion.GroqModelDescriptor("custom/older-small-model", contextWindow = 8_192L, created = 100L),
+                com.example.ai.GroqLivePipeEngine.Companion.GroqModelDescriptor("custom/large-ctx-model", contextWindow = 131_072L, created = 500L),
+                com.example.ai.GroqLivePipeEngine.Companion.GroqModelDescriptor("custom/large-ctx-newer-model", contextWindow = 131_072L, created = 900L)
+            )
+        )
+        assertFalse(metadataRanked.contains("whisper-large-v3-turbo"))
+        assertFalse(metadataRanked.contains("meta-llama/llama-prompt-guard-2-86m"))
+        assertEquals("custom/large-ctx-newer-model", metadataRanked[0])
+        assertEquals("custom/large-ctx-model", metadataRanked[1])
+        assertEquals("custom/older-small-model", metadataRanked[2])
+
+        val filteredOrder = com.example.ai.GroqLivePipeEngine.rankDiscoveredGroqModels(
+            listOf(
+                "whisper-large-v3",
+                "playai-tts",
+                "custom/chat-model-a",
+                "custom/chat-model-b"
+            )
+        )
+        assertEquals(listOf("custom/chat-model-a", "custom/chat-model-b"), filteredOrder)
+
+        assertTrue(com.example.ai.GroqLivePipeEngine.isVisionCapableGroqModel("meta-llama/llama-3.2-11b-vision-instruct"))
+        assertTrue(com.example.ai.GroqLivePipeEngine.isVisionCapableGroqModel("qwen/qwen2.5-vl-32b-instruct"))
+        assertTrue(com.example.ai.GroqLivePipeEngine.isVisionCapableGroqModel("custom-multimodal-model"))
+        assertFalse(com.example.ai.GroqLivePipeEngine.isVisionCapableGroqModel("openai/gpt-oss-20b"))
+
+        val waitMs = com.example.ai.GroqLivePipeEngine.parseRetryAfterMs(
+            "Rate limit reached... Please try again in 15.33s. Need more tokens?",
+            null
+        )
+        assertTrue(waitMs in 15_000L..16_500L)
+
+        val compacted = com.example.ai.GroqLivePipeEngine.compactHistoricalScreenText(
+            "STEP #3 | APP: com.android.chrome | OK: true\nRESULT: Clicked Search\nLIVE_SCREEN_UI:\n[1] Huge dump..."
+        )
+        assertTrue(compacted.contains("Clicked Search"))
+        assertFalse(compacted.contains("Huge dump"))
+    }
+
+    @Test
+    fun livePipeProtocol_parsesSmartWaitAndWatchDeepBreakdownAndFullAutonomyActions() {
+        val waitTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "wait_and_watch",
+            args = mapOf(
+                "waitSeconds" to kotlinx.serialization.json.JsonPrimitive(120),
+                "waitUntilText" to kotlinx.serialization.json.JsonPrimitive("Open,Uninstall"),
+                "reasonHindi" to kotlinx.serialization.json.JsonPrimitive("दोस्त, ऐप डाउनलोड हो रहा है, मैं इंतज़ार कर रहा हूँ।"),
+                "completedMilestoneIndex" to kotlinx.serialization.json.JsonPrimitive(2)
+            ),
+            roundTripMs = 95L,
+            stepNumber = 3,
+            modelTag = "gemini-3.8-live",
+            batchPrefix = "LiveWS"
+        )
+        assertEquals(AgentActionType.WAIT, waitTurn.decision.action)
+        assertEquals(120, waitTurn.decision.waitSeconds)
+        assertEquals("Open,Uninstall", waitTurn.decision.waitUntilText)
+        assertEquals(2, waitTurn.decision.completedMilestoneIndex)
+        assertTrue(waitTurn.decision.toActionBadge().contains("SMART WAIT 120s"))
+
+        val clampedWaitTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "wait_and_watch",
+            args = mapOf("waitSeconds" to kotlinx.serialization.json.JsonPrimitive(9999)),
+            roundTripMs = 80L,
+            stepNumber = 4,
+            modelTag = "groq-live",
+            batchPrefix = "GroqLive"
+        )
+        assertEquals(600, clampedWaitTurn.decision.waitSeconds)
+
+        val deepTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "execute_actions",
+            args = mapOf(
+                "thought" to kotlinx.serialization.json.JsonPrimitive("Deep plan + long click and normalized tap"),
+                "spokenHindi" to kotlinx.serialization.json.JsonPrimitive("मैं पूरा प्लान बनाकर आगे बढ़ रहा हूँ।"),
+                "milestones" to kotlinx.serialization.json.JsonArray(
+                    listOf(
+                        kotlinx.serialization.json.JsonPrimitive("Open Play Store"),
+                        kotlinx.serialization.json.JsonPrimitive("Search target app"),
+                        kotlinx.serialization.json.JsonPrimitive("Tap Install and wait until Open appears"),
+                        kotlinx.serialization.json.JsonPrimitive("Launch installed app")
+                    )
+                ),
+                "updatedMilestones" to kotlinx.serialization.json.JsonArray(
+                    listOf(
+                        kotlinx.serialization.json.JsonPrimitive("Wait for download to reach 100%"),
+                        kotlinx.serialization.json.JsonPrimitive("Tap Open button")
+                    )
+                ),
+                "successCriteria" to kotlinx.serialization.json.JsonPrimitive("Open button visible and app launched"),
+                "actions" to kotlinx.serialization.json.JsonArray(
+                    listOf(
+                        kotlinx.serialization.json.JsonObject(
+                            mapOf(
+                                "action" to kotlinx.serialization.json.JsonPrimitive("LONG_CLICK"),
+                                "elementId" to kotlinx.serialization.json.JsonPrimitive(12),
+                                "targetLabel" to kotlinx.serialization.json.JsonPrimitive("Download link"),
+                                "targetViewIdName" to kotlinx.serialization.json.JsonPrimitive("dl_link")
+                            )
+                        ),
+                        kotlinx.serialization.json.JsonObject(
+                            mapOf(
+                                "action" to kotlinx.serialization.json.JsonPrimitive("TAP_XY"),
+                                "x" to kotlinx.serialization.json.JsonPrimitive(920),
+                                "y" to kotlinx.serialization.json.JsonPrimitive(110)
+                            )
+                        ),
+                        kotlinx.serialization.json.JsonObject(
+                            mapOf(
+                                "action" to kotlinx.serialization.json.JsonPrimitive("WAIT"),
+                                "waitSeconds" to kotlinx.serialization.json.JsonPrimitive(30),
+                                "waitUntilText" to kotlinx.serialization.json.JsonPrimitive("Completed")
+                            )
+                        ),
+                        kotlinx.serialization.json.JsonObject(
+                            mapOf(
+                                "action" to kotlinx.serialization.json.JsonPrimitive("CLICK"),
+                                "elementId" to kotlinx.serialization.json.JsonPrimitive(99)
+                            )
+                        )
+                    )
+                )
+            ),
+            roundTripMs = 140L,
+            stepNumber = 1,
+            modelTag = "gemini-3.8-live",
+            batchPrefix = "LiveWS"
+        )
+        assertEquals(4, deepTurn.milestones.size)
+        assertEquals(2, deepTurn.updatedMilestones?.size)
+        assertEquals("Open button visible and app launched", deepTurn.successCriteria)
+        // Full AI batch is preserved (including follow-up actions after WAIT) so AI is never artificially truncated!
+        assertEquals(4, deepTurn.decision.chainedActions.size)
+        assertEquals(AgentActionType.LONG_CLICK, deepTurn.decision.chainedActions[0].action)
+        assertEquals("dl_link", deepTurn.decision.chainedActions[0].targetViewIdName)
+        assertEquals(AgentActionType.TAP_XY, deepTurn.decision.chainedActions[1].action)
+        assertEquals(920, deepTurn.decision.chainedActions[1].x)
+        assertEquals(110, deepTurn.decision.chainedActions[1].y)
+        assertEquals(AgentActionType.WAIT, deepTurn.decision.chainedActions[2].action)
+        assertEquals(30, deepTurn.decision.chainedActions[2].waitSeconds)
+        assertEquals("Completed", deepTurn.decision.chainedActions[2].waitUntilText)
+        assertEquals(AgentActionType.CLICK, deepTurn.decision.chainedActions[3].action)
+        assertEquals(99, deepTurn.decision.chainedActions[3].elementId)
+
+        val verifiedEditTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "execute_actions",
+            args = mapOf(
+                "thought" to kotlinx.serialization.json.JsonPrimitive("Verify previous search and add login step"),
+                "lastStepVerified" to kotlinx.serialization.json.JsonPrimitive(true),
+                "verificationNote" to kotlinx.serialization.json.JsonPrimitive("Search results loaded properly; next click aligns with goal"),
+                "completedMilestoneIndex" to kotlinx.serialization.json.JsonPrimitive(1),
+                "addMilestones" to kotlinx.serialization.json.JsonArray(
+                    listOf(kotlinx.serialization.json.JsonPrimitive("Handle unexpected promo dialog"))
+                ),
+                "removeMilestoneIndices" to kotlinx.serialization.json.JsonArray(
+                    listOf(kotlinx.serialization.json.JsonPrimitive(3))
+                ),
+                "planChangeReason" to kotlinx.serialization.json.JsonPrimitive("Already signed in; promo popup appeared"),
+                "actions" to kotlinx.serialization.json.JsonArray(
+                    listOf(
+                        kotlinx.serialization.json.JsonObject(
+                            mapOf(
+                                "action" to kotlinx.serialization.json.JsonPrimitive("CLICK"),
+                                "elementId" to kotlinx.serialization.json.JsonPrimitive(4),
+                                "targetLabel" to kotlinx.serialization.json.JsonPrimitive("Close")
+                            )
+                        )
+                    )
+                )
+            ),
+            roundTripMs = 110L,
+            stepNumber = 2,
+            modelTag = "gemini-3.8-live",
+            batchPrefix = "LiveWS"
+        )
+        assertEquals(true, verifiedEditTurn.decision.lastStepVerified)
+        assertTrue(verifiedEditTurn.decision.verificationNote.contains("Search results loaded"))
+        assertEquals(listOf("Handle unexpected promo dialog"), verifiedEditTurn.addMilestones)
+        assertEquals(listOf(3), verifiedEditTurn.removeMilestoneIndices)
+        assertEquals("Already signed in; promo popup appeared", verifiedEditTurn.planChangeReason)
+
+        val finishTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "finish_task",
+            args = mapOf(
+                "thought" to kotlinx.serialization.json.JsonPrimitive("Alarm 7:00 AM is visibly enabled"),
+                "verificationEvidence" to kotlinx.serialization.json.JsonPrimitive("7:00 AM • Alarm set for 8 hours"),
+                "completedGoalCheck" to kotlinx.serialization.json.JsonPrimitive("Matches requested 7 AM alarm"),
+                "completedMilestoneIndex" to kotlinx.serialization.json.JsonPrimitive(2),
+                "summaryHindi" to kotlinx.serialization.json.JsonPrimitive("सुबह 7 बजे का अलार्म सेट हो गया है।")
+            ),
+            roundTripMs = 90L,
+            stepNumber = 4,
+            modelTag = "gemini-3.8-live",
+            batchPrefix = "LiveWS"
+        )
+        assertEquals(AgentActionType.DONE, finishTurn.decision.action)
+        assertEquals("7:00 AM • Alarm set for 8 hours", finishTurn.decision.verificationEvidence)
+        assertEquals("Matches requested 7 AM alarm", finishTurn.decision.verificationNote)
+        assertEquals(2, finishTurn.decision.completedMilestoneIndex)
+    }
+
+    @Test
+    fun independentProviderProfiles_persistSeparatelyAndFailoverMultiKeysInOrder() {
+        val original = AiProviderConfig(
+            mode = AiProviderMode.GROQ_LIVE_PIPE,
+            geminiProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("AQ.gemini_primary", "AIza_gemini_backup1", "AIza_gemini_backup2"),
+                selectedKeyIndex = 1,
+                selectedModel = "gemini-2.5-pro",
+                cachedFetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro")
+            ),
+            groqProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("gsk_groq_1", "gsk_groq_2"),
+                selectedKeyIndex = 0,
+                selectedModel = "qwen/qwen3.8-27b",
+                cachedFetchedModels = listOf("qwen/qwen3.8-27b", "openai/gpt-oss-20b")
+            )
+        )
+
+        // Primary selected index comes first, followed by backup keys for automatic fallback
+        assertEquals(
+            listOf("AIza_gemini_backup1", "AQ.gemini_primary", "AIza_gemini_backup2"),
+            original.geminiProfile.orderedKeysForFailover()
+        )
+        assertEquals(
+            listOf("gsk_groq_1", "gsk_groq_2"),
+            original.groqProfile.orderedKeysForFailover()
+        )
+
+        // JSON round-trip preserves BOTH independent roots and their selected models completely intact
+        val json = AiProviderConfigStore.serializeConfig(original)
+        val restored = AiProviderConfigStore.deserializeConfig(json)!!
+        assertEquals(AiProviderMode.GROQ_LIVE_PIPE, restored.mode)
+        assertEquals("gemini-2.5-pro", restored.geminiProfile.selectedModel)
+        assertEquals(1, restored.geminiProfile.selectedKeyIndex)
+        assertEquals("qwen/qwen3.8-27b", restored.groqProfile.selectedModel)
+        assertEquals(listOf("gemini-2.5-flash", "gemini-2.5-pro"), restored.geminiProfile.cachedFetchedModels)
+
+        // Switching mode does NOT alter the other provider's saved model or keys
+        val switchedToGemini = restored.copy(mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET)
+        assertEquals("gemini-2.5-pro", switchedToGemini.selectedModel)
+        assertEquals("qwen/qwen3.8-27b", switchedToGemini.groqProfile.selectedModel)
+
+        // BuildConfig demo keys never leak placeholders (YOUR_*); if real keys exist in BuildConfig, they auto-seed slot #1
+        val seededDefaults = AiProviderConfigStore.createDefaultInitialConfig()
+        assertFalse(seededDefaults.groqProfile.apiKeys.any { it.contains("YOUR_GROQ_API_KEY") })
+        assertFalse(seededDefaults.geminiProfile.apiKeys.any { it.contains("YOUR_GEMINI_API_KEY") })
+        val groqBuildKey = AiProviderConfigStore.configuredBuildGroqApiKey()
+        val geminiBuildKey = AiProviderConfigStore.configuredBuildGeminiApiKey()
+        if (groqBuildKey.isNotBlank()) {
+            assertTrue(seededDefaults.groqProfile.apiKeys.contains(groqBuildKey))
+        }
+        if (geminiBuildKey.isNotBlank()) {
+            assertTrue(seededDefaults.geminiProfile.apiKeys.contains(geminiBuildKey))
+            assertEquals(geminiBuildKey, seededDefaults.geminiProfile.primaryApiKey())
+            if (geminiBuildKey.startsWith("AIza")) {
+                val defaultEp = AiProviderConfigStore.resolveEndpoint(seededDefaults)
+                assertTrue(defaultEp.useGeminiDirectApiKey)
+                assertEquals(AiProviderConfig.GEMINI_GL_BASE_URL, defaultEp.baseUrl)
+            }
+        }
+
+        // Gemini endpoint routing uses generativelanguage.googleapis.com for both AIza and new AI Studio AQ. keys,
+        // and only falls back to aiplatform.googleapis.com if a key is explicitly marked Vertex-Express-only
+        val aizaEndpoints = com.example.ai.GeminiDirectKeyLiveEngine.buildGenerateEndpoints("AIzaSyTest123", "gemini-2.5-flash")
+        assertTrue(aizaEndpoints.all { it.contains("generativelanguage.googleapis.com") })
+        val aqAiStudioEndpoints = com.example.ai.GeminiDirectKeyLiveEngine.buildGenerateEndpoints("AQ.Ab8Test123", "gemini-2.5-flash")
+        assertTrue(aqAiStudioEndpoints.all { it.contains("generativelanguage.googleapis.com") })
+        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.supportsGenerativeLanguageBidi("AQ.Ab8Test123"))
+
+        com.example.ai.GeminiDirectKeyLiveEngine.markVertexExpressOnlyKey("AQ.VertexOnlyTest123")
+        val vertexOnlyEndpoints = com.example.ai.GeminiDirectKeyLiveEngine.buildGenerateEndpoints("AQ.VertexOnlyTest123", "gemini-2.5-flash")
+        assertTrue(vertexOnlyEndpoints.first().contains("aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash"))
+        assertFalse(vertexOnlyEndpoints.any { it.contains("generativelanguage.googleapis.com") })
+        assertFalse(com.example.ai.GeminiDirectKeyLiveEngine.supportsGenerativeLanguageBidi("AQ.VertexOnlyTest123"))
+
+        val parsedGeminiModels = mutableListOf<String>()
+        com.example.ai.GeminiDirectKeyLiveEngine.parseGeminiModelsJson(
+            """{"models":[
+                {"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]},
+                {"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]},
+                {"name":"models/gemini-2.5-flash-image","supportedGenerationMethods":["generateContent"]},
+                {"name":"models/gemini-2.5-flash-preview-tts","supportedGenerationMethods":["generateContent"]},
+                {"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]},
+                {"name":"models/gemini-3.1-flash-live-preview","supportedGenerationMethods":["bidiGenerateContent"]},
+                {"name":"models/gemini-4-live","supportedGenerationMethods":["bidiGenerateContent"]},
+                {"name":"models/gemini-4-live-translate","supportedGenerationMethods":["bidiGenerateContent"]}
+            ]}""",
+            parsedGeminiModels
+        )
+        val rankedGemini = com.example.ai.GeminiDirectKeyLiveEngine.rankDiscoveredGeminiModels(parsedGeminiModels)
+        assertTrue(rankedGemini.contains("gemini-2.5-flash"))
+        assertTrue(rankedGemini.contains("gemini-3.1-flash-live-preview"))
+        assertTrue(rankedGemini.contains("gemini-4-live"))
+        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel("gemini-4-live"))
+        assertFalse(rankedGemini.contains("gemini-4-live-translate"))
+        assertFalse(rankedGemini.contains("gemini-2.5-pro"))
+        assertFalse(rankedGemini.contains("gemini-2.5-flash-image"))
+        assertFalse(rankedGemini.contains("gemini-2.5-flash-preview-tts"))
+        assertFalse(rankedGemini.contains("text-embedding-004"))
+
+        // Strict Free-Tier filter & config sanitizer remove paid Gemini models and stale non-existent Groq IDs
+        assertFalse(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-3-pro-preview"))
+        assertFalse(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-4-argon"))
+        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-2.5-flash-lite"))
+        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-2.5-flash-native-audio-preview-12-2025"))
+        val sanitized = AiProviderConfigStore.sanitizeConfig(original)
+        assertEquals("", sanitized.geminiProfile.selectedModel)
+        assertEquals(listOf("gemini-2.5-flash"), sanitized.geminiProfile.cachedFetchedModels)
+        assertEquals("", sanitized.groqProfile.selectedModel)
+        assertEquals(listOf("openai/gpt-oss-20b"), sanitized.groqProfile.cachedFetchedModels)
+
+        val vertexPublisherParsed = mutableListOf<String>()
+        com.example.ai.GeminiDirectKeyLiveEngine.parseGeminiModelsJson(
+            """{"publisherModels":[
+                {"name":"publishers/google/models/gemini-2.5-flash"},
+                {"name":"publishers/google/models/gemini-3.8-flash"},
+                {"name":"publishers/google/models/gemini-2.5-pro"}
+            ]}""",
+            vertexPublisherParsed
+        )
+        assertEquals(listOf("gemini-2.5-flash", "gemini-3.8-flash"), vertexPublisherParsed)
+    }
+
+    @Test
+    fun liveVideoStreamingAndZeroSkipScrollRule_enabledOnGeminiLiveEngines() {
+        val directLiveEngine = com.example.ai.GeminiDirectKeyLiveEngine(
+            apiKeys = listOf("AQ.test_key"),
+            selectedKeyIndex = 0,
+            preferredModel = "gemini-4-live"
+        )
+        // Before connect(), live WebSocket is not open yet so supportsLiveVideoStream stays false cleanly
+        assertFalse(directLiveEngine.supportsLiveVideoStream)
+        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel("gemini-4-live"))
+        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel("gemini-3.1-flash-live-preview"))
+        assertFalse(com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel("gemini-2.5-flash"))
+
+        val firebaseLiveEngine = com.example.ai.GeminiLiveWebSocketEngine(
+            preferredModel = "gemini-2.5-flash-native-audio-preview-12-2025"
+        )
+        assertFalse(firebaseLiveEngine.supportsLiveVideoStream)
+
+        val groqEngine = com.example.ai.GroqLivePipeEngine(
+            apiKeys = listOf("gsk_test"),
+            selectedKeyIndex = 0,
+            preferredModel = "openai/gpt-oss-20b"
+        )
+        assertFalse(groqEngine.supportsLiveVideoStream)
+
+        assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("ZERO-SKIP SCROLL RULE"))
+    }
+
+    @Test
+    fun sequentialVerificationAndAntiFakeCompletion_guardsPreventJumpingAndFakeDone() {
+        // 1. Phone commands are NEVER misclassified as pure chat-only goals
+        assertFalse(com.example.ai.LivePipeProtocol.isLikelyPureConversationalGoal("Chrome khol ke weather search karo"))
+        assertFalse(com.example.ai.LivePipeProtocol.isLikelyPureConversationalGoal("WhatsApp open karo"))
+        assertFalse(com.example.ai.LivePipeProtocol.isLikelyPureConversationalGoal("Settings me WiFi on karo"))
+        assertTrue(com.example.ai.LivePipeProtocol.isLikelyPureConversationalGoal("hello dost kaise ho"))
+
+        // 2. Sequential verification lock: must NOT jump over unverified #0 or tick unconfirmed step
+        val milestones = listOf("Open Chrome", "Search Delhi weather", "Verify temperature")
+        val completed = mutableSetOf<Int>()
+
+        // Attempting to jump directly to #1 while #0 is active -> BLOCKED!
+        val jumpAttempt = com.example.agent.TapMindAgentService.verifyAndAdvanceSequentialMilestone(
+            milestones = milestones,
+            completedMilestones = completed,
+            stepNum = 2,
+            lastStepConfirmedSuccess = false,
+            decision = AgentActionDecision(
+                thought = "Jump straight to search",
+                action = AgentActionType.TYPE,
+                lastStepVerified = true,
+                completedMilestoneIndex = 1
+            )
+        )
+        assertTrue(jumpAttempt.wasOutOfOrderJump)
+        assertTrue(jumpAttempt.blockedReason.isNotBlank())
+        assertTrue(completed.isEmpty())
+
+        // Attempting to mark #0 complete when lastStepConfirmedSuccess == false -> BLOCKED!
+        val unconfirmedZero = com.example.agent.TapMindAgentService.verifyAndAdvanceSequentialMilestone(
+            milestones = milestones,
+            completedMilestones = completed,
+            stepNum = 2,
+            lastStepConfirmedSuccess = false,
+            decision = AgentActionDecision(
+                thought = "Claiming Chrome opened without confirmation",
+                action = AgentActionType.CLICK,
+                lastStepVerified = true,
+                completedMilestoneIndex = 0
+            )
+        )
+        assertFalse(unconfirmedZero.wasOutOfOrderJump)
+        assertTrue(unconfirmedZero.blockedReason.isNotBlank())
+        assertFalse(0 in completed)
+
+        // Marking #0 complete when AI itself says lastStepVerified == false -> BLOCKED!
+        val aiRejectedZero = com.example.agent.TapMindAgentService.verifyAndAdvanceSequentialMilestone(
+            milestones = milestones,
+            completedMilestones = completed,
+            stepNum = 2,
+            lastStepConfirmedSuccess = true,
+            decision = AgentActionDecision(
+                thought = "Screen changed to wrong dialog",
+                action = AgentActionType.BACK,
+                lastStepVerified = false,
+                completedMilestoneIndex = 0
+            )
+        )
+        assertTrue(aiRejectedZero.blockedReason.isNotBlank())
+        assertFalse(0 in completed)
+
+        // Marking #0 complete ONLY when BOTH mechanical confirmation & AI verification pass -> ADVANCED to #1!
+        val validZero = com.example.agent.TapMindAgentService.verifyAndAdvanceSequentialMilestone(
+            milestones = milestones,
+            completedMilestones = completed,
+            stepNum = 2,
+            lastStepConfirmedSuccess = true,
+            decision = AgentActionDecision(
+                thought = "Chrome opened cleanly; now type query",
+                action = AgentActionType.TYPE,
+                lastStepVerified = true,
+                verificationNote = "Chrome URL bar visible",
+                completedMilestoneIndex = 0
+            )
+        )
+        assertEquals("", validZero.blockedReason)
+        assertEquals(0, validZero.advancedMilestoneIndex)
+        assertEquals(setOf(0), completed)
+
+        // 3. Strict anti-fake-complete evidence verification
+        assertFalse(
+            com.example.agent.TapMindAgentService.verifyEvidenceAgainstLiveScreenStrict(
+                evidenceText = "Chrome opened done successfully",
+                packageName = "com.android.chrome",
+                visibleLabels = listOf("Search or type URL", "Google", "Discover")
+            )
+        )
+        assertFalse(
+            com.example.agent.TapMindAgentService.verifyEvidenceAgainstLiveScreenStrict(
+                evidenceText = "Delhi weather 34°C Sunny shown",
+                packageName = "com.android.chrome",
+                visibleLabels = listOf("Search or type URL", "Google", "Chrome")
+            )
+        )
+        assertTrue(
+            com.example.agent.TapMindAgentService.verifyEvidenceAgainstLiveScreenStrict(
+                evidenceText = "Delhi weather 34°C Sunny visible",
+                packageName = "com.android.chrome",
+                visibleLabels = listOf("Delhi weather", "34°C", "Sunny", "Humidity 42%")
+            )
+        )
+    }
+
+    @Test
+    fun scrollLoopBreaker_detectsOscillationAndConsecutiveScrollLoops() {
+        // 1-2 scrolls in a row should NOT trigger the hard block (allows normal page exploration)
+        assertFalse(
+            com.example.agent.TapMindAgentService.hasScrollLoopOrOscillation(
+                directions = listOf("DOWN", "DOWN"),
+                consecutiveCount = 2
+            )
+        )
+
+        // Oscillating DOWN -> UP -> DOWN across 3 scrolls triggers hard scroll-loop breaker
+        assertTrue(
+            com.example.agent.TapMindAgentService.hasScrollLoopOrOscillation(
+                directions = listOf("DOWN", "UP", "DOWN"),
+                consecutiveCount = 3
+            )
+        )
+
+        // 4+ consecutive same-direction scrolls without clicking/acting also triggers breaker
+        assertTrue(
+            com.example.agent.TapMindAgentService.hasScrollLoopOrOscillation(
+                directions = listOf("DOWN", "DOWN", "DOWN", "DOWN"),
+                consecutiveCount = 4
+            )
+        )
+
+        // Single direction for 3 scrolls is allowed (long list scanning) until 4th consecutive scroll
+        assertFalse(
+            com.example.agent.TapMindAgentService.hasScrollLoopOrOscillation(
+                directions = listOf("DOWN", "DOWN", "DOWN"),
+                consecutiveCount = 3
+            )
+        )
+    }
+
+    @Test
+    fun taskCompletionGuard_blocksQueryEchoFakeCompleteAndAlwaysAnnouncesCompletion() {
+        // Merely echoing typed query text from an editable input box must be BLOCKED (zero hardcoding!)
+        assertFalse(
+            com.example.agent.TapMindAgentService.verifyEvidenceAgainstLiveScreenStrict(
+                evidenceText = "Delhi weather",
+                packageName = "com.android.chrome",
+                visibleLabels = listOf("Delhi weather", "Search"),
+                editableLabels = listOf("Delhi weather"),
+                alreadySearchedQuery = "Delhi weather"
+            )
+        )
+
+        // Genuine non-editable result text on screen passes cleanly
+        assertTrue(
+            com.example.agent.TapMindAgentService.verifyEvidenceAgainstLiveScreenStrict(
+                evidenceText = "34°C Mostly Sunny Humidity 42%",
+                packageName = "com.android.chrome",
+                visibleLabels = listOf("Delhi weather", "34°C", "Mostly Sunny", "Humidity 42%"),
+                editableLabels = listOf("Delhi weather"),
+                alreadySearchedQuery = "Delhi weather"
+            )
+        )
+
+        // Guaranteed Hindi completion announcement even if raw spokenHindi is blank or omits completion words
+        val emptyFallback = com.example.agent.TapMindAgentService.buildCompletionAnnouncementHindi(
+            rawSpokenHindi = "",
+            thought = "Done",
+            activeGoal = "Open YouTube"
+        )
+        assertTrue(emptyFallback.contains("पूरा"))
+
+        val partialSpoken = com.example.agent.TapMindAgentService.buildCompletionAnnouncementHindi(
+            rawSpokenHindi = "मौसम 34 डिग्री है।",
+            thought = "Done",
+            activeGoal = "Check weather"
+        )
+        assertTrue(partialSpoken.contains("पूरा"))
+    }
+
+    @Test
+    fun smartBandHardwareLockAndWavHeaderParser_workAccurately() {
+        // When hardware lock is ON and M3 Band MAC is bound, only matching band passes
+        assertTrue(
+            com.example.band.TapMindBluetoothBandManager.matchesAuthorizedBand(
+                deviceName = "M3",
+                deviceAddress = "AA:BB:CC:11:22:33",
+                authorizedName = "M3",
+                authorizedAddress = "AA:BB:CC:11:22:33",
+                hardwareLockEnabled = true
+            )
+        )
+        assertFalse(
+            com.example.band.TapMindBluetoothBandManager.matchesAuthorizedBand(
+                deviceName = "Other Speaker",
+                deviceAddress = "FF:EE:DD:99:88:77",
+                authorizedName = "M3",
+                authorizedAddress = "AA:BB:CC:11:22:33",
+                hardwareLockEnabled = true
+            )
+        )
+
+        // Valid 44-byte RIFF/WAVE header parses exact PCM sample rate, channels, bits & data length
+        val wav = java.nio.ByteBuffer.allocate(60).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(52)
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16)
+            putShort(1) // PCM
+            putShort(1) // Mono
+            putInt(22050)
+            putInt(44100)
+            putShort(2)
+            putShort(16)
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(16)
+            put(ByteArray(16))
+        }.array()
+        val parsed = com.example.band.TapMindBandAudioEngine.parseWavHeader(wav)
+        assertEquals(22050, parsed?.sampleRate)
+        assertEquals(1, parsed?.channels)
+        assertEquals(16, parsed?.bitsPerSample)
+        assertEquals(44, parsed?.dataOffset)
+        assertEquals(16, parsed?.dataLength)
+    }
+
+    @Test
+    fun normalAiUtilities_parseTimersTranslatorMemoryAndLectureNotesJson() {
+        val studyTimer = com.example.band.TapMindUtilityEngine.parseTimerCommand("25 minute ka study timer lagao")
+        assertEquals(25 * 60, studyTimer?.durationSeconds)
+        assertEquals("Study Timer", studyTimer?.label)
+
+        val cancelTimer = com.example.band.TapMindUtilityEngine.parseTimerCommand("timer cancel karo")
+        assertTrue(cancelTimer?.isCancelRequest == true)
+
+        assertEquals(
+            com.example.agent.TranslatorDirection.HI_TO_EN,
+            com.example.band.TapMindUtilityEngine.parseTranslatorToggleCommand("hindi to english translator on karo")
+        )
+        assertEquals(
+            com.example.agent.TranslatorDirection.OFF,
+            com.example.band.TapMindUtilityEngine.parseTranslatorToggleCommand("translator band karo")
+        )
+
+        val (cleanReply, extractedMem) = com.example.ai.TapMindNormalAiEngine.extractAndStripMemoryDirectives(
+            "बिल्कुल राहुल, मैं याद रखूँगा कि आप NEET की तैयारी कर रहे हैं।\n[MEMORY_SAVE: Target Exam=NEET 2026]"
+        )
+        assertFalse(cleanReply.contains("MEMORY_SAVE"))
+        assertEquals(listOf("Target Exam" to "NEET 2026"), extractedMem)
+
+        val notes = com.example.notes.NotesPdfGenerator.parseStructuredNotesJson(
+            """```json
+            {"title":"Newton Laws of Motion","subject":"Physics","keyHighlights":["Inertia","F = ma"],"bulletPoints":["First law defines inertia"],"definitionsOrFormulas":["F = m * a"],"revisionQa":["Q: Unit of force? A: Newton"],"spokenSummaryHindi":"न्यूटन के नियमों के शॉर्ट नोट्स तैयार हैं।"}
+            ```"""
+        )
+        assertEquals("Newton Laws of Motion", notes.title)
+        assertEquals("Physics", notes.subject)
+        assertTrue(notes.toReadableMarkdown().contains("F = m * a"))
+    }
+
+    @Test
+    fun intentRouter_parsesTaskAndNormalJsonStrictlyWithoutHardcoding() {
+        val taskDecision = com.example.ai.TapMindIntentRouter.parseIntentRouteJson(
+            """```json
+            {"route":"TASK","reason":"User wants to open WhatsApp and message Rahul"}
+            ```"""
+        )
+        assertEquals(com.example.ai.AutoRouteTarget.TASK, taskDecision.target)
+        assertTrue(taskDecision.reason.contains("WhatsApp"))
+
+        val normalDecision = com.example.ai.TapMindIntentRouter.parseIntentRouteJson(
+            """{"route":"NORMAL","reason":"General science question about black holes"}"""
+        )
+        assertEquals(com.example.ai.AutoRouteTarget.NORMAL, normalDecision.target)
+        assertTrue(normalDecision.reason.contains("black holes"))
+
+        val bareTokenFallback = com.example.ai.TapMindIntentRouter.parseIntentRouteJson("TASK")
+        assertEquals(com.example.ai.AutoRouteTarget.TASK, bareTokenFallback.target)
+    }
+
+    @Test
+    fun normalLiveWsEngineAndSeparatedHistories_areConfiguredProperly() {
+        val candidates = com.example.ai.NormalLiveWebSocketEngine.LIVE_CANDIDATE_MODELS
+        assertTrue(candidates.isNotEmpty())
+        assertEquals("gemini-4-live", candidates.first())
+        assertTrue(candidates.size >= 3)
+
+        val taskSession = com.example.data.ChatSessionEntity(
+            title = "Open YouTube",
+            modeType = com.example.data.ChatSessionEntity.MODE_TASK
+        )
+        val normalSession = com.example.data.ChatSessionEntity(
+            title = "Live Physics Chat",
+            modeType = com.example.data.ChatSessionEntity.MODE_NORMAL
+        )
+        assertEquals("TASK", taskSession.modeType)
+        assertEquals("NORMAL", normalSession.modeType)
+        assertTrue(taskSession.modeType != normalSession.modeType)
+
+        // Normal AI Mode unlocked by default for immediate testing while keeping phone speaker muted
+        val defaultBandState = com.example.band.BluetoothBandState()
+        assertFalse(defaultBandState.hardwareLockEnabled)
+        assertTrue(defaultBandState.isAppUnlockedForBand)
+        assertFalse(defaultBandState.isAudioOutputPermitted)
+    }
+
+    @Test
+    fun persistentTaskLiveWsAndLiveGoogleSearch_wiredInBothModes() {
+        // 1. Live Web Search uses non-reserved `web_search_live` tool name (avoiding Gemini reserved `google_search` conflict)
+        assertEquals("web_search_live", com.example.ai.TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH)
+        val searchTool = com.example.ai.TapMindLiveGoogleSearchEngine.buildWebSearchToolDeclaration()
+        assertTrue(searchTool.toString().isNotBlank())
+
+        // 2. Task Mode Gemini Live WebSocket uses gemini-4-live primary model and registers 7 tools (web_search_live + 6 agent tools)
+        assertEquals("gemini-4-live", com.example.ai.GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL)
+        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(com.example.ai.GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL))
+        val taskTools = com.example.ai.GeminiLiveWebSocketEngine.buildLiveAgentTools()
+        assertEquals(7, taskTools.size)
+
+        // 3. Task Mode system prompt explicitly instructs using web_search_live when live web info is needed
+        assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("web_search_live"))
+
+        // 4. Tier-2 Direct Live Web parsers (Google News RSS & DuckDuckGo HTML) and AI Rescue JSON parser work accurately
+        val rssXml = """
+            <rss><channel>
+              <item>
+                <title>India vs Australia 2nd Test Live Score &amp; Updates</title>
+                <link>https://news.google.com/articles/demo</link>
+                <pubDate>Sun, 13 Dec 2026 06:00:00 GMT</pubDate>
+                <source url="https://espncricinfo.com">ESPNcricinfo</source>
+              </item>
+            </channel></rss>
+        """.trimIndent()
+        val parsedRss = com.example.ai.TapMindLiveGoogleSearchEngine.parseGoogleNewsRssXml(rssXml)
+        assertEquals(1, parsedRss.size)
+        assertEquals("India vs Australia 2nd Test Live Score & Updates", parsedRss.first().title)
+        assertEquals("ESPNcricinfo", parsedRss.first().source)
+
+        val ddgHtml = """
+            <div class="result">
+              <a class="result__a" href="https://www.cricbuzz.com">Live Cricket Score - Today&#39;s Matches</a>
+              <a class="result__snippet">IND vs AUS live match schedule &amp; commentary today.</a>
+            </div>
+        """.trimIndent()
+        val parsedDdg = com.example.ai.TapMindLiveGoogleSearchEngine.parseDuckDuckGoHtml(ddgHtml)
+        assertEquals(1, parsedDdg.size)
+        assertTrue(parsedDdg.first().title.contains("Today's Matches"))
+        assertTrue(parsedDdg.first().snippet.contains("IND vs AUS"))
+
+        val rescue = com.example.ai.TapMindLiveGoogleSearchEngine.parseRescueEvaluationJson(
+            """```json
+            {"needsLiveSearch":true,"searchQuery":"today live cricket match schedule India","reason":"AI refused live match query"}
+            ```"""
+        )
+        assertEquals(true, rescue?.needsLiveSearch)
+        assertEquals("today live cricket match schedule India", rescue?.searchQuery)
+
+        val dynamicPauseSuggestions = com.example.ai.TapMindLiveGoogleSearchEngine.parsePauseSuggestionsJson(
+            """{"suggestions":["Open 2048 game first link","Search 2048 tips on Chrome","Play 2048 fullscreen"]}"""
+        )
+        assertEquals(3, dynamicPauseSuggestions.size)
+        assertEquals("Open 2048 game first link", dynamicPauseSuggestions.first())
+
+        // 5. Runtime state cleanly tracks persistent Task Live WS and Live Google Search independently of Normal Live WS
+        val defaultState = com.example.agent.AgentLiveState()
+        assertFalse(defaultState.isTaskLiveWsConnected)
+        assertFalse(defaultState.isTaskLiveWsConnecting)
+        assertFalse(defaultState.isTaskLiveVoiceLoopActive)
+        assertEquals("", defaultState.liveGoogleSearchStatus)
+    }
+
+    @Test
+    fun upfrontDocumentVaultAndAutoOtpCapture_workEndToEnd() {
+        // 1. Pre-task Upfront Document & Text fields parsing
+        val fieldsArray = kotlinx.serialization.json.JsonArray(
+            listOf(
+                kotlinx.serialization.json.JsonObject(
+                    mapOf(
+                        "key" to kotlinx.serialization.json.JsonPrimitive("aadhaar_pdf"),
+                        "labelHindi" to kotlinx.serialization.json.JsonPrimitive("आधार कार्ड PDF / फोटो"),
+                        "placeholder" to kotlinx.serialization.json.JsonPrimitive("Aadhaar.pdf"),
+                        "fieldType" to kotlinx.serialization.json.JsonPrimitive("DOCUMENT")
+                    )
+                ),
+                kotlinx.serialization.json.JsonObject(
+                    mapOf(
+                        "key" to kotlinx.serialization.json.JsonPrimitive("full_name"),
+                        "labelHindi" to kotlinx.serialization.json.JsonPrimitive("आपका पूरा नाम"),
+                        "fieldType" to kotlinx.serialization.json.JsonPrimitive("TEXT")
+                    )
+                )
+            )
+        )
+        val parsedFields = com.example.ai.LivePipeProtocol.parseUpfrontInputsArray(fieldsArray)
+        assertEquals(2, parsedFields.size)
+        assertTrue(parsedFields[0].isDocument)
+        assertEquals("DOCUMENT", parsedFields[0].fieldType)
+        assertFalse(parsedFields[1].isDocument)
+        assertEquals("TEXT", parsedFields[1].fieldType)
+
+        // 2. Permanent Saved Document Vault JSON round-trip serialization
+        val vaultSample = mapOf(
+            "aadhaar_pdf" to com.example.agent.SavedDocumentRecord(
+                key = "aadhaar_pdf",
+                labelHindi = "Aadhaar",
+                displayName = "my_aadhaar.pdf",
+                mimeType = "application/pdf",
+                localFilePath = "/data/user/0/tapmind/files/tapmind_doc_vault/aadhaar.pdf",
+                savedAtMs = 1700000000000L
+            )
+        )
+        val encoded = com.example.agent.AgentRuntimeState.serializeDocumentsMap(vaultSample)
+        val decoded = com.example.agent.AgentRuntimeState.deserializeDocumentsMap(encoded)
+        assertEquals(1, decoded.size)
+        assertEquals("my_aadhaar.pdf", decoded["aadhaar_pdf"]?.displayName)
+        assertEquals("application/pdf", decoded["aadhaar_pdf"]?.mimeType)
+
+        // 3. Enhanced Auto-OTP extraction (G-prefix, hyphenated, bank SMS, year filtering)
+        val googleOtp = com.example.agent.TapMindAccessibilityService.extractOtpCodesFromText(
+            "G-482910 is your Google verification code."
+        )
+        assertTrue(googleOtp.contains("482910"))
+
+        val hyphenOtp = com.example.agent.TapMindAccessibilityService.extractOtpCodesFromText(
+            "Your login OTP code is 739-204 valid for 5 mins."
+        )
+        assertTrue(hyphenOtp.contains("739204"))
+
+        val yearOnly = com.example.agent.TapMindAccessibilityService.extractOtpCodesFromText(
+            "Meeting scheduled for December 2026 in Delhi."
+        )
+        assertTrue(yearOnly.isEmpty())
+
+        // 4. Full Autonomy prompt enforces Auto-OTP and Pre-Task Document Vault rules
+        assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("SAVED_DOCUMENTS_VAULT"))
+        assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("AUTO-OTP"))
+    }
+
+    @Test
+    fun unconstrainedNotesPdf_geminiMaleVoiceChunking_andZeroHardcodedLimits() {
+        // 1. Dynamic Notes PDF supports arbitrary AI-chosen headings and unlimited points
+        val dynamicJson = """
+            {
+              "title": "Electrostatics & Gauss Law Full Lecture Notes",
+              "subject": "Physics Class 12",
+              "summary": "Complete breakdown of electric flux, Gaussian surfaces, and derivations discussed in class.",
+              "sections": [
+                {
+                  "heading": "Core Concept of Electric Flux",
+                  "points": [
+                    "Flux Phi = E · A = E A cos(theta) measures field lines crossing an area.",
+                    "SI unit is N·m^2/C and it is a scalar quantity."
+                  ]
+                },
+                {
+                  "heading": "Gauss Law Derivation & Applications",
+                  "points": [
+                    "Total flux through any closed surface equals q_enclosed / epsilon_0.",
+                    "For an infinite line charge, E = lambda / (2 * pi * epsilon_0 * r).",
+                    "For a thin infinite sheet, E = sigma / (2 * epsilon_0), independent of distance."
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = com.example.notes.NotesPdfGenerator.parseStructuredNotesJson(dynamicJson)
+        assertEquals("Electrostatics & Gauss Law Full Lecture Notes", parsed.title)
+        assertEquals(2, parsed.resolvedSections().size)
+        assertEquals("Core Concept of Electric Flux", parsed.resolvedSections()[0].heading)
+        assertEquals(3, parsed.resolvedSections()[1].points.size)
+        assertTrue(parsed.toReadablePreview().contains("GAUSS LAW DERIVATION & APPLICATIONS"))
+
+        // 2. Gemini Male Voice TTS chunks long paragraphs seamlessly with zero truncation
+        val longReply = buildString {
+            repeat(15) { i ->
+                append("यह पैराग्राफ नंबर ${i + 1} है जिसमें विस्तार से पूरी जानकारी बिना किसी कटौती के समझाई गई है। ")
+            }
+        }
+        val chunks = com.example.ai.GeminiMaleVoiceTtsEngine.chunkTextForSeamlessSpeech(longReply)
+        assertTrue(chunks.size >= 2)
+        val rejoined = chunks.joinToString(" ")
+        assertTrue(rejoined.contains("पैराग्राफ नंबर 1"))
+        assertTrue(rejoined.contains("पैराग्राफ नंबर 15"))
+        assertEquals(24_000, com.example.ai.GeminiMaleVoiceTtsEngine.parseSampleRateFromMime("audio/L16;codec=pcm;rate=24000"))
+
+        // 3. Hardcoded max 12 words cap is removed from LivePipeProtocol
+        assertFalse(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("max 12 words"))
+    }
+}
