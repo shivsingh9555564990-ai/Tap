@@ -91,7 +91,7 @@ data class UiElementNode(
             "CLICKABLE" -> "CLK"
             else -> "TXT"
         }
-        val cleanLabel = label.replace("\n", " ").replace(Regex("\\s+"), " ").trim().take(160)
+        val cleanLabel = label.replace("\n", " ").replace(Regex("\\s+"), " ").trim().take(600)
         val idHint = if (viewIdName.isNotBlank()) " id=$viewIdName" else ""
         val stateHint = when {
             isCheckable -> if (isChecked) " [ON]" else " [OFF]"
@@ -188,14 +188,14 @@ data class ScreenUiSnapshot(
             }
             if (textFg.isNotEmpty()) {
                 append("TEXT:\n")
-                textFg.take(100).forEach { el ->
+                textFg.forEach { el ->
                     val isNew = previousElementLabels.isNotEmpty() && el.label.lowercase().trim() !in previousElementLabels
                     append(el.toPromptLine(isNewOnScreen = isNew)).append('\n')
                 }
             }
             if (behindPopupElements.isNotEmpty()) {
                 append("BEHIND_POPUP:\n")
-                behindPopupElements.take(35).forEach { el ->
+                behindPopupElements.forEach { el ->
                     append(el.toPromptLine(isNewOnScreen = false)).append('\n')
                 }
             }
@@ -245,11 +245,24 @@ class TapMindAccessibilityService : AccessibilityService() {
 
     private var hudOverlay: OnScreenHudOverlay? = null
 
+    @Volatile
+    private var lastWakeKeepAliveCheckMs: Long = 0L
+
+    private fun maybeEnsureBackgroundWakeWordAlive() {
+        val now = System.currentTimeMillis()
+        if (now - lastWakeKeepAliveCheckMs < 6000L) return
+        lastWakeKeepAliveCheckMs = now
+        runCatching {
+            TapMindAgentService.ensureWakeWordServiceAlive(applicationContext)
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         hudOverlay = OnScreenHudOverlay(this)
         _instance.value = this
         Log.i(TAG, "TapMindAccessibilityService connected and ready")
+        maybeEnsureBackgroundWakeWordAlive()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -264,10 +277,15 @@ class TapMindAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> {
                 lastUserInteractionTimestamp = System.currentTimeMillis()
             }
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                if (pkg != packageName) {
+                    uiEventSignal.complete(Unit)
+                }
+                maybeEnsureBackgroundWakeWordAlive()
+            }
             AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_SELECTED,
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 if (pkg != packageName) {
                     uiEventSignal.complete(Unit)
@@ -325,12 +343,12 @@ class TapMindAccessibilityService : AccessibilityService() {
                     0,
                     CapturedPhoneNotification(
                         packageName = pkg,
-                        content = combined.take(360),
+                        content = combined.take(1500),
                         extractedOtpCodes = otps,
                         timestampMs = now
                     )
                 )
-                while (recentNotifications.size > 20) {
+                while (recentNotifications.size > 40) {
                     recentNotifications.removeAt(recentNotifications.lastIndex)
                 }
                 latestNotificationCapturedAtMs = now
@@ -378,7 +396,7 @@ class TapMindAccessibilityService : AccessibilityService() {
             cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
         }.getOrNull().orEmpty()
 
-        val recentNotifLines = recentNotifications.take(12).map { n ->
+        val recentNotifLines = recentNotifications.take(25).map { n ->
             val ageSec = ((now - n.timestampMs) / 1000L).coerceAtLeast(0L)
             val ageTag = if (ageSec < 60L) "${ageSec}s ago" else "${ageSec / 60L}m ago"
             val otpBadge = if (n.extractedOtpCodes.isNotEmpty()) " [OTP/CODE: ${n.extractedOtpCodes.joinToString(", ")}]" else ""
@@ -441,6 +459,13 @@ class TapMindAccessibilityService : AccessibilityService() {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText(label, text))
         }
+    }
+
+    fun getFromPhoneClipboard(): String {
+        return runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+        }.getOrNull().orEmpty()
     }
 
     override fun onInterrupt() {
@@ -1892,6 +1917,69 @@ class TapMindAccessibilityService : AccessibilityService() {
     fun performNavigateBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
 
     fun performNavigateHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
+
+    suspend fun dispatchCustomSwipeGesture(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = 380L
+    ): Boolean {
+        val dm = resources.displayMetrics
+        val maxW = (dm.widthPixels - 8).coerceAtLeast(16).toFloat()
+        val maxH = (dm.heightPixels - 8).coerceAtLeast(16).toFloat()
+        val sx = startX.coerceIn(8f, maxW)
+        val sy = startY.coerceIn(8f, maxH)
+        val ex = endX.coerceIn(8f, maxW)
+        val ey = endY.coerceIn(8f, maxH)
+        val safeDur = durationMs.coerceIn(120L, 2500L)
+        val path = Path().apply {
+            moveTo(sx, sy)
+            lineTo(ex, ey)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, safeDur)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGestureAwait(gesture, hideHudForGesture = true)
+    }
+
+    fun performSystemGlobalKeyAction(rawKey: String): String {
+        val key = rawKey.trim().uppercase()
+        return when {
+            key == "BACK" -> if (performGlobalAction(GLOBAL_ACTION_BACK)) "Pressed BACK" else "Failed BACK"
+            key == "HOME" -> if (performGlobalAction(GLOBAL_ACTION_HOME)) "Pressed HOME" else "Failed HOME"
+            key.contains("RECENT") || key.contains("OVERVIEW") ->
+                if (performGlobalAction(GLOBAL_ACTION_RECENTS)) "Opened Recents" else "Failed RECENTS"
+            key.contains("QUICK") ->
+                if (performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)) "Opened Quick Settings" else "Failed QUICK_SETTINGS"
+            key.contains("DISMISS_NOTIF") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+                if (performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)) "Closed Notification Shade" else "Failed DISMISS_NOTIFICATION_SHADE"
+            key.contains("NOTIF") ->
+                if (performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)) "Opened Notification Shade" else "Failed NOTIFICATIONS"
+            key.contains("POWER") ->
+                if (performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)) "Opened Power Dialog" else "Failed POWER_DIALOG"
+            key.contains("SPLIT") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N ->
+                if (performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)) "Toggled Split Screen" else "Failed SPLIT_SCREEN"
+            key.contains("LOCK") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ->
+                if (performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)) "Locked Screen" else "Failed LOCK_SCREEN"
+            key.contains("SCREENSHOT") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ->
+                if (performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)) "Captured Screenshot" else "Failed TAKE_SCREENSHOT"
+            key.contains("ENTER") || key.contains("SUBMIT") || key.contains("SEARCH") -> {
+                val root = rootInActiveWindow
+                val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                val imeOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && focused != null) {
+                    focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                } else {
+                    false
+                }
+                if (imeOk) {
+                    "Pressed IME ENTER on focused input"
+                } else {
+                    "IME Enter unavailable — tap keyboard Search/Send button or use TYPE(pressEnter=true)"
+                }
+            }
+            else -> "Unsupported key '$rawKey'"
+        }
+    }
 
     private suspend fun dispatchGestureAwait(
         gesture: GestureDescription,

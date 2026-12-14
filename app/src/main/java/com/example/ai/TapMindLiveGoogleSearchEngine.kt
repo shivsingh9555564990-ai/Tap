@@ -1,30 +1,22 @@
 package com.example.ai
 
 import android.util.Log
-import com.google.firebase.Firebase
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.FunctionDeclaration
-import com.google.firebase.ai.type.GenerativeBackend
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.Tool
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URLEncoder
@@ -65,31 +57,12 @@ data class FetchedWebSnippet(
 /**
  * Dual-Tier Guaranteed Live Google & Web Search Engine for BOTH Normal AI Mode and Task Mode.
  *
- * Tier 1: Firebase AI Logic native `Tool.googleSearch()` grounding (verified via real `groundingChunks`!).
- * Tier 2: Direct real-time HTTPS Live Web Search (`Google News Live RSS` + `DuckDuckGo HTML Web Search`)
- *         with real server-date awareness (immune to wrong emulator/device clocks!) + Gemini synthesis.
- *
- * Also uses non-reserved tool name `web_search_live` to prevent collisions with Gemini's reserved
- * internal `google_search` identifier inside Live WebSocket tool declarations.
+ * Uses Direct Real-Time HTTPS Web Search (`Google News Live RSS` + `DuckDuckGo HTML Web Search`)
+ * paired with `gemini-4-live` WebSocket synthesis — zero Firebase, zero Groq.
  */
 object TapMindLiveGoogleSearchEngine {
     private const val TAG = "TapMindLiveSearch"
     const val TOOL_NAME_WEB_SEARCH = "web_search_live"
-
-    private data class SearchModelSlot(
-        val modelId: String,
-        val thinkingLevel: ThinkingLevel,
-        val timeoutMs: Long
-    )
-
-    // Strictly obeys Firebase AI Logic ThinkingLevel rules:
-    // - gemini-4-hydrogen & gemini-3.8-flash require ThinkingLevel.LOW (MINIMAL throws HTTP 400!)
-    // - gemini-3.5-flash-lite supports ThinkingLevel.MINIMAL
-    private val searchModelSlots = listOf(
-        SearchModelSlot("gemini-4-hydrogen", ThinkingLevel.LOW, 16_000L),
-        SearchModelSlot("gemini-3.8-flash", ThinkingLevel.LOW, 16_000L),
-        SearchModelSlot("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, 18_000L)
-    )
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -99,24 +72,40 @@ object TapMindLiveGoogleSearchEngine {
             .build()
     }
 
-    fun buildWebSearchToolDeclaration(): FunctionDeclaration {
-        return FunctionDeclaration(
-            name = TOOL_NAME_WEB_SEARCH,
-            description = "Perform a REAL-TIME LIVE GOOGLE & WEB SEARCH to fetch today's live facts, live cricket/sports matches & scores, current news, live weather, current prices, latest events, official URLs, or up-to-date app/website steps. ALWAYS call this tool whenever live, recent, or external web information is needed!",
-            parameters = mapOf(
-                "query" to Schema.string(
-                    description = "Clear, concise English search query for live Google/web search (e.g., 'today live cricket match schedule India', 'Delhi weather today live', 'gold rate India today', 'how to download Aadhaar card mAadhaar steps')"
-                )
-            ),
-            optionalParameters = emptyList()
-        )
+    fun buildWebSearchToolDeclaration(): JsonObject {
+        return buildJsonObject {
+            put("name", TOOL_NAME_WEB_SEARCH)
+            put(
+                "description",
+                "Perform a REAL-TIME LIVE GOOGLE & WEB SEARCH to fetch today's live facts, live cricket/sports matches & scores, current news, live weather, current prices, latest events, official URLs, or up-to-date app/website steps. ALWAYS call this tool whenever live, recent, or external web information is needed!"
+            )
+            put(
+                "parameters",
+                buildJsonObject {
+                    put("type", "OBJECT")
+                    put(
+                        "properties",
+                        buildJsonObject {
+                            put(
+                                "query",
+                                buildJsonObject {
+                                    put("type", "STRING")
+                                    put(
+                                        "description",
+                                        "Clear, concise English search query for live Google/web search (e.g., 'today live cricket match schedule India', 'Delhi weather today live', 'gold rate India today')"
+                                    )
+                                }
+                            )
+                        }
+                    )
+                    put("required", buildJsonArray { add(JsonPrimitive("query")) })
+                }
+            )
+        }
     }
 
     /**
-     * Executes guaranteed live Google/Web search:
-     * 1. Tries Firebase AI Logic `Tool.googleSearch()` and verifies real `groundingChunks`.
-     * 2. If Tier 1 fails or returns 0 grounding chunks (ungrounded), automatically fetches real-time
-     *    Google News RSS + Web Search HTML over HTTPS and synthesizes verified live facts with Gemini!
+     * Executes guaranteed live Google/Web search via HTTPS Google News RSS + DuckDuckGo HTML + Gemini 4 Live synthesis.
      */
     suspend fun searchLiveGoogle(query: String): LiveGoogleSearchResult = withContext(Dispatchers.IO) {
         val cleanQuery = query.trim()
@@ -128,21 +117,9 @@ object TapMindLiveGoogleSearchEngine {
             )
         }
 
-        // Tier 1: Firebase AI Logic native Tool.googleSearch() (NEVER inject device Date() which may be wrong!)
-        val tier1Result = runFirebaseGoogleSearchGrounding(cleanQuery)
-        if (tier1Result != null && tier1Result.succeeded && tier1Result.groundedViaWeb) {
-            return@withContext tier1Result
-        }
-
-        // Tier 2: Guaranteed Real-Time HTTPS Web Fetch (Google News Live RSS + DuckDuckGo Web HTML) + Synthesis
-        val tier2Result = runDirectLiveWebSearchAndSynthesize(cleanQuery)
-        if (tier2Result != null && tier2Result.succeeded) {
-            return@withContext tier2Result
-        }
-
-        // Last resort: if Tier 1 returned non-empty text even without chunk metadata, return it
-        if (tier1Result != null && tier1Result.summaryText.isNotBlank()) {
-            return@withContext tier1Result
+        val webResult = runDirectLiveWebSearchAndSynthesize(cleanQuery)
+        if (webResult != null && webResult.succeeded) {
+            return@withContext webResult
         }
 
         LiveGoogleSearchResult(
@@ -151,107 +128,6 @@ object TapMindLiveGoogleSearchEngine {
             succeeded = false,
             groundedViaWeb = false
         )
-    }
-
-    private suspend fun runFirebaseGoogleSearchGrounding(cleanQuery: String): LiveGoogleSearchResult? {
-        val systemInstruction = """
-You are a real-time Google Search research engine with full output capacity.
-INSTRUCTIONS:
-1. ALWAYS execute live Google Search grounding for the ACTUAL current real-world date right now on the internet (never assume a static or outdated date).
-2. Return COMPLETE, factual, accurate live Google results — include every relevant detail such as full schedules/timetables, all dates & subjects, exact match names, teams, scores, temperatures, prices, official URLs, or full step-by-step instructions. Never artificially truncate useful details.
-        """.trimIndent()
-
-        if (TapMindDirectAiFallback.shouldPreferDirectUserKey() || !TapMindDirectAiFallback.isFirebaseReady()) {
-            val cfg = AiProviderConfigStore.current()
-            if (cfg.geminiProfile.orderedKeysForFailover().isNotEmpty()) {
-                val directResult = runCatching {
-                    withTimeout(22_000L) {
-                        TapMindDirectAiFallback.generateTextWithUserKey(
-                            systemPrompt = systemInstruction,
-                            userPrompt = "Search live Google right now for: $cleanQuery",
-                            enableGoogleSearch = true,
-                            temperature = 0.1
-                        )
-                    }
-                }.getOrNull()
-                if (directResult != null && directResult.first.isNotBlank() &&
-                    directResult.second.contains("Gemini", ignoreCase = true)
-                ) {
-                    val isGrounded = directResult.second.contains("Live Search", ignoreCase = true)
-                    return LiveGoogleSearchResult(
-                        query = cleanQuery,
-                        summaryText = directResult.first.trim(),
-                        sources = emptyList(),
-                        modelUsed = directResult.second,
-                        succeeded = isGrounded,
-                        groundedViaWeb = isGrounded
-                    )
-                }
-            }
-            if (!TapMindDirectAiFallback.isFirebaseReady()) {
-                // Skip Firebase tier cleanly so Tier-2 real HTTPS Live Web + Google News RSS runs immediately
-                return null
-            }
-        }
-
-        var bestUngroundedFallback: LiveGoogleSearchResult? = null
-        for (slot in searchModelSlots) {
-            currentCoroutineContext().ensureActive()
-            try {
-                val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-                    modelName = slot.modelId,
-                    generationConfig = generationConfig {
-                        temperature = 0.1f
-                        thinkingConfig = thinkingConfig {
-                            thinkingLevel = slot.thinkingLevel
-                        }
-                    },
-                    tools = listOf(Tool.googleSearch()),
-                    systemInstruction = content { text(systemInstruction) }
-                )
-
-                val response = withTimeout(slot.timeoutMs) {
-                    model.generateContent(
-                        content {
-                            text("Search live Google right now for: $cleanQuery")
-                        }
-                    )
-                }
-
-                val answerText = response.text.orEmpty().trim()
-                val sources = extractGroundingSources(response)
-
-                if (answerText.isNotBlank() && sources.isNotEmpty()) {
-                    Log.i(TAG, "Tier-1 Firebase Google Search GROUNDED via ${slot.modelId} for '$cleanQuery' (${sources.size} sources)")
-                    return LiveGoogleSearchResult(
-                        query = cleanQuery,
-                        summaryText = answerText,
-                        sources = sources,
-                        modelUsed = "${slot.modelId} (Google Search)",
-                        succeeded = true,
-                        groundedViaWeb = true
-                    )
-                } else if (answerText.isNotBlank() && bestUngroundedFallback == null) {
-                    Log.w(TAG, "Tier-1 ${slot.modelId} returned text with 0 grounding chunks for '$cleanQuery'; will verify via Tier-2 Live Web.")
-                    bestUngroundedFallback = LiveGoogleSearchResult(
-                        query = cleanQuery,
-                        summaryText = answerText,
-                        sources = emptyList(),
-                        modelUsed = slot.modelId,
-                        succeeded = false,
-                        groundedViaWeb = false
-                    )
-                }
-            } catch (e: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                Log.w(TAG, "Tier-1 Google Search slot ${slot.modelId} timed out after ${slot.timeoutMs}ms")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Log.w(TAG, "Tier-1 Google Search slot ${slot.modelId} failed: ${e.message}")
-            }
-        }
-        return bestUngroundedFallback
     }
 
     private suspend fun runDirectLiveWebSearchAndSynthesize(cleanQuery: String): LiveGoogleSearchResult? = coroutineScope {
@@ -263,7 +139,7 @@ INSTRUCTIONS:
 
         val combined = (newsSnippets.take(6) + webSnippets.take(6)).distinctBy { it.title.lowercase() }
         if (combined.isEmpty()) {
-            Log.w(TAG, "Tier-2 Direct Live Web returned 0 snippets for '$cleanQuery'")
+            Log.w(TAG, "Direct Live Web returned 0 snippets for '$cleanQuery'")
             return@coroutineScope null
         }
 
@@ -300,81 +176,42 @@ INSTRUCTIONS:
             }
         }
 
-        Log.i(TAG, "Tier-2 Direct Live Web Search OK for '$cleanQuery' (${combined.size} live snippets, serverDate='$serverDate')")
+        Log.i(TAG, "Direct Live Web Search OK for '$cleanQuery' (${combined.size} live snippets, serverDate='$serverDate')")
         LiveGoogleSearchResult(
             query = cleanQuery,
             summaryText = finalSummary,
             sources = sources,
-            modelUsed = "Live Web + Google News RSS",
+            modelUsed = "Live Web + Google News RSS (${AiProviderConfig.LIVE_MODEL_ID})",
             succeeded = true,
             groundedViaWeb = true
         )
     }
 
     private suspend fun synthesizeDigestWithGemini(query: String, rawDigest: String): String {
+        if (!TapMindDirectAiFallback.hasUserDirectApiKey()) return ""
         val digestSystemPrompt =
             "You are a factual live-web research synthesizer. Using the LIVE FETCHED WEB & GOOGLE NEWS RESULTS below, extract ALL accurate, up-to-date facts that answer the user's search query completely (including full lists, dates, schedules, team names, scores, numbers, prices, or steps found in the results). Never artificially cut off useful facts."
 
-        if (TapMindDirectAiFallback.shouldPreferDirectUserKey() || !TapMindDirectAiFallback.isFirebaseReady()) {
-            if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
-                val direct = runCatching {
-                    withTimeout(18_000L) {
-                        TapMindDirectAiFallback.generateTextWithUserKey(
-                            systemPrompt = digestSystemPrompt,
-                            userPrompt = "SEARCH QUERY: $query\n\n$rawDigest",
-                            enableGoogleSearch = false,
-                            temperature = 0.1
-                        ).first.trim()
-                    }
-                }.getOrDefault("")
-                if (direct.isNotBlank()) return direct
+        return try {
+            withTimeout(18_000L) {
+                TapMindDirectAiFallback.generateTextWithUserKey(
+                    systemPrompt = digestSystemPrompt,
+                    userPrompt = "SEARCH QUERY: $query\n\n$rawDigest",
+                    enableGoogleSearch = false,
+                    temperature = 0.1
+                ).first.trim()
             }
-            if (!TapMindDirectAiFallback.isFirebaseReady()) return ""
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "Live web digest synthesis warning: ${t.message}")
+            ""
         }
-
-        val slots = listOf(
-            SearchModelSlot("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, 10_000L),
-            SearchModelSlot("gemini-4-hydrogen", ThinkingLevel.LOW, 12_000L)
-        )
-        for (slot in slots) {
-            currentCoroutineContext().ensureActive()
-            try {
-                val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-                    modelName = slot.modelId,
-                    generationConfig = generationConfig {
-                        temperature = 0.1f
-                        thinkingConfig = thinkingConfig {
-                            thinkingLevel = slot.thinkingLevel
-                        }
-                    },
-                    systemInstruction = content {
-                        text(
-                            "You are a factual live-web research synthesizer. Using the LIVE FETCHED WEB & GOOGLE NEWS RESULTS below, extract ALL accurate, up-to-date facts that answer the user's search query completely (including full lists, dates, schedules, team names, scores, numbers, prices, or steps found in the results). Never artificially cut off useful facts."
-                        )
-                    }
-                )
-                val response = withTimeout(slot.timeoutMs) {
-                    model.generateContent(
-                        content {
-                            text("SEARCH QUERY: $query\n\n$rawDigest")
-                        }
-                    )
-                }
-                val text = response.text.orEmpty().trim()
-                if (text.isNotBlank()) return text
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Log.w(TAG, "Tier-2 synthesis slot ${slot.modelId} warning: ${e.message}")
-            }
-        }
-        return ""
     }
 
     /**
-     * Zero-hardcoding AI rescue gate: dynamically checks whether a Live WebSocket draft reply
-     * failed to answer a real-time/live/detailed web question (including follow-ups like "tum btao"
-     * using recent conversation context!), and if so returns the optimal English search query!
+     * Zero-hardcoding AI rescue gate: dynamically checks via `gemini-4-live` WebSocket whether a
+     * draft reply failed to answer a real-time/live/detailed web question.
      */
     suspend fun evaluateIfReplyNeedsLiveWebRescue(
         userMessage: String,
@@ -383,7 +220,7 @@ INSTRUCTIONS:
     ): LiveSearchRescueEvaluation = withContext(Dispatchers.IO) {
         val cleanUser = userMessage.trim()
         val cleanDraft = draftReply.trim()
-        if (cleanUser.isBlank() || cleanDraft.isBlank()) {
+        if (cleanUser.isBlank() || cleanDraft.isBlank() || !TapMindDirectAiFallback.hasUserDirectApiKey()) {
             return@withContext LiveSearchRescueEvaluation(needsLiveSearch = false)
         }
 
@@ -408,66 +245,36 @@ ${contextBlock}USER_MESSAGE: $cleanUser
 AI_DRAFT_REPLY: $cleanDraft
         """.trimIndent()
 
-        if (TapMindDirectAiFallback.shouldPreferDirectUserKey() || !TapMindDirectAiFallback.isFirebaseReady()) {
-            if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
-                val direct = runCatching {
-                    withTimeout(10_000L) {
-                        TapMindDirectAiFallback.generateTextWithUserKey(
-                            systemPrompt = "Return ONLY strict JSON matching the requested schema.",
-                            userPrompt = prompt,
-                            enableGoogleSearch = false,
-                            temperature = 0.0
-                        ).first
-                    }
-                }.getOrNull()
-                val parsed = direct?.let { parseRescueEvaluationJson(it) }
-                if (parsed != null) return@withContext parsed
+        return@withContext try {
+            val raw = withTimeout(12_000L) {
+                TapMindDirectAiFallback.generateTextWithUserKey(
+                    systemPrompt = "Return ONLY strict JSON matching the requested schema.",
+                    userPrompt = prompt,
+                    enableGoogleSearch = false,
+                    temperature = 0.0
+                ).first
             }
-            if (!TapMindDirectAiFallback.isFirebaseReady()) {
-                return@withContext LiveSearchRescueEvaluation(needsLiveSearch = false)
-            }
+            parseRescueEvaluationJson(raw) ?: LiveSearchRescueEvaluation(needsLiveSearch = false)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "Live search rescue eval warning: ${t.message}")
+            LiveSearchRescueEvaluation(needsLiveSearch = false)
         }
-
-        val slots = listOf(
-            SearchModelSlot("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, 7_000L),
-            SearchModelSlot("gemini-4-hydrogen", ThinkingLevel.LOW, 9_000L)
-        )
-        for (slot in slots) {
-            currentCoroutineContext().ensureActive()
-            try {
-                val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-                    modelName = slot.modelId,
-                    generationConfig = generationConfig {
-                        temperature = 0.0f
-                        responseMimeType = "application/json"
-                        thinkingConfig = thinkingConfig {
-                            thinkingLevel = slot.thinkingLevel
-                        }
-                    }
-                )
-                val response = withTimeout(slot.timeoutMs) {
-                    model.generateContent(content { text(prompt) })
-                }
-                val parsed = parseRescueEvaluationJson(response.text.orEmpty())
-                if (parsed != null) return@withContext parsed
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Log.w(TAG, "Live search rescue eval slot ${slot.modelId} failed: ${e.message}")
-            }
-        }
-        LiveSearchRescueEvaluation(needsLiveSearch = false)
     }
 
     /**
-     * Synthesizes a natural, full-potential reply in the user's language (Devanagari Hindi or English)
-     * directly from verified live web search results — with ZERO artificial token or sentence caps!
+     * Synthesizes a natural, full-potential reply in the user's language via `gemini-4-live` WebSocket.
      */
     suspend fun synthesizeLiveReplyForUser(
         userMessage: String,
         searchResult: LiveGoogleSearchResult,
         recentConversation: String = ""
     ): String = withContext(Dispatchers.IO) {
+        if (!TapMindDirectAiFallback.hasUserDirectApiKey()) {
+            return@withContext searchResult.summaryText
+        }
+
         val sysPrompt = """
 You are TapMind Live AI with full unrestricted knowledge and live web access.
 RULES:
@@ -478,69 +285,30 @@ RULES:
 5. State the exact live facts found in the results — NEVER say live info is unavailable or tell the user to check another website when real facts are present below!
         """.trimIndent()
 
-        val slots = listOf(
-            SearchModelSlot("gemini-4-hydrogen", ThinkingLevel.LOW, 18_000L),
-            SearchModelSlot("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, 18_000L)
-        )
         val contextSection = if (recentConversation.isNotBlank()) {
             "RECENT CONVERSATION:\n${recentConversation.takeLast(1200)}\n\n"
         } else ""
 
-        if (TapMindDirectAiFallback.shouldPreferDirectUserKey() || !TapMindDirectAiFallback.isFirebaseReady()) {
-            if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
-                val directReply = runCatching {
-                    withTimeout(22_000L) {
-                        TapMindDirectAiFallback.generateTextWithUserKey(
-                            systemPrompt = sysPrompt,
-                            userPrompt = "${contextSection}USER_QUESTION: $userMessage\n\nVERIFIED LIVE WEB SEARCH RESULTS:\n${searchResult.toToolPayloadText()}",
-                            enableGoogleSearch = false,
-                            temperature = 0.35
-                        ).first.trim()
-                    }
-                }.getOrDefault("")
-                if (directReply.isNotBlank()) return@withContext directReply
+        return@withContext try {
+            withTimeout(22_000L) {
+                TapMindDirectAiFallback.generateTextWithUserKey(
+                    systemPrompt = sysPrompt,
+                    userPrompt = "${contextSection}USER_QUESTION: $userMessage\n\nVERIFIED LIVE WEB SEARCH RESULTS:\n${searchResult.toToolPayloadText()}",
+                    enableGoogleSearch = false,
+                    temperature = 0.35
+                ).first.trim().ifBlank { searchResult.summaryText }
             }
-            if (!TapMindDirectAiFallback.isFirebaseReady()) {
-                return@withContext searchResult.summaryText
-            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "Live reply synthesis warning: ${t.message}")
+            searchResult.summaryText
         }
-
-        for (slot in slots) {
-            currentCoroutineContext().ensureActive()
-            try {
-                val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-                    modelName = slot.modelId,
-                    generationConfig = generationConfig {
-                        temperature = 0.35f
-                        thinkingConfig = thinkingConfig {
-                            thinkingLevel = slot.thinkingLevel
-                        }
-                    },
-                    systemInstruction = content { text(sysPrompt) }
-                )
-                val response = withTimeout(slot.timeoutMs) {
-                    model.generateContent(
-                        content {
-                            text(
-                                "${contextSection}USER_QUESTION: $userMessage\n\nVERIFIED LIVE WEB SEARCH RESULTS:\n${searchResult.toToolPayloadText()}"
-                            )
-                        }
-                    )
-                }
-                val reply = response.text.orEmpty().trim()
-                if (reply.isNotBlank()) return@withContext reply
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Log.w(TAG, "Live reply synthesis slot ${slot.modelId} failed: ${e.message}")
-            }
-        }
-        searchResult.summaryText
     }
 
     /**
-     * Dynamically generates 3 context-aware, task-related follow-up suggestions via AI whenever
-     * an automation task is paused (manually by the user OR automatically by the agent). Zero hardcoding!
+     * Dynamically generates 3 context-aware, task-related suggestions via `gemini-4-live` WebSocket
+     * whenever an automation task is paused.
      */
     suspend fun generateDynamicPauseSuggestions(
         goal: String,
@@ -549,7 +317,7 @@ RULES:
         pauseReason: String
     ): List<String> = withContext(Dispatchers.IO) {
         val cleanGoal = goal.trim()
-        if (cleanGoal.isBlank()) return@withContext emptyList()
+        if (cleanGoal.isBlank() || !TapMindDirectAiFallback.hasUserDirectApiKey()) return@withContext emptyList()
         val prompt = """
 The user's Android automation task is currently PAUSED.
 Generate 3 short, immediately actionable, task-related suggestions (max 7 words each, natural Hinglish or English) that the user can tap right now to continue, adjust, or complete this specific task!
@@ -562,40 +330,22 @@ CURRENT_APP: ${currentPackage.ifBlank { "Unknown" }}
 PAUSE_REASON: $pauseReason
 REMAINING_STEPS: ${remainingMilestones.take(4).joinToString(" -> ").ifBlank { "None" }}
         """.trimIndent()
-        if (TapMindDirectAiFallback.shouldPreferDirectUserKey() || !TapMindDirectAiFallback.isFirebaseReady()) {
-            if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
-                val directList = runCatching {
-                    withTimeout(8_000L) {
-                        val raw = TapMindDirectAiFallback.generateTextWithUserKey(
-                            systemPrompt = "Return ONLY strict JSON matching {\"suggestions\": [...]}.",
-                            userPrompt = prompt,
-                            enableGoogleSearch = false,
-                            temperature = 0.25
-                        ).first
-                        parsePauseSuggestionsJson(raw)
-                    }
-                }.getOrDefault(emptyList())
-                if (directList.isNotEmpty()) return@withContext directList
-            }
-            if (!TapMindDirectAiFallback.isFirebaseReady()) return@withContext emptyList()
-        }
 
-        return@withContext runCatching {
-            val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-                modelName = "gemini-3.5-flash-lite",
-                generationConfig = generationConfig {
-                    temperature = 0.25f
-                    responseMimeType = "application/json"
-                    thinkingConfig = thinkingConfig {
-                        thinkingLevel = ThinkingLevel.MINIMAL
-                    }
-                }
-            )
-            val response = withTimeout(5_500L) {
-                model.generateContent(content { text(prompt) })
+        return@withContext try {
+            withTimeout(10_000L) {
+                val raw = TapMindDirectAiFallback.generateTextWithUserKey(
+                    systemPrompt = "Return ONLY strict JSON matching {\"suggestions\": [...]}.",
+                    userPrompt = prompt,
+                    enableGoogleSearch = false,
+                    temperature = 0.25
+                ).first
+                parsePauseSuggestionsJson(raw)
             }
-            parsePauseSuggestionsJson(response.text.orEmpty())
-        }.getOrDefault(emptyList())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     internal fun parsePauseSuggestionsJson(rawText: String): List<String> {
@@ -746,22 +496,5 @@ REMAINING_STEPS: ${remainingMilestones.take(4).joinToString(" -> ").ifBlank { "N
             .replace("&apos;", "'")
             .replace("&#x27;", "'")
             .replace("&nbsp;", " ")
-    }
-
-    private fun extractGroundingSources(response: com.google.firebase.ai.type.GenerateContentResponse): List<String> {
-        return runCatching {
-            val chunks = response.candidates.firstOrNull()?.groundingMetadata?.groundingChunks.orEmpty()
-            chunks.mapNotNull { chunk ->
-                val web = chunk.web
-                val title = web?.title?.trim().orEmpty()
-                val uri = web?.uri?.trim().orEmpty()
-                when {
-                    title.isNotBlank() && uri.isNotBlank() -> "$title ($uri)"
-                    title.isNotBlank() -> title
-                    uri.isNotBlank() -> uri
-                    else -> null
-                }
-            }.distinct()
-        }.getOrDefault(emptyList())
     }
 }

@@ -21,6 +21,8 @@ import com.example.ai.GeminiMaleVoiceTtsEngine
 import com.example.ai.MaleVoicePlaybackState
 import com.example.ai.SuperAvonAiClient
 import com.example.band.BluetoothBandState
+import com.example.band.SosContact
+import com.example.band.SosSaveStatus
 import com.example.band.TapMindBluetoothBandManager
 import com.example.band.TapMindUtilityEngine
 import com.example.data.ChatMessageEntity
@@ -113,6 +115,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val _providerStatusMessage = MutableStateFlow("")
     val providerStatusMessage: StateFlow<String> = _providerStatusMessage.asStateFlow()
 
+    private val _sosContacts = MutableStateFlow(TapMindUtilityEngine.getSosContacts(application))
+    val sosContacts: StateFlow<List<SosContact>> = _sosContacts.asStateFlow()
+
+    private val _sosSaveStatus = MutableStateFlow<SosSaveStatus?>(null)
+    val sosSaveStatus: StateFlow<SosSaveStatus?> = _sosSaveStatus.asStateFlow()
+
     private val _guardianName = MutableStateFlow(TapMindUtilityEngine.getGuardianName(application))
     val guardianName: StateFlow<String> = _guardianName.asStateFlow()
 
@@ -138,8 +146,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         AiProviderConfigStore.init(application)
         val initialCfg = AiProviderConfigStore.current()
         _fetchedModelsByProvider.value = mapOf(
-            AiProviderMode.GEMINI_LIVE_WEBSOCKET to initialCfg.geminiProfile.cachedFetchedModels,
-            AiProviderMode.GROQ_LIVE_PIPE to initialCfg.groqProfile.cachedFetchedModels
+            AiProviderMode.GEMINI_LIVE_WEBSOCKET to listOf(AiProviderConfig.LIVE_MODEL_ID)
         )
         AgentRuntimeState.ensureVaultLoaded(application)
         bandManager.startMonitoring()
@@ -150,33 +157,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         ) {
             TapMindAgentService.sendControlAction(application, TapMindAgentService.ACTION_SYNC_WAKE_WORD)
         }
+        AgentRuntimeState.update { it.copy(activeModel = "Gemini 4 Live ⚡ WS") }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 repository.ensureActiveSessionInitialized()
                 repository.ensureActiveNormalSessionInitialized()
                 val cfg = AiProviderConfigStore.current()
-                val fetchedResult = SuperAvonAiClient.fetchAvailableModelsForConfig(cfg)
-                val liveModels = fetchedResult.getOrNull().orEmpty()
-                if (liveModels.isNotEmpty()) {
+                if (cfg.geminiProfile.primaryApiKey().isNotBlank()) {
+                    val fetchedResult = SuperAvonAiClient.fetchAvailableModelsForConfig(cfg)
+                    val liveModels = fetchedResult.getOrNull().orEmpty().ifEmpty {
+                        listOf(AiProviderConfig.LIVE_MODEL_ID)
+                    }
                     AiProviderConfigStore.updateProfileCacheAndSave(
                         context = getApplication(),
-                        targetMode = cfg.mode,
+                        targetMode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
                         fetchedModels = liveModels
                     )
-                    _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (cfg.mode to liveModels)
+                    _fetchedModelsByProvider.value = mapOf(AiProviderMode.GEMINI_LIVE_WEBSOCKET to liveModels)
                 }
-                val bestModel = cfg.selectedModel.ifBlank {
-                    liveModels.firstOrNull() ?: SuperAvonAiClient.discoverAndSelectBestModel()
-                }
-                val resolved = AiProviderConfigStore.resolveEndpoint(cfg)
-                val badge = when {
-                    cfg.selectedModel.isNotBlank() -> cfg.shortBadgeLabel()
-                    resolved.useGeminiDirectApiKey -> "Gemini Live API ⚡ • ${bestModel.substringAfterLast('/')}"
-                    resolved.useGeminiLiveWebSocket -> "Gemini Live WS ⚡ • $bestModel"
-                    resolved.useGroqLivePipe -> "Groq Live Pipe ⚡ • ${bestModel.substringAfterLast('/')}"
-                    else -> "${resolved.providerLabel} • $bestModel"
-                }
-                AgentRuntimeState.update { it.copy(activeModel = badge) }
+                AgentRuntimeState.update { it.copy(activeModel = "Gemini 4 Live ⚡ WS") }
             }
         }
     }
@@ -359,25 +358,50 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun stopRingingAlarm() {
+        TapMindAgentService.stopAlarmAction(getApplication())
+        AgentRuntimeState.update {
+            it.copy(lastBandHubFeedback = "🔕 Alarm बंद कर दिया गया।")
+        }
+    }
+
     fun runOfflineUtilityCheck() {
         TapMindAgentService.runOfflineUtilityAction(getApplication())
     }
 
     fun saveGuardianContact(name: String, phone: String) {
-        val cleanName = name.trim()
-        val cleanPhone = phone.trim()
-        if (cleanPhone.isBlank()) {
-            AgentRuntimeState.update {
-                it.copy(lastBandHubFeedback = "⚠️ कृपया Guardian का वैध फ़ोन नंबर डालें।")
-            }
-            return
+        val outcome = TapMindUtilityEngine.saveSosContact(getApplication(), name, phone)
+        _sosContacts.value = outcome.contacts
+        _sosSaveStatus.value = outcome.status
+        val primary = outcome.contacts.firstOrNull()
+        _guardianName.value = primary?.name.orEmpty()
+        _guardianPhone.value = primary?.phone.orEmpty()
+
+        val feedback = when (outcome.status) {
+            SosSaveStatus.SAVED ->
+                "✅ Saved! ${outcome.targetContact?.name} (${outcome.targetContact?.phone}) सेव हो गया • कुल ${outcome.contacts.size} SOS कॉन्टैक्ट सक्रिय।"
+            SosSaveStatus.ALREADY_SAVED ->
+                "ℹ️ Already Saved! ${outcome.targetContact?.name} (${outcome.targetContact?.phone}) पहले से SOS लिस्ट में सेव है।"
+            SosSaveStatus.INVALID ->
+                "⚠️ कृपया Guardian का वैध फ़ोन नंबर डालें।"
         }
-        TapMindUtilityEngine.saveGuardianContact(getApplication(), cleanName, cleanPhone)
-        _guardianName.value = cleanName
-        _guardianPhone.value = cleanPhone
+        AgentRuntimeState.update { it.copy(lastBandHubFeedback = feedback) }
+    }
+
+    fun removeSosContact(phone: String) {
+        val updated = TapMindUtilityEngine.removeSosContact(getApplication(), phone)
+        _sosContacts.value = updated
+        _sosSaveStatus.value = null
+        val primary = updated.firstOrNull()
+        _guardianName.value = primary?.name.orEmpty()
+        _guardianPhone.value = primary?.phone.orEmpty()
         AgentRuntimeState.update {
-            it.copy(lastBandHubFeedback = "✅ Emergency SOS Guardian सेव हो गया: ${cleanName.ifBlank { "Guardian" }} ($cleanPhone)")
+            it.copy(lastBandHubFeedback = "🗑️ SOS कॉन्टैक्ट हटाया गया • बचे हुए कॉन्टैक्ट: ${updated.size}")
         }
+    }
+
+    fun resetSosSaveStatus() {
+        _sosSaveStatus.value = null
     }
 
     fun triggerEmergencySos() {
@@ -412,156 +436,109 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun autoNormalizeConfigByPastedKey(
-        draftConfig: AiProviderConfig,
-        targetMode: AiProviderMode
-    ): Pair<AiProviderConfig, AiProviderMode> {
-        if (targetMode == AiProviderMode.FIREBASE_FREE) {
-            return draftConfig.copy(mode = AiProviderMode.FIREBASE_FREE) to AiProviderMode.FIREBASE_FREE
-        }
-        val activeKeys = draftConfig.profileFor(targetMode).apiKeys.map { it.trim() }.filter { it.isNotBlank() }
-        val firstKey = activeKeys.firstOrNull().orEmpty()
-        return when {
-            targetMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET && firstKey.startsWith("gsk_") -> {
-                val movedGroq = draftConfig.groqProfile.copy(
-                    apiKeys = (activeKeys + draftConfig.groqProfile.apiKeys).distinct(),
-                    selectedKeyIndex = 0
-                ).sanitizedForPersistence()
-                val cleanedGemini = draftConfig.geminiProfile.copy(
-                    apiKeys = draftConfig.geminiProfile.apiKeys.filterNot { it.trim().startsWith("gsk_") }
-                ).sanitizedForPersistence()
-                draftConfig.copy(
-                    mode = AiProviderMode.GROQ_LIVE_PIPE,
-                    geminiProfile = cleanedGemini,
-                    groqProfile = movedGroq
-                ) to AiProviderMode.GROQ_LIVE_PIPE
-            }
-            targetMode == AiProviderMode.GROQ_LIVE_PIPE && (firstKey.startsWith("AIza") || firstKey.startsWith("AQ.")) -> {
-                val movedGemini = draftConfig.geminiProfile.copy(
-                    apiKeys = (activeKeys + draftConfig.geminiProfile.apiKeys).distinct(),
-                    selectedKeyIndex = 0
-                ).sanitizedForPersistence()
-                val cleanedGroq = draftConfig.groqProfile.copy(
-                    apiKeys = draftConfig.groqProfile.apiKeys.filterNot {
-                        val t = it.trim()
-                        t.startsWith("AIza") || t.startsWith("AQ.")
-                    }
-                ).sanitizedForPersistence()
-                draftConfig.copy(
-                    mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
-                    geminiProfile = movedGemini,
-                    groqProfile = cleanedGroq
-                ) to AiProviderMode.GEMINI_LIVE_WEBSOCKET
-            }
-            else -> draftConfig.copy(mode = targetMode) to targetMode
-        }
+    private fun normalizeDraftForGemini4Live(draftConfig: AiProviderConfig): AiProviderConfig {
+        val cleanedProfile = draftConfig.geminiProfile.copy(
+            selectedModel = AiProviderConfig.LIVE_MODEL_ID,
+            cachedFetchedModels = listOf(AiProviderConfig.LIVE_MODEL_ID)
+        ).sanitizedForPersistence()
+        return AiProviderConfig(
+            mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+            geminiProfile = cleanedProfile
+        )
     }
 
     fun fetchModelsForDraft(
         draftConfig: AiProviderConfig,
-        targetMode: AiProviderMode = draftConfig.mode
+        @Suppress("UNUSED_PARAMETER") targetMode: AiProviderMode = AiProviderMode.GEMINI_LIVE_WEBSOCKET
     ) {
         viewModelScope.launch {
-            val (scopedDraft, effectiveMode) = autoNormalizeConfigByPastedKey(draftConfig, targetMode)
-            val resolved = AiProviderConfigStore.resolveEndpoint(scopedDraft)
-            if (effectiveMode == AiProviderMode.FIREBASE_FREE) {
-                val builtIn = listOf(
-                    com.example.ai.GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL,
-                    com.example.ai.GeminiLiveWebSocketEngine.FALLBACK_LIVE_MODEL,
-                    com.example.ai.GeminiLiveWebSocketEngine.SECONDARY_FALLBACK_LIVE_MODEL,
-                    "gemini-4-hydrogen",
-                    "gemini-3.8-flash",
-                    "gemini-3.5-flash-lite"
-                ).distinct().filter { com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
-                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (effectiveMode to builtIn)
-                val firebaseReady = com.example.ai.TapMindDirectAiFallback.isFirebaseReady(getApplication())
-                _providerStatusMessage.value = if (firebaseReady) {
-                    "🔥 Firebase Built-in Free ready (0 keys). Live models use WebSocket; standard models use fast stream."
-                } else {
-                    "⚠️ Firebase config is not bundled in this APK — switch to 'My Gemini Key 🔑' or 'My Groq Key ⚡' to run immediately!"
-                }
+            val normalizedDraft = normalizeDraftForGemini4Live(draftConfig)
+            val resolved = AiProviderConfigStore.resolveEndpoint(normalizedDraft)
+            val keys = resolved.apiKeys.filter { it.isNotBlank() }
+            if (keys.isEmpty()) {
+                _fetchedModelsByProvider.value = mapOf(
+                    AiProviderMode.GEMINI_LIVE_WEBSOCKET to listOf(AiProviderConfig.LIVE_MODEL_ID)
+                )
+                _providerStatusMessage.value = "⚠️ Add at least one Gemini API Key (AIza... or AQ....) above."
                 return@launch
             }
-            if (effectiveMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET && resolved.apiKeys.none { it.isNotBlank() }) {
-                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (effectiveMode to emptyList())
-                _providerStatusMessage.value = "Could not connect Gemini: Add at least one Gemini API key (AIza... or AQ....) above."
-                return@launch
-            }
-            if (effectiveMode == AiProviderMode.GROQ_LIVE_PIPE && resolved.apiKeys.none { it.isNotBlank() }) {
-                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (effectiveMode to emptyList())
-                _providerStatusMessage.value = "Could not connect Groq: Add at least one Groq API key (gsk_...) above."
+            if (keys.any { it.startsWith("gsk_") }) {
+                _providerStatusMessage.value = "⚠️ Groq keys (gsk_...) are not supported — paste a Gemini API key (AIza... or AQ....)."
                 return@launch
             }
             _isFetchingModels.value = true
-            _providerStatusMessage.value = "Fetching ALL live models from ${resolved.providerLabel} (${resolved.apiKeys.size} key(s))..."
-            val result = SuperAvonAiClient.fetchAvailableModelsForConfig(scopedDraft)
-            result.onSuccess { rawModels ->
-                val models = if (effectiveMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET) {
-                    rawModels.filter { com.example.ai.GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel(it) }
-                        .ifEmpty { rawModels }
-                } else {
-                    rawModels
-                }
-                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (effectiveMode to models)
-                val persisted = AiProviderConfigStore.current()
-                if (persisted.profileFor(effectiveMode).apiKeys == scopedDraft.profileFor(effectiveMode).sanitizedForPersistence().apiKeys) {
-                    AiProviderConfigStore.updateProfileCacheAndSave(
-                        context = getApplication(),
-                        targetMode = effectiveMode,
-                        fetchedModels = models
-                    )
-                }
-                val top = models.firstOrNull().orEmpty()
-                val liveCount = models.count { com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel(it) }
-                val liveNote = if (liveCount > 0) " • $liveCount Live WS model(s)" else ""
-                _providerStatusMessage.value = "✅ Fetched ${models.size} models for ${effectiveMode.displayName}$liveNote (Top: $top)"
+            _providerStatusMessage.value = "Testing ${AiProviderConfig.LIVE_MODEL_ID} WebSocket (${keys.size} key(s))..."
+            val result = SuperAvonAiClient.fetchAvailableModelsForConfig(normalizedDraft)
+            result.onSuccess { liveModels ->
+                val verified = liveModels.ifEmpty { listOf(AiProviderConfig.LIVE_MODEL_ID) }
+                _fetchedModelsByProvider.value = mapOf(AiProviderMode.GEMINI_LIVE_WEBSOCKET to verified)
+                AiProviderConfigStore.updateProfileCacheAndSave(
+                    context = getApplication(),
+                    targetMode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+                    fetchedModels = verified
+                )
+                _providerStatusMessage.value = "✅ ${AiProviderConfig.LIVE_MODEL_ID} WebSocket Verified (${keys.size} key(s) ready)"
             }.onFailure { err ->
-                _providerStatusMessage.value = "Could not fetch live models: ${err.message ?: "Check API key or internet"}"
+                _providerStatusMessage.value = "Could not connect ${AiProviderConfig.LIVE_MODEL_ID} WebSocket: ${err.message ?: "Check API key or internet"}"
             }
             _isFetchingModels.value = false
         }
     }
 
     fun saveProviderConfigAndRunDirect(newConfig: AiProviderConfig) {
-        val (normalizedConfig, _) = autoNormalizeConfigByPastedKey(newConfig, newConfig.mode)
+        val normalizedConfig = normalizeDraftForGemini4Live(newConfig)
+        val keys = normalizedConfig.geminiProfile.apiKeys.filter { it.isNotBlank() }
+        if (keys.any { it.startsWith("gsk_") }) {
+            _providerStatusMessage.value = "⚠️ Groq keys (gsk_...) were ignored — use Gemini API Keys (AIza... or AQ....)."
+        }
         AiProviderConfigStore.updateAndSave(getApplication(), normalizedConfig)
         SuperAvonAiClient.invalidateModelCache()
         val savedCfg = AiProviderConfigStore.current()
-        val immediateLabel = savedCfg.shortBadgeLabel()
-        AgentRuntimeState.update { it.copy(activeModel = immediateLabel) }
+        AgentRuntimeState.update { it.copy(activeModel = "Gemini 4 Live ⚡ WS") }
         TapMindAgentService.notifyProviderConfigUpdated(getApplication())
-        _providerStatusMessage.value = "Saved active root: $immediateLabel"
 
+        if (savedCfg.geminiProfile.primaryApiKey().isBlank()) {
+            _providerStatusMessage.value = "⚠️ Saved empty vault — add your Gemini API key to connect."
+            return
+        }
+
+        _providerStatusMessage.value = "Saved! Verifying ${AiProviderConfig.LIVE_MODEL_ID} WebSocket..."
         viewModelScope.launch(Dispatchers.IO) {
             _isFetchingModels.value = true
             val result = SuperAvonAiClient.fetchAvailableModelsForConfig(savedCfg)
-            result.onSuccess { rawModels ->
-                val models = when (savedCfg.mode) {
-                    AiProviderMode.GEMINI_LIVE_WEBSOCKET ->
-                        rawModels.filter { com.example.ai.GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel(it) }
-                            .ifEmpty { rawModels }
-                    AiProviderMode.FIREBASE_FREE ->
-                        rawModels.filter { com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it) }
-                    AiProviderMode.GROQ_LIVE_PIPE -> rawModels
-                }
+            result.onSuccess { liveModels ->
+                val verified = liveModels.ifEmpty { listOf(AiProviderConfig.LIVE_MODEL_ID) }
                 AiProviderConfigStore.updateProfileCacheAndSave(
                     context = getApplication(),
-                    targetMode = savedCfg.mode,
-                    fetchedModels = models
+                    targetMode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+                    fetchedModels = verified
                 )
-                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (savedCfg.mode to models)
-                val active = if (savedCfg.selectedModel.isNotBlank()) {
-                    savedCfg.shortBadgeLabel()
-                } else {
-                    "${AiProviderConfigStore.detectProviderLabel(savedCfg)} • ${models.firstOrNull()?.substringAfterLast('/').orEmpty()}".trimEnd(' ', '•')
-                }
-                AgentRuntimeState.update { it.copy(activeModel = active) }
-                _providerStatusMessage.value = "✅ Active (${models.size} models): $active"
+                _fetchedModelsByProvider.value = mapOf(AiProviderMode.GEMINI_LIVE_WEBSOCKET to verified)
+                AgentRuntimeState.update { it.copy(activeModel = "Gemini 4 Live ⚡ WS") }
+                _providerStatusMessage.value = "✅ Active & Verified: ${AiProviderConfig.LIVE_MODEL_ID} WebSocket (${verified.size} mode ready)"
             }.onFailure { err ->
-                _providerStatusMessage.value = "Saved! Could not fetch live models: ${err.message ?: "Check API key"}"
+                _providerStatusMessage.value = "Saved! Live WS check failed: ${err.message ?: "Check Gemini API key"}"
             }
             _isFetchingModels.value = false
         }
+    }
+
+    fun reloadPreloadedGeminiKey(): String? {
+        val result = AiProviderConfigStore.reloadPreloadedKey(getApplication())
+        return result.fold(
+            onSuccess = { reloadedCfg ->
+                SuperAvonAiClient.invalidateModelCache()
+                AgentRuntimeState.update { it.copy(activeModel = "Gemini 4 Live ⚡ WS") }
+                TapMindAgentService.notifyProviderConfigUpdated(getApplication())
+                _providerStatusMessage.value = "🔄 Preloaded Gemini key restored to Slot #1!"
+                fetchModelsForDraft(reloadedCfg, AiProviderMode.GEMINI_LIVE_WEBSOCKET)
+                reloadedCfg.geminiProfile.primaryApiKey()
+            },
+            onFailure = { err ->
+                _providerStatusMessage.value = "⚠️ ${err.message ?: "Preloaded key unavailable."}"
+                null
+            }
+        )
     }
 
     fun clearProviderStatusMessage() {
@@ -581,7 +558,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             withContext(Dispatchers.Main) {
                 _permissionStatus.value = report
                 val live = AgentRuntimeState.state.value
-                if (report.isMicrophoneEnabled && live.isHeyMindWakeWordEnabled && !live.isWakeWordListening) {
+                if (report.isMicrophoneEnabled &&
+                    live.activationMode == BandActivationMode.WAKE_WORD &&
+                    live.isHeyMindWakeWordEnabled &&
+                    !live.isWakeWordListening &&
+                    !live.isActiveOrPaused
+                ) {
                     syncHeyMindWakeWord()
                 }
             }
@@ -589,16 +571,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun syncHeyMindWakeWord() {
-        TapMindAgentService.sendControlAction(getApplication(), TapMindAgentService.ACTION_SYNC_WAKE_WORD)
+        TapMindAgentService.ensureWakeWordServiceAlive(getApplication())
     }
 
     /**
-     * Routes the user's message:
-     * - When Auto AI Intent Routing is ON (default): AI dynamically classifies Task vs Normal with ZERO hardcoding
-     *   and routes strictly to the matching mode & isolated history!
-     * - When Auto AI Intent Routing is OFF: strictly uses the explicitly active tab (Task Mode or Normal AI Mode).
+     * Routes the user's message strictly inside the user's currently active tab (Normal AI or Task Mode).
+     * Never auto-detects or forces mode switches.
      */
-    fun sendUnifiedCommand(customCommand: String? = null, fromVoice: Boolean = false) {
+    fun sendUnifiedCommand(customCommand: String? = null, @Suppress("UNUSED_PARAMETER") fromVoice: Boolean = false) {
         val textToSend = (customCommand ?: _inputText.value).trim()
         if (textToSend.isBlank()) return
         if (customCommand == null) {
@@ -606,9 +586,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val live = AgentRuntimeState.state.value
-        if (live.isAutoIntentRoutingEnabled || live.activeAppMode == TapMindAppMode.AUTO_MODE) {
-            TapMindAgentService.sendAutoRoutedPrompt(getApplication(), textToSend, fromVoice = fromVoice)
-        } else if (live.activeAppMode == TapMindAppMode.NORMAL_MODE) {
+        if (live.activeAppMode == TapMindAppMode.NORMAL_MODE) {
             sendNormalAiMessage(textToSend)
         } else {
             sendCommandAndStartBot(textToSend)
@@ -667,9 +645,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         TapMindAgentService.sendControlAction(getApplication(), TapMindAgentService.ACTION_STOP)
     }
 
+    fun stopActiveAiAndDisconnect(isNormalTab: Boolean) {
+        TapMindAgentService.stopAndDisconnectActiveSession(getApplication(), isNormalTab = isNormalTab)
+    }
+
     fun triggerVoiceListenNow() {
         val live = AgentRuntimeState.state.value
-        if (live.activeAppMode == TapMindAppMode.NORMAL_MODE || live.isAutoIntentRoutingEnabled) {
+        if (live.activeAppMode == TapMindAppMode.NORMAL_MODE) {
             triggerNormalVoiceTurn()
         } else {
             TapMindAgentService.sendControlAction(getApplication(), TapMindAgentService.ACTION_VOICE_LISTEN)

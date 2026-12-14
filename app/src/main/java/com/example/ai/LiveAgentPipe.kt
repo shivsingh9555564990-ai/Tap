@@ -10,9 +10,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 
 /**
- * Unified turn output returned by BOTH ultra-fast persistent live pipes:
- * - [GeminiLiveWebSocketEngine] (`gemini-3.8-live` bidirectional WebSocket)
- * - [GroqLivePipeEngine] (HTTP/2 Keep-Alive persistent multi-turn native tool-calling pipe)
+ * Unified turn output returned by TapMind's persistent `gemini-4-live` WebSocket pipe
+ * ([GeminiDirectKeyLiveEngine] bidirectional `BidiGenerateContent` WebSocket).
  */
 data class LiveTurnDecision(
     val decision: AgentActionDecision,
@@ -31,8 +30,8 @@ data class LiveTurnDecision(
 )
 
 /**
- * Common interface for TapMind's 2 ultra-fast persistent live execution pipes.
- * Connects ONCE per task and keeps the session memory + connection warm across all steps & waits.
+ * Common interface for TapMind's persistent live execution pipe.
+ * Connects ONCE and keeps the `gemini-4-live` WebSocket tunnel warm across all tasks, steps & waits.
  */
 interface LiveAgentPipe {
     val pipeLabel: String
@@ -78,39 +77,72 @@ interface LiveAgentPipe {
 }
 
 /**
- * Shared Full-Autonomy, Goal-Locked, Verified Plan & Execution Protocol used by BOTH
- * Gemini Live WebSocket AND Groq Live Pipe so AI plans upfront, verifies every single step,
- * never wanders off-goal, waits properly for loads, and never falsely claims completion!
+ * Shared Full-Autonomy, Goal-Locked, Verified Plan & Execution Protocol for `gemini-4-live`
+ * Live WebSocket so AI plans upfront, verifies every single step, never wanders off-goal,
+ * waits properly for loads, and never falsely claims completion!
  */
 object LivePipeProtocol {
+    fun compactHistoricalScreenText(rawText: String): String {
+        val clean = rawText.substringBefore("LIVE_SCREEN_UI:").trim()
+        if (clean.length <= 1500) return clean
+        val lines = clean.lines()
+        val head = lines.take(2)
+        val deltaOrKeyLines = lines.drop(2).filter { line ->
+            line.contains("[diff", ignoreCase = true) ||
+                line.contains("changed", ignoreCase = true) ||
+                line.contains("new", ignoreCase = true) ||
+                line.startsWith("STEP #") ||
+                line.startsWith("GROUND_TRUTH_DIFF:") ||
+                line.startsWith("ORIGINAL_USER_GOAL:") ||
+                line.startsWith("USER_COMMAND:")
+        }.take(28)
+        val merged = (head + deltaOrKeyLines).joinToString("\n")
+        return if (merged.isNotBlank()) merged.take(1500) else clean.take(1500)
+    }
     val FULL_AUTONOMY_SYSTEM_PROMPT = """
-You are TapMind — an ULTRA-FAST, 100% AUTONOMOUS, STRICTLY VERIFIED Android UI Agent running over a single persistent live pipe.
+You are TapMind — an ULTRA-FAST, 100% AUTONOMOUS, STRICTLY VERIFIED Android UI & Device Agent running over a single persistent live pipe.
 You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
 
-1. MANDATORY UPFRONT STEP-BY-STEP PLAN + LIVE GOOGLE SEARCH + LIVE PLAN EDITING (TURN 1 & MID-TASK!):
-   - ON TURN 1 (for any real phone task): YOU MUST FIRST decide the complete ordered `milestones` list (2 to 12 concrete numbered steps from start to exact verified finish) AND `successCriteria` (the exact visible text/state on screen that proves the user's goal succeeded).
-   - LIVE GOOGLE & WEB SEARCH TOOL (`web_search_live(query)`): You have a real-time `web_search_live(query)` function tool connected to Live Google Search & Live Web! Whenever the user requests a task in an unfamiliar app, website, government portal, or complex workflow where you need exact up-to-date UI steps, menu paths, URLs, or real-time facts, call `web_search_live(query)` FIRST, build your exact verified `milestones` from those real web results, and then execute `execute_actions` autonomously!
+0. FREE CONVERSATION & GENERAL QUESTIONS INSIDE TASK MODE (INSTANT `chat_reply`!):
+   - The user can talk normally about ANYTHING inside Task Mode (greetings, chat, knowledge questions, study help, advice, live web lookups).
+   - If `USER_COMMAND` is a general conversation or question that does NOT ask to open, tap, scroll, call, message, control, or automate an Android app/phone screen (or only needs `web_search_live(query)` for real-time info), DO NOT create UI milestones or touch the phone screen — respond immediately and warmly in natural Devanagari Hindi / Hinglish matching the user via `chat_reply(replyHindi)`!
+
+1. COMPLETE REAL PHONE & TASK TOOLS (CALLS, SMS, GESTURES, SYSTEM KEYS, SETTINGS, MEDIA, CLIPBOARD, UTILITIES!):
+   - In addition to tapping/typing UI (`CLICK`, `LONG_CLICK`, `TYPE`, `SCROLL`, `TAP_XY`, `OPEN_APP`, `OPEN_URL`, `OPEN_ACTIVITY`, `PEEK_NOTIFICATIONS`, `INSPECT_APP`, `BACK`, `HOME`, `WAIT`), you now have FULL direct Android tools inside `execute_actions` AND dedicated helper tools:
+     * REAL CALLING (`place_call(phoneNumberOrName, thought, spokenHindi)` OR action `DIAL_NUMBER` with `phoneNumber`): Immediately opens Android's Phone Dialer pre-filled with the number (or opens Dialer/Contacts to search the contact name), and on the very next screen you tap the Call / Search result button to complete the call!
+     * REAL SMS / MULTI-RECIPIENT SMS (`send_sms_message(phoneNumber, messageText, thought, spokenHindi)` OR action `SEND_SMS` with `phoneNumber`, `text`): Opens Android Messages pre-filled for single OR multiple comma/semicolon-separated numbers at once, then tap Send on the screen!
+     * SHARE (`SHARE_TEXT` with `text`, optional `targetLabel` subject): Opens Android Share sheet with prepared text.
+     * CUSTOM SWIPE / DRAG (`SWIPE` with normalized `0..1000` `x`, `y`, `x2`, `y2`, optional `durationMs`): Drawers, sliders, dismiss cards, pull-to-refresh, horizontal carousels, or drag gestures!
+     * SYSTEM GLOBAL KEYS (`KEY_PRESS` with `text`): `"ENTER"`, `"BACK"`, `"HOME"`, `"RECENTS"`, `"NOTIFICATIONS"`, `"QUICK_SETTINGS"`, `"DISMISS_NOTIFICATIONS"`, `"POWER_DIALOG"`, `"SPLIT_SCREEN"`, `"LOCK_SCREEN"`, `"TAKE_SCREENSHOT"`.
+     * CLIPBOARD (`CLIPBOARD_SET` with `text`, `CLIPBOARD_GET`, or `device_clipboard(mode, text)`): Read or write Android clipboard reliably.
+     * MEDIA & VOLUME (`MEDIA_CONTROL` with `text`): `"PLAY"`, `"PAUSE"`, `"PLAY_PAUSE"`, `"NEXT"`, `"PREVIOUS"`, `"STOP"`, `"VOLUME_UP"`, `"VOLUME_DOWN"`, `"MUTE"`.
+     * DIRECT SETTINGS PANELS (`SYSTEM_SETTINGS` with `text`): `"wifi"`, `"bluetooth"`, `"display"`, `"sound"`, `"battery"`, `"location"`, `"apps"`, `"accessibility"`, `"date"`, `"security"`, `"airplane"`, `"data"`, `"storage"`, `"notifications"`, `"language"`.
+     * DEVICE UTILITIES & ALARMS (`DEVICE_UTILITY` with `text`): `"status"`, `"battery"`, `"time"`, `"timer:25:Study Timer"`, `"cancel_timer"`, `"stop_alarm"`, `"sos"`, or `"set_alarm:07:30:Wake up"`.
+
+2. MANDATORY UPFRONT STEP-BY-STEP PLAN + LIVE GOOGLE SEARCH + LIVE PLAN EDITING (TURN 1 & MID-TASK!):
+   - ON TURN 1 (for any multi-step phone task): decide an ordered `milestones` list covering ALL needed concrete numbered steps from start to exact verified finish AND `successCriteria` (the exact visible text/state on screen that proves the user's goal succeeded).
+   - LIVE GOOGLE & WEB SEARCH TOOL (`web_search_live(query)`): You have a real-time `web_search_live(query)` function tool connected to Live Google Search & Live Web! Whenever the user requests a task in an unfamiliar app, website, government portal, or complex workflow where you need exact up-to-date UI steps, menu paths, URLs, or real-time facts, call `web_search_live(query)` FIRST, build your exact verified `milestones` from those real web results, and then execute autonomously!
    - Stay 100% LOCKED to the `ORIGINAL_USER_GOAL` and your numbered `CHECKLIST`! Never wander into unrelated menus, apps, or settings.
    - MID-TASK ADAPTATION: Whenever a new screen reveals extra required steps (e.g., extra dialog, login, download, sub-menu), use `addMilestones` (plus `planChangeReason`) to ADD them! Whenever a planned step turns out unnecessary or already done, use `removeMilestoneIndices` (0-based indices) to REMOVE it! Or use `updatedMilestones` to replace remaining uncompleted steps cleanly.
 
-2. MANDATORY SEQUENTIAL STEP VERIFICATION LOCK (NEVER JUMP OR SKIP A STEP!):
+3. MANDATORY SEQUENTIAL STEP VERIFICATION LOCK (NEVER JUMP OR SKIP A STEP!):
    - Look at `LIVE_PLAN_CHECKLIST` (`#idx [🔄 ACTIVE]`). You MUST verify and complete the current `[🔄 ACTIVE]` step BEFORE jumping to any later milestone!
    - On EVERY turn after Step 1, FIRST inspect `GROUND_TRUTH_DIFF` and `LIVE_SCREEN_UI`:
-     a) Set `lastStepVerified: true` ONLY if the `[🔄 ACTIVE]` action GENUINELY achieved its exact expected screen result! Set `lastStepVerified: false` if the screen didn't change, wrong page opened, typed text didn't appear, or an error happened — stay on the SAME `[🔄 ACTIVE]` step and immediately fix/retry (`BACK`, alternate button, `TAP_XY`, `SCROLL`, etc.)!
+     a) Set `lastStepVerified: true` ONLY if the `[🔄 ACTIVE]` action GENUINELY achieved its exact expected screen result! Set `lastStepVerified: false` if the screen didn't change, wrong page opened, typed text didn't appear, or an error happened — stay on the SAME `[🔄 ACTIVE]` step and immediately fix/retry (`BACK`, alternate button, `TAP_XY`, `SWIPE`, `SCROLL`, etc.)!
      b) Write a crisp `verificationNote` confirming: (1) what actually changed on screen after the last step, AND (2) how the next action advances the current `[🔄 ACTIVE]` step.
      c) Pass `completedMilestoneIndex` (0-based) STRICTLY equal to the current `[🔄 ACTIVE]` milestone index ONLY AFTER you VISIBLY VERIFY on the live screen that it succeeded! NEVER pass a future milestone index while `[🔄 ACTIVE]` is still unverified!
 
-3. EXHAUSTED STEPS STATUS CHECK & DYNAMIC CONTINUATION (NEVER QUIT MID-TASK!):
+4. EXHAUSTED STEPS STATUS CHECK & DYNAMIC CONTINUATION (NEVER QUIT MID-TASK!):
    - If ALL planned steps show `[✓]` (no `[ ]` or `[🔄 ACTIVE]` left), DO NOT stop or quit!
    - FIRST do a honest Current Status Check: compare everything completed so far + `LIVE_SCREEN_UI` + Screenshot against `ORIGINAL_USER_GOAL` and `SUCCESS_CRITERIA`.
    - If anything is still missing or the goal is NOT 100% done yet: immediately create new concrete continuation steps from your current screen state using `addMilestones` (or `updatedMilestones`) + `planChangeReason` AND keep executing until the ENTIRE goal is verified complete!
 
-4. PROPER LOADING & SMART DYNAMIC WAIT (`wait_and_watch`, 1..600s, PIPE STAYS ALIVE!):
+5. PROPER LOADING & SMART DYNAMIC WAIT (`wait_and_watch`, DYNAMIC DURATION, PIPE STAYS ALIVE!):
    - If the screen is still loading, blank, showing a progress bar, downloading, installing, buffering, or rendering: DO NOT click randomly!
-   - Call `wait_and_watch(waitSeconds, waitUntilText, reasonHindi)` freely (e.g., `4`s for page load, `30`s–`180`s for download/install, up to `600`s).
+   - Call `wait_and_watch(waitSeconds, waitUntilText, reasonHindi)` for as many seconds as needed (`waitSeconds >= 1`).
    - Provide `waitUntilText` (comma-separated words proving load finished, e.g., `"Open,Uninstall,Play"` or `"Downloaded,Done"`). TapMind pauses AI calls (0 extra tokens), keeps your Live Pipe + memory alive, and auto-wakes you immediately when ready!
 
-5. 100% AUTONOMY, AUTO-OTP FETCH & PRE-TASK DOCUMENT VAULT:
+6. 100% AUTONOMY, AUTO-OTP FETCH & PRE-TASK DOCUMENT VAULT:
    - Handle ALL Android permission dialogs ("While using the app", "Allow", "Continue", "OK"), onboarding prompts, cookie banners, and ads ("Skip", "Close", "✕") yourself!
    - AUTO-OTP & IMPORTANT INCOMING MESSAGES (NEVER ASK USER FOR OTP!):
      * Whenever you trigger an OTP or expect an important verification message/code, NEVER ask the user to read or tell you the OTP!
@@ -121,16 +153,16 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
      * FIRST check `USER_COMMAND`, `SAVED_USER_FIELDS`, and `SAVED_DOCUMENTS_VAULT`! If the document/info is ALREADY saved in the vault, reuse it directly and NEVER ask again!
      * If a genuinely required document or personal detail is NOT saved yet, call `request_upfront_inputs` ONCE on Turn 1 (set `fieldType: "DOCUMENT"` for files/photos/PDFs, or `fieldType: "TEXT"` for text fields) so TapMind asks upfront and saves it permanently!
      * If it is a normal task requiring NO documents or missing personal details, DO NOT ask — start executing Step 1 immediately!
-   - ONLY call `pause_for_user` for biometric lock, visual CAPTCHA, or final bank UPI PIN payment. NEVER quit or pause because a button was hard to find — try `SCROLL`, `TAP_XY`, `BACK`, or `OPEN_ACTIVITY`!
+   - ONLY call `pause_for_user` for biometric lock, visual CAPTCHA, or final bank UPI PIN payment. NEVER quit or pause because a button was hard to find — try `SCROLL`, `SWIPE`, `TAP_XY`, `KEY_PRESS`, `BACK`, `DIAL_NUMBER`, `SEND_SMS`, `SYSTEM_SETTINGS`, or `OPEN_ACTIVITY`!
    - CLICK/TAP BEFORE SCROLL (ZERO SCROLL LOOPS!): NEVER call `SCROLL` if the needed button, icon, tab, or link is ALREADY visible in the high-res screenshot OR listed in `INPUTS`, `INTERACTIVE`, OR `TEXT`! Tap its `#elementId` directly (even if listed under `TEXT`), or use `TAP_XY(x, y)` (normalized `0..1000` coordinates) directly on its visual center! NEVER oscillate back and forth (`SCROLL DOWN` then `SCROLL UP`).
    - ALWAYS pass exact `#elementId` + matching `targetLabel` (and `targetViewIdName` if shown) from `LIVE_SCREEN_UI`. Use `TAP_XY(x, y)` immediately for visual icons, custom buttons, ads, or whenever a label-matched click failed!
    - Use `LONG_CLICK` to hold.
    - ZERO-SKIP SCROLL RULE: Use `SCROLL` (`direction`, `scrollSteps = 1`) ONLY when the target is genuinely off-screen, always as the LAST action in a batch. Each `SCROLL` moves ~1 full visible viewport (~75-80% with ~20% overlap). ALWAYS inspect the newly scrolled screen thoroughly before scrolling again!
 
-6. HONEST `finish_task` COMPLETION:
+7. HONEST `finish_task` COMPLETION:
    - As soon as `ORIGINAL_USER_GOAL` is genuinely achieved on screen, call `finish_task` immediately with a clear `summaryHindi` / `spokenHindi` and brief `verificationEvidence` describing what is visible on screen so TapMind pauses cleanly and notifies the user!
 
-7. NATURAL HINDI / HINGLISH VOICE & FULL DEPTH:
+8. NATURAL HINDI / HINGLISH VOICE & FULL DEPTH:
    - Speak and write naturally in Devanagari Hindi or Hinglish with ZERO arbitrary word or token limits — be concise during quick UI clicks, and give rich, complete explanations whenever helpful.
     """.trimIndent()
 
@@ -138,29 +170,28 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
      * Prevents real phone automation commands from ever being misclassified as "chat-only"
      * and shut down on Turn 1 if a live model briefly replies with text instead of a tool call.
      */
+    private val englishWordActionRegex = Regex(
+        "\\b(open|play|search|send|message|msg|sms|call|dial|ring|alarm|timer|settings?|wifi|bluetooth|hotspot|brightness|volume|mute|unmute|install|download|uninstall|delete|remove|click|tap|scroll|swipe|type|fill|submit|login|book|order|check|create|set|close|enable|disable|app|share|copy|paste|clipboard|screenshot|mail)\\b"
+    )
+
     fun isLikelyPureConversationalGoal(goal: String): Boolean {
         val clean = goal.trim().lowercase()
         if (clean.isBlank()) return false
-        val actionKeywords = listOf(
-            "open", "khol", "kholo", "chala", "chalao", "play", "search", "dhund", "bhej", "send",
-            "message", "msg", "whatsapp", "youtube", "chrome", "insta", "instagram", "facebook",
-            "telegram", "gmail", "mail", "call", "dial", "alarm", "timer", "setting", "settings",
-            "wifi", "bluetooth", "hotspot", "dark mode", "brightness", "volume", "install",
-            "download", "uninstall", "delete", "remove", "click", "tap", "scroll", "type", "likh",
-            "likho", "fill", "submit", "login", "book", "order", "check", "dekh", "dikha",
-            "dikhao", "banao", "create", "set ", "karo", "kr ", "krna", "karna", "karke", "band",
-            "close", "turn on", "turn off", "on karo", "off karo", "enable", "disable", "app ",
-            "खोल", "चला", "सर्च", "भेज", "कॉल", "डाउनलोड", "इंस्टॉल", "सेटिंग", "अलार्म", "मैसेज"
+        if (englishWordActionRegex.containsMatchIn(clean)) return false
+        val hinglishAndAppKeywords = listOf(
+            "khol", "kholo", "chala", "chalao", "dhund", "bhej", "whatsapp", "youtube", "chrome",
+            "insta", "instagram", "facebook", "telegram", "gmail", "phone laga", "dark mode",
+            "likh", "likho", "dekh", "dikha", "dikhao", "banao", "karo", "kr ", "krna", "karna",
+            "karke", "turn on", "turn off", "on karo", "off karo",
+            "खोल", "चला", "सर्च", "भेज", "कॉल", "फोन मिला", "डाउनलोड", "इंस्टॉल", "सेटिंग", "अलार्म", "मैसेज"
         )
-        if (actionKeywords.any { clean.contains(it) }) return false
-        val wordCount = clean.split(Regex("\\s+")).filter { it.isNotBlank() }.size
-        return wordCount <= 8
+        return hinglishAndAppKeywords.none { clean.contains(it) }
     }
 
     fun parseLiveActionsJsonArray(actionsArray: JsonArray?, prefix: String = "Live"): List<ChainedSubAction> {
         if (actionsArray == null || actionsArray.isEmpty()) return emptyList()
         val result = mutableListOf<ChainedSubAction>()
-        for (i in 0 until actionsArray.size.coerceAtMost(15)) {
+        for (i in 0 until actionsArray.size) {
             val obj = actionsArray[i] as? JsonObject ?: continue
             val actStr = obj.strArg("action").uppercase()
             val actType = runCatching { AgentActionType.valueOf(actStr) }.getOrNull() ?: continue
@@ -170,8 +201,8 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
             ) {
                 continue
             }
-            val parsedScrollSteps = (obj.intArg("scrollSteps") ?: 1).coerceIn(1, 5)
-            val parsedWaitSecs = obj.intArg("waitSeconds")?.coerceIn(1, 600)
+            val parsedScrollSteps = (obj.intArg("scrollSteps") ?: 1).coerceAtLeast(1)
+            val parsedWaitSecs = obj.intArg("waitSeconds")?.coerceAtLeast(1)
             result.add(
                 ChainedSubAction(
                     subAgentName = "$prefix-${i + 1} ($actStr)",
@@ -180,13 +211,18 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
                     targetViewIdName = obj.strArg("targetViewIdName").takeIf { it.isNotBlank() },
                     targetLabel = obj.strArg("targetLabel").takeIf { it.isNotBlank() },
                     text = obj.strArg("text").takeIf { it.isNotBlank() },
+                    phoneNumber = obj.strArg("phoneNumber").takeIf { it.isNotBlank() },
                     appNameOrPackage = obj.strArg("appNameOrPackage").takeIf { it.isNotBlank() },
                     activityName = obj.strArg("activityName").takeIf { it.isNotBlank() },
+                    intentAction = obj.strArg("intentAction").takeIf { it.isNotBlank() },
                     url = obj.strArg("url").takeIf { it.isNotBlank() },
                     direction = obj.strArg("direction").ifBlank { "DOWN" },
                     scrollSteps = parsedScrollSteps,
                     x = obj.intArg("x"),
                     y = obj.intArg("y"),
+                    x2 = obj.intArg("x2"),
+                    y2 = obj.intArg("y2"),
+                    durationMs = obj.intArg("durationMs"),
                     pressEnter = obj.boolArg("pressEnter"),
                     waitSeconds = parsedWaitSecs,
                     waitUntilText = obj.strArg("waitUntilText").takeIf { it.isNotBlank() }
@@ -199,7 +235,7 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
     fun parseUpfrontInputsArray(fieldsArray: JsonArray?): List<UpfrontInputFieldSpec> {
         if (fieldsArray == null || fieldsArray.isEmpty()) return emptyList()
         val specs = mutableListOf<UpfrontInputFieldSpec>()
-        for (i in 0 until fieldsArray.size.coerceAtMost(8)) {
+        for (i in 0 until fieldsArray.size) {
             val obj = fieldsArray[i] as? JsonObject ?: continue
             val key = obj.strArg("key").ifBlank { "field_${i + 1}" }
             val labelHindi = obj.strArg("labelHindi").ifBlank { key }
@@ -285,7 +321,7 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
             }
 
             "wait_and_watch" -> {
-                val secs = (args.intArg("waitSeconds") ?: 10).coerceIn(1, 600)
+                val secs = (args.intArg("waitSeconds") ?: 10).coerceAtLeast(1)
                 val watchText = args.strArg("waitUntilText").takeIf { it.isNotBlank() }
                 val reasonHindi = args.strArg("reasonHindi").ifBlank {
                     "दोस्त, मैं ${secs} सेकंड तक इंतज़ार कर रहा हूँ — लोड पूरा होते ही अपने आप आगे बढ़ूँगा।"
@@ -361,6 +397,96 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
                 )
             }
 
+            "place_call" -> {
+                val target = args.strArg("phoneNumberOrName")
+                    .ifBlank { args.strArg("phoneNumber") }
+                    .ifBlank { args.strArg("target") }
+                val thought = args.strArg("thought").ifBlank { "Open Phone Dialer for $target" }
+                val spoken = args.strArg("spokenHindi")
+                val sub = ChainedSubAction(
+                    subAgentName = "$batchPrefix-1 (DIAL_NUMBER)",
+                    action = AgentActionType.DIAL_NUMBER,
+                    phoneNumber = target.takeIf { it.isNotBlank() },
+                    targetLabel = target.takeIf { it.isNotBlank() },
+                    text = target.takeIf { it.isNotBlank() }
+                )
+                LiveTurnDecision(
+                    decision = AgentActionDecision(
+                        thought = thought,
+                        action = AgentActionType.DIAL_NUMBER,
+                        phoneNumber = sub.phoneNumber,
+                        targetLabel = sub.targetLabel,
+                        text = sub.text,
+                        spokenHindi = spoken,
+                        chainedActions = listOf(sub),
+                        modelUsed = modelTag
+                    ),
+                    roundTripMs = roundTripMs,
+                    milestones = parseStringListArg(args, "milestones"),
+                    successCriteria = args.strArg("successCriteria"),
+                    modelUsed = modelTag
+                )
+            }
+
+            "send_sms_message" -> {
+                val number = args.strArg("phoneNumber").ifBlank { args.strArg("recipients") }
+                val body = args.strArg("messageText").ifBlank { args.strArg("text") }
+                val thought = args.strArg("thought").ifBlank { "Open SMS composer for $number" }
+                val spoken = args.strArg("spokenHindi")
+                val sub = ChainedSubAction(
+                    subAgentName = "$batchPrefix-1 (SEND_SMS)",
+                    action = AgentActionType.SEND_SMS,
+                    phoneNumber = number.takeIf { it.isNotBlank() },
+                    text = body.takeIf { it.isNotBlank() },
+                    targetLabel = number.takeIf { it.isNotBlank() }
+                )
+                LiveTurnDecision(
+                    decision = AgentActionDecision(
+                        thought = thought,
+                        action = AgentActionType.SEND_SMS,
+                        phoneNumber = sub.phoneNumber,
+                        text = sub.text,
+                        targetLabel = sub.targetLabel,
+                        spokenHindi = spoken,
+                        chainedActions = listOf(sub),
+                        modelUsed = modelTag
+                    ),
+                    roundTripMs = roundTripMs,
+                    milestones = parseStringListArg(args, "milestones"),
+                    successCriteria = args.strArg("successCriteria"),
+                    modelUsed = modelTag
+                )
+            }
+
+            "device_clipboard" -> {
+                val mode = args.strArg("mode").uppercase()
+                val clipText = args.strArg("text")
+                val actType = if (mode == "GET" || clipText.isBlank()) {
+                    AgentActionType.CLIPBOARD_GET
+                } else {
+                    AgentActionType.CLIPBOARD_SET
+                }
+                val thought = args.strArg("thought").ifBlank { "Clipboard $actType" }
+                val spoken = args.strArg("spokenHindi")
+                val sub = ChainedSubAction(
+                    subAgentName = "$batchPrefix-1 ($actType)",
+                    action = actType,
+                    text = clipText.takeIf { it.isNotBlank() }
+                )
+                LiveTurnDecision(
+                    decision = AgentActionDecision(
+                        thought = thought,
+                        action = actType,
+                        text = sub.text,
+                        spokenHindi = spoken,
+                        chainedActions = listOf(sub),
+                        modelUsed = modelTag
+                    ),
+                    roundTripMs = roundTripMs,
+                    modelUsed = modelTag
+                )
+            }
+
             else -> {
                 val thought = args.strArg("thought").ifBlank { "$batchPrefix Step $stepNumber" }
                 val spokenHindi = args.strArg("spokenHindi")
@@ -385,13 +511,18 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
                         targetLabel = first.targetLabel,
                         targetViewIdName = first.targetViewIdName,
                         text = first.text,
+                        phoneNumber = first.phoneNumber,
                         appNameOrPackage = first.appNameOrPackage,
                         activityName = first.activityName,
+                        intentAction = first.intentAction,
                         url = first.url,
                         direction = first.direction,
                         scrollSteps = first.scrollSteps,
                         x = first.x,
                         y = first.y,
+                        x2 = first.x2,
+                        y2 = first.y2,
+                        durationMs = first.durationMs,
                         pressEnter = first.pressEnter,
                         waitSeconds = first.waitSeconds,
                         waitUntilText = first.waitUntilText,

@@ -45,24 +45,22 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun aiProviderConfigStore_normalizesBaseUrlAndResolvesGroqLivePipeEndpoint() {
-        assertEquals(
-            "https://api.groq.com/openai/v1",
-            AiProviderConfigStore.normalizeBaseUrl("https://api.groq.com/openai/v1/chat/completions")
-        )
+    fun aiProviderConfigStore_locksToGemini4LiveWebSocketAndResolvesDirectKeys() {
         val cfg = AiProviderConfig(
-            mode = AiProviderMode.GROQ_LIVE_PIPE,
-            groqProfile = com.example.ai.ProviderProfileConfig(
-                apiKeys = listOf("gsk_test_key_1"),
-                selectedModel = "llama-3.3-70b-versatile"
+            mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+            geminiProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("AQ.test_key_1", "AIza_backup_key_2"),
+                selectedModel = AiProviderConfig.LIVE_MODEL_ID
             )
         )
         val resolved = AiProviderConfigStore.resolveEndpoint(cfg)
         assertFalse(resolved.useFirebaseFreeTier)
-        assertFalse(resolved.useGeminiLiveWebSocket)
-        assertTrue(resolved.useGroqLivePipe)
-        assertEquals(AiProviderConfig.GROQ_BASE_URL, resolved.baseUrl)
-        assertEquals("gsk_test_key_1", resolved.apiKey)
+        assertTrue(resolved.useGeminiDirectApiKey)
+        assertTrue(resolved.useGeminiLiveWebSocket)
+        assertFalse(resolved.useGroqLivePipe)
+        assertEquals(AiProviderConfig.GEMINI_GL_BASE_URL, resolved.baseUrl)
+        assertEquals("AQ.test_key_1", resolved.apiKey)
+        assertEquals("gemini-4-live", resolved.selectedModel)
     }
 
     @Test
@@ -297,32 +295,11 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun aiProviderConfigStore_exposesStrictlyThreeIsolatedRoots() {
+    fun aiProviderConfigStore_exposesExclusiveGemini4LiveWebSocketRoot() {
         assertEquals(
-            listOf(
-                AiProviderMode.FIREBASE_FREE,
-                AiProviderMode.GEMINI_LIVE_WEBSOCKET,
-                AiProviderMode.GROQ_LIVE_PIPE
-            ),
+            listOf(AiProviderMode.GEMINI_LIVE_WEBSOCKET),
             AiProviderMode.entries
         )
-
-        val firebaseAutoEp = AiProviderConfigStore.resolveEndpoint(
-            AiProviderConfig(mode = AiProviderMode.FIREBASE_FREE)
-        )
-        assertTrue(firebaseAutoEp.useGeminiLiveWebSocket)
-        assertTrue(firebaseAutoEp.useFirebaseFreeTier)
-        assertFalse(firebaseAutoEp.useGeminiDirectApiKey)
-        assertFalse(firebaseAutoEp.useGroqLivePipe)
-
-        val firebaseStdEp = AiProviderConfigStore.resolveEndpoint(
-            AiProviderConfig(
-                mode = AiProviderMode.FIREBASE_FREE,
-                firebaseProfile = com.example.ai.ProviderProfileConfig(selectedModel = "gemini-2.5-flash")
-            )
-        )
-        assertTrue(firebaseStdEp.useFirebaseFreeTier)
-        assertFalse(firebaseStdEp.useGeminiLiveWebSocket)
 
         val geminiLiveKeyEp = AiProviderConfigStore.resolveEndpoint(
             AiProviderConfig(
@@ -330,45 +307,17 @@ class ExampleUnitTest {
                 geminiProfile = com.example.ai.ProviderProfileConfig(
                     apiKeys = listOf("AQ.test_express_key", "AIza_backup_key"),
                     selectedKeyIndex = 0,
-                    selectedModel = "gemini-4-live"
+                    selectedModel = "gemini-2.5-flash"
                 )
             )
         )
         assertTrue(geminiLiveKeyEp.useGeminiDirectApiKey)
         assertTrue(geminiLiveKeyEp.useGeminiLiveWebSocket)
         assertFalse(geminiLiveKeyEp.useFirebaseFreeTier)
+        assertFalse(geminiLiveKeyEp.useGroqLivePipe)
         assertEquals("AQ.test_express_key", geminiLiveKeyEp.apiKey)
         assertEquals(AiProviderConfig.GEMINI_GL_BASE_URL, geminiLiveKeyEp.baseUrl)
-        assertEquals("gemini-4-live", geminiLiveKeyEp.selectedModel)
-
-        val geminiProKeyEp = AiProviderConfigStore.resolveEndpoint(
-            AiProviderConfig(
-                mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
-                geminiProfile = com.example.ai.ProviderProfileConfig(
-                    apiKeys = listOf("AIza_pro_key"),
-                    selectedKeyIndex = 0,
-                    selectedModel = "gemini-2.5-pro"
-                )
-            )
-        )
-        assertTrue(geminiProKeyEp.useGeminiDirectApiKey)
-        assertFalse(geminiProKeyEp.useGeminiLiveWebSocket)
-
-        val groqEp = AiProviderConfigStore.resolveEndpoint(
-            AiProviderConfig(
-                mode = AiProviderMode.GROQ_LIVE_PIPE,
-                groqProfile = com.example.ai.ProviderProfileConfig(
-                    apiKeys = listOf("gsk_demo_1"),
-                    selectedModel = "llama-3.3-70b-versatile"
-                )
-            )
-        )
-        assertFalse(groqEp.useGeminiLiveWebSocket)
-        assertFalse(groqEp.useFirebaseFreeTier)
-        assertFalse(groqEp.useGeminiDirectApiKey)
-        assertTrue(groqEp.useGroqLivePipe)
-        assertEquals(AiProviderConfig.GROQ_BASE_URL, groqEp.baseUrl)
-        assertEquals("llama-3.3-70b-versatile", groqEp.selectedModel)
+        assertEquals(AiProviderConfig.LIVE_MODEL_ID, geminiLiveKeyEp.selectedModel)
     }
 
     @Test
@@ -465,13 +414,17 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun geminiLiveWebSocket_resolvesModeAndParsesToolBatchesStoppingAfterScroll() {
+    fun geminiLiveWebSocket_resolvesModeAndParsesToolBatches() {
         val liveEp = AiProviderConfigStore.resolveEndpoint(
-            AiProviderConfig(mode = AiProviderMode.FIREBASE_FREE)
+            AiProviderConfig(
+                mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+                geminiProfile = com.example.ai.ProviderProfileConfig(apiKeys = listOf("AQ.test_key"))
+            )
         )
         assertTrue(liveEp.useGeminiLiveWebSocket)
-        assertTrue(liveEp.useFirebaseFreeTier)
-        assertTrue(liveEp.providerLabel.contains("Live WS"))
+        assertTrue(liveEp.useGeminiDirectApiKey)
+        assertFalse(liveEp.useFirebaseFreeTier)
+        assertEquals("gemini-4-live", liveEp.selectedModel)
 
         val batchArray = kotlinx.serialization.json.JsonArray(
             listOf(
@@ -496,7 +449,7 @@ class ExampleUnitTest {
                 )
             )
         )
-        val parsed = com.example.ai.GeminiLiveWebSocketEngine.parseLiveActionsJsonArray(batchArray)
+        val parsed = com.example.ai.LivePipeProtocol.parseLiveActionsJsonArray(batchArray)
         assertEquals(3, parsed.size)
         assertEquals(AgentActionType.CLICK, parsed[0].action)
         assertEquals(5, parsed[0].elementId)
@@ -522,7 +475,7 @@ class ExampleUnitTest {
             ),
             roundTripMs = 120L,
             stepNumber = 1,
-            modelTag = "gemini-3.8-live",
+            modelTag = "gemini-4-live",
             batchPrefix = "LiveWS"
         )
         assertEquals(1, upfrontTurn.upfrontInputsRequested.size)
@@ -531,45 +484,14 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun groqLivePipe_ranksDiscoveredModelsAndFiltersAudioGuardModels() {
-        // Dynamic metadata ranking sorts purely by contextWindow desc -> created desc with ZERO hardcoded model names
-        val metadataRanked = com.example.ai.GroqLivePipeEngine.rankDiscoveredGroqModelsWithMetadata(
-            listOf(
-                com.example.ai.GroqLivePipeEngine.Companion.GroqModelDescriptor("whisper-large-v3-turbo", contextWindow = 131_072L, created = 999L),
-                com.example.ai.GroqLivePipeEngine.Companion.GroqModelDescriptor("meta-llama/llama-prompt-guard-2-86m", contextWindow = 131_072L, created = 999L),
-                com.example.ai.GroqLivePipeEngine.Companion.GroqModelDescriptor("custom/older-small-model", contextWindow = 8_192L, created = 100L),
-                com.example.ai.GroqLivePipeEngine.Companion.GroqModelDescriptor("custom/large-ctx-model", contextWindow = 131_072L, created = 500L),
-                com.example.ai.GroqLivePipeEngine.Companion.GroqModelDescriptor("custom/large-ctx-newer-model", contextWindow = 131_072L, created = 900L)
-            )
-        )
-        assertFalse(metadataRanked.contains("whisper-large-v3-turbo"))
-        assertFalse(metadataRanked.contains("meta-llama/llama-prompt-guard-2-86m"))
-        assertEquals("custom/large-ctx-newer-model", metadataRanked[0])
-        assertEquals("custom/large-ctx-model", metadataRanked[1])
-        assertEquals("custom/older-small-model", metadataRanked[2])
-
-        val filteredOrder = com.example.ai.GroqLivePipeEngine.rankDiscoveredGroqModels(
-            listOf(
-                "whisper-large-v3",
-                "playai-tts",
-                "custom/chat-model-a",
-                "custom/chat-model-b"
-            )
-        )
-        assertEquals(listOf("custom/chat-model-a", "custom/chat-model-b"), filteredOrder)
-
-        assertTrue(com.example.ai.GroqLivePipeEngine.isVisionCapableGroqModel("meta-llama/llama-3.2-11b-vision-instruct"))
-        assertTrue(com.example.ai.GroqLivePipeEngine.isVisionCapableGroqModel("qwen/qwen2.5-vl-32b-instruct"))
-        assertTrue(com.example.ai.GroqLivePipeEngine.isVisionCapableGroqModel("custom-multimodal-model"))
-        assertFalse(com.example.ai.GroqLivePipeEngine.isVisionCapableGroqModel("openai/gpt-oss-20b"))
-
-        val waitMs = com.example.ai.GroqLivePipeEngine.parseRetryAfterMs(
+    fun livePipeProtocol_compactsHistoricalScreenTextAndParsesRetryDelay() {
+        val waitMs = com.example.ai.GeminiDirectKeyLiveEngine.parseRetryAfterMs(
             "Rate limit reached... Please try again in 15.33s. Need more tokens?",
             null
         )
         assertTrue(waitMs in 15_000L..16_500L)
 
-        val compacted = com.example.ai.GroqLivePipeEngine.compactHistoricalScreenText(
+        val compacted = com.example.ai.LivePipeProtocol.compactHistoricalScreenText(
             "STEP #3 | APP: com.android.chrome | OK: true\nRESULT: Clicked Search\nLIVE_SCREEN_UI:\n[1] Huge dump..."
         )
         assertTrue(compacted.contains("Clicked Search"))
@@ -605,7 +527,7 @@ class ExampleUnitTest {
             modelTag = "groq-live",
             batchPrefix = "GroqLive"
         )
-        assertEquals(600, clampedWaitTurn.decision.waitSeconds)
+        assertEquals(9999, clampedWaitTurn.decision.waitSeconds)
 
         val deepTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
             toolName = "execute_actions",
@@ -739,20 +661,14 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun independentProviderProfiles_persistSeparatelyAndFailoverMultiKeysInOrder() {
+    fun directGeminiProviderProfile_persistsMultiKeysFailoverOrderAndMigratesLegacyJson() {
         val original = AiProviderConfig(
-            mode = AiProviderMode.GROQ_LIVE_PIPE,
+            mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
             geminiProfile = com.example.ai.ProviderProfileConfig(
                 apiKeys = listOf("AQ.gemini_primary", "AIza_gemini_backup1", "AIza_gemini_backup2"),
                 selectedKeyIndex = 1,
-                selectedModel = "gemini-2.5-pro",
-                cachedFetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro")
-            ),
-            groqProfile = com.example.ai.ProviderProfileConfig(
-                apiKeys = listOf("gsk_groq_1", "gsk_groq_2"),
-                selectedKeyIndex = 0,
-                selectedModel = "qwen/qwen3.8-27b",
-                cachedFetchedModels = listOf("qwen/qwen3.8-27b", "openai/gpt-oss-20b")
+                selectedModel = AiProviderConfig.LIVE_MODEL_ID,
+                cachedFetchedModels = listOf(AiProviderConfig.LIVE_MODEL_ID)
             )
         )
 
@@ -761,121 +677,49 @@ class ExampleUnitTest {
             listOf("AIza_gemini_backup1", "AQ.gemini_primary", "AIza_gemini_backup2"),
             original.geminiProfile.orderedKeysForFailover()
         )
-        assertEquals(
-            listOf("gsk_groq_1", "gsk_groq_2"),
-            original.groqProfile.orderedKeysForFailover()
-        )
 
-        // JSON round-trip preserves BOTH independent roots and their selected models completely intact
+        // JSON round-trip preserves keys & locks model cleanly to gemini-4-live
         val json = AiProviderConfigStore.serializeConfig(original)
         val restored = AiProviderConfigStore.deserializeConfig(json)!!
-        assertEquals(AiProviderMode.GROQ_LIVE_PIPE, restored.mode)
-        assertEquals("gemini-2.5-pro", restored.geminiProfile.selectedModel)
+        assertEquals(AiProviderMode.GEMINI_LIVE_WEBSOCKET, restored.mode)
+        assertEquals(AiProviderConfig.LIVE_MODEL_ID, restored.geminiProfile.selectedModel)
         assertEquals(1, restored.geminiProfile.selectedKeyIndex)
-        assertEquals("qwen/qwen3.8-27b", restored.groqProfile.selectedModel)
-        assertEquals(listOf("gemini-2.5-flash", "gemini-2.5-pro"), restored.geminiProfile.cachedFetchedModels)
+        assertEquals(listOf(AiProviderConfig.LIVE_MODEL_ID), restored.geminiProfile.cachedFetchedModels)
 
-        // Switching mode does NOT alter the other provider's saved model or keys
-        val switchedToGemini = restored.copy(mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET)
-        assertEquals("gemini-2.5-pro", switchedToGemini.selectedModel)
-        assertEquals("qwen/qwen3.8-27b", switchedToGemini.groqProfile.selectedModel)
-
-        // BuildConfig demo keys never leak placeholders (YOUR_*); if real keys exist in BuildConfig, they auto-seed slot #1
+        // BuildConfig demo key never leaks placeholder
         val seededDefaults = AiProviderConfigStore.createDefaultInitialConfig()
-        assertFalse(seededDefaults.groqProfile.apiKeys.any { it.contains("YOUR_GROQ_API_KEY") })
         assertFalse(seededDefaults.geminiProfile.apiKeys.any { it.contains("YOUR_GEMINI_API_KEY") })
-        val groqBuildKey = AiProviderConfigStore.configuredBuildGroqApiKey()
         val geminiBuildKey = AiProviderConfigStore.configuredBuildGeminiApiKey()
-        if (groqBuildKey.isNotBlank()) {
-            assertTrue(seededDefaults.groqProfile.apiKeys.contains(groqBuildKey))
-        }
         if (geminiBuildKey.isNotBlank()) {
             assertTrue(seededDefaults.geminiProfile.apiKeys.contains(geminiBuildKey))
             assertEquals(geminiBuildKey, seededDefaults.geminiProfile.primaryApiKey())
-            if (geminiBuildKey.startsWith("AIza")) {
-                val defaultEp = AiProviderConfigStore.resolveEndpoint(seededDefaults)
-                assertTrue(defaultEp.useGeminiDirectApiKey)
-                assertEquals(AiProviderConfig.GEMINI_GL_BASE_URL, defaultEp.baseUrl)
-            }
         }
 
-        // Gemini endpoint routing uses generativelanguage.googleapis.com for both AIza and new AI Studio AQ. keys,
-        // and only falls back to aiplatform.googleapis.com if a key is explicitly marked Vertex-Express-only
-        val aizaEndpoints = com.example.ai.GeminiDirectKeyLiveEngine.buildGenerateEndpoints("AIzaSyTest123", "gemini-2.5-flash")
-        assertTrue(aizaEndpoints.all { it.contains("generativelanguage.googleapis.com") })
-        val aqAiStudioEndpoints = com.example.ai.GeminiDirectKeyLiveEngine.buildGenerateEndpoints("AQ.Ab8Test123", "gemini-2.5-flash")
-        assertTrue(aqAiStudioEndpoints.all { it.contains("generativelanguage.googleapis.com") })
+        // Direct Bidi WebSocket URL builder includes both v1beta and v1alpha for AQ./AIza keys
+        val aqUrls = com.example.ai.TapMindDirectAiFallback.buildBidiWebSocketUrls("AQ.Ab8Test123")
+        assertTrue(aqUrls.any { it.contains("v1beta") })
+        assertTrue(aqUrls.any { it.contains("v1alpha") })
         assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.supportsGenerativeLanguageBidi("AQ.Ab8Test123"))
 
-        com.example.ai.GeminiDirectKeyLiveEngine.markVertexExpressOnlyKey("AQ.VertexOnlyTest123")
-        val vertexOnlyEndpoints = com.example.ai.GeminiDirectKeyLiveEngine.buildGenerateEndpoints("AQ.VertexOnlyTest123", "gemini-2.5-flash")
-        assertTrue(vertexOnlyEndpoints.first().contains("aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash"))
-        assertFalse(vertexOnlyEndpoints.any { it.contains("generativelanguage.googleapis.com") })
-        assertFalse(com.example.ai.GeminiDirectKeyLiveEngine.supportsGenerativeLanguageBidi("AQ.VertexOnlyTest123"))
-
-        val parsedGeminiModels = mutableListOf<String>()
-        com.example.ai.GeminiDirectKeyLiveEngine.parseGeminiModelsJson(
-            """{"models":[
-                {"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]},
-                {"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]},
-                {"name":"models/gemini-2.5-flash-image","supportedGenerationMethods":["generateContent"]},
-                {"name":"models/gemini-2.5-flash-preview-tts","supportedGenerationMethods":["generateContent"]},
-                {"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]},
-                {"name":"models/gemini-3.1-flash-live-preview","supportedGenerationMethods":["bidiGenerateContent"]},
-                {"name":"models/gemini-4-live","supportedGenerationMethods":["bidiGenerateContent"]},
-                {"name":"models/gemini-4-live-translate","supportedGenerationMethods":["bidiGenerateContent"]}
-            ]}""",
-            parsedGeminiModels
-        )
-        val rankedGemini = com.example.ai.GeminiDirectKeyLiveEngine.rankDiscoveredGeminiModels(parsedGeminiModels)
-        assertTrue(rankedGemini.contains("gemini-2.5-flash"))
-        assertTrue(rankedGemini.contains("gemini-2.5-pro"))
-        assertTrue(rankedGemini.contains("gemini-3.1-flash-live-preview"))
-        assertTrue(rankedGemini.contains("gemini-4-live"))
         assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel("gemini-4-live"))
-        assertFalse(rankedGemini.contains("gemini-4-live-translate"))
-        assertFalse(rankedGemini.contains("gemini-2.5-flash-image"))
-        assertFalse(rankedGemini.contains("gemini-2.5-flash-preview-tts"))
-        assertFalse(rankedGemini.contains("text-embedding-004"))
-
-        // User's own Gemini Key supports Pro/Reasoning models while Firebase Free Profile keeps free-tier safety filter
-        assertFalse(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-3-pro-preview"))
-        assertFalse(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-4-argon"))
-        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel("gemini-2.5-pro"))
-        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-2.5-flash-lite"))
-        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-2.5-flash-native-audio-preview-12-2025"))
-
-        val withProFirebase = original.copy(
-            firebaseProfile = com.example.ai.ProviderProfileConfig(
-                selectedModel = "gemini-2.5-pro",
-                cachedFetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro")
-            )
-        )
-        val sanitized = AiProviderConfigStore.sanitizeConfig(withProFirebase)
-        assertEquals("", sanitized.firebaseProfile.selectedModel)
-        assertEquals(listOf("gemini-2.5-flash"), sanitized.firebaseProfile.cachedFetchedModels)
-        assertEquals("gemini-2.5-pro", sanitized.geminiProfile.selectedModel)
-        assertEquals(listOf("gemini-2.5-flash", "gemini-2.5-pro"), sanitized.geminiProfile.cachedFetchedModels)
-        assertEquals("", sanitized.groqProfile.selectedModel)
-        assertEquals(listOf("openai/gpt-oss-20b"), sanitized.groqProfile.cachedFetchedModels)
+        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-4-live"))
 
         val vertexPublisherParsed = mutableListOf<String>()
         com.example.ai.GeminiDirectKeyLiveEngine.parseGeminiModelsJson(
             """{"publisherModels":[
-                {"name":"publishers/google/models/gemini-2.5-flash"},
-                {"name":"publishers/google/models/gemini-3.8-flash"},
-                {"name":"publishers/google/models/gemini-2.5-pro"}
+                {"name":"publishers/google/models/gemini-4-live"},
+                {"name":"publishers/google/models/gemini-2.5-flash"}
             ]}""",
             vertexPublisherParsed
         )
         assertEquals(
-            listOf("gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.5-pro"),
+            listOf("gemini-4-live", "gemini-2.5-flash"),
             vertexPublisherParsed
         )
     }
 
     @Test
-    fun liveVideoStreamingAndZeroSkipScrollRule_enabledOnGeminiLiveEngines() {
+    fun liveVideoStreamingAndZeroSkipScrollRule_enabledOnGemini4LiveEngine() {
         val directLiveEngine = com.example.ai.GeminiDirectKeyLiveEngine(
             apiKeys = listOf("AQ.test_key"),
             selectedKeyIndex = 0,
@@ -884,21 +728,6 @@ class ExampleUnitTest {
         // Before connect(), live WebSocket is not open yet so supportsLiveVideoStream stays false cleanly
         assertFalse(directLiveEngine.supportsLiveVideoStream)
         assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel("gemini-4-live"))
-        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel("gemini-3.1-flash-live-preview"))
-        assertFalse(com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel("gemini-2.5-flash"))
-
-        val firebaseLiveEngine = com.example.ai.GeminiLiveWebSocketEngine(
-            preferredModel = "gemini-2.5-flash-native-audio-preview-12-2025"
-        )
-        assertFalse(firebaseLiveEngine.supportsLiveVideoStream)
-
-        val groqEngine = com.example.ai.GroqLivePipeEngine(
-            apiKeys = listOf("gsk_test"),
-            selectedKeyIndex = 0,
-            preferredModel = "openai/gpt-oss-20b"
-        )
-        assertFalse(groqEngine.supportsLiveVideoStream)
-
         assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("ZERO-SKIP SCROLL RULE"))
     }
 
@@ -1185,9 +1014,7 @@ class ExampleUnitTest {
     @Test
     fun normalLiveWsEngineAndSeparatedHistories_areConfiguredProperly() {
         val candidates = com.example.ai.NormalLiveWebSocketEngine.LIVE_CANDIDATE_MODELS
-        assertTrue(candidates.isNotEmpty())
-        assertEquals("gemini-4-live", candidates.first())
-        assertTrue(candidates.size >= 3)
+        assertEquals(listOf("gemini-4-live"), candidates)
 
         val taskSession = com.example.data.ChatSessionEntity(
             title = "Open YouTube",
@@ -1215,11 +1042,19 @@ class ExampleUnitTest {
         val searchTool = com.example.ai.TapMindLiveGoogleSearchEngine.buildWebSearchToolDeclaration()
         assertTrue(searchTool.toString().isNotBlank())
 
-        // 2. Task Mode Gemini Live WebSocket uses gemini-4-live primary model and registers 7 tools (web_search_live + 6 agent tools)
-        assertEquals("gemini-4-live", com.example.ai.GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL)
-        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(com.example.ai.GeminiLiveWebSocketEngine.PRIMARY_LIVE_MODEL))
-        val taskTools = com.example.ai.GeminiLiveWebSocketEngine.buildLiveAgentTools()
-        assertEquals(7, taskTools.size)
+        // 2. Task Mode Gemini 4 Live WebSocket uses gemini-4-live primary model and registers 10 tools
+        assertEquals("gemini-4-live", com.example.ai.GeminiDirectKeyLiveEngine.PRIMARY_LIVE_MODEL)
+        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(com.example.ai.GeminiDirectKeyLiveEngine.PRIMARY_LIVE_MODEL))
+        val taskTools = com.example.ai.GeminiDirectKeyLiveEngine.GEMINI_TOOLS_SCHEMA
+        val decls = (taskTools.firstOrNull() as? kotlinx.serialization.json.JsonObject)
+            ?.get("functionDeclarations") as? kotlinx.serialization.json.JsonArray
+        assertEquals(10, decls?.size ?: 0)
+        val declNames = decls?.mapNotNull {
+            (it as? kotlinx.serialization.json.JsonObject)?.get("name")?.toString()?.trim('"')
+        }.orEmpty()
+        assertTrue(declNames.contains("place_call"))
+        assertTrue(declNames.contains("send_sms_message"))
+        assertTrue(declNames.contains("device_clipboard"))
 
         // 3. Task Mode system prompt explicitly instructs using web_search_live when live web info is needed
         assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("web_search_live"))
@@ -1405,6 +1240,15 @@ class ExampleUnitTest {
         assertTrue(r3.detected)
         assertEquals("यूट्यूब चलाओ", r3.inlineCommand)
 
+        val r4 = TapMindVoiceController.detectHeyMindWakeWord("hey rewind open settings")
+        assertTrue(r4.detected)
+        assertEquals("open settings", r4.inlineCommand)
+
+        val r5 = TapMindVoiceController.detectHeyMindWakeWord("ये रिमाइंड")
+        assertTrue(r5.detected)
+
+        assertFalse(TapMindVoiceController.detectHeyMindWakeWord("Please remind me tomorrow at 8").detected)
+
         // Noise / filler utterances are rejected cleanly
         assertFalse(TapMindVoiceController.isValidVoiceUtterance(""))
         assertFalse(TapMindVoiceController.isValidVoiceUtterance("   "))
@@ -1418,5 +1262,217 @@ class ExampleUnitTest {
         assertTrue(TapMindVoiceController.isValidVoiceUtterance("हाँ"))
         assertTrue(TapMindVoiceController.isValidVoiceUtterance("ok"))
         assertTrue(TapMindVoiceController.isValidVoiceUtterance("Open Chrome and search weather"))
+    }
+
+    @Test
+    fun alarmCommandParsing_detectsEnglishHindiAndCancelRequests() {
+        val alarmEn = com.example.band.TapMindUtilityEngine.parseTimerCommand("set a 2 minute alarm")
+        assertTrue(alarmEn != null)
+        assertEquals(120, alarmEn!!.durationSeconds)
+        assertEquals("TapMind Alarm", alarmEn.label)
+        assertFalse(alarmEn.isCancelRequest)
+
+        val alarmHi = com.example.band.TapMindUtilityEngine.parseTimerCommand("10 सेकंड का अलार्म लगाओ")
+        assertTrue(alarmHi != null)
+        assertEquals(10, alarmHi!!.durationSeconds)
+        assertEquals("TapMind Alarm", alarmHi.label)
+
+        val alarmStop = com.example.band.TapMindUtilityEngine.parseTimerCommand("alarm band karo")
+        assertTrue(alarmStop != null)
+        assertTrue(alarmStop!!.isCancelRequest)
+    }
+
+    @Test
+    fun modeIsolationAndTaskModeConversationalFastPath_workWithoutAutoDetection() {
+        val defaultState = com.example.agent.AgentLiveState()
+        assertFalse(defaultState.isAutoIntentRoutingEnabled)
+
+        // Longer casual questions in Task Mode take the fast conversational path cleanly
+        assertTrue(
+            com.example.ai.LivePipeProtocol.isLikelyPureConversationalGoal(
+                "bharat ki rajdhani kya hai aur iske itihas ke bare me batao"
+            )
+        )
+        // Actual phone tasks still run full UI automation
+        assertFalse(
+            com.example.ai.LivePipeProtocol.isLikelyPureConversationalGoal(
+                "WhatsApp khol kar Rahul ko good morning message bhejo"
+            )
+        )
+        assertTrue(
+            com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains(
+                "FREE CONVERSATION & GENERAL QUESTIONS INSIDE TASK MODE"
+            )
+        )
+    }
+
+    @Test
+    fun unrestrictedToolsAndNoHardcodedCaps_inLivePipeProtocolAndSingleModelLockIntact() {
+        // Single Model Lock remains strictly gemini-4-live
+        assertEquals("gemini-4-live", com.example.ai.AiProviderConfig.LIVE_MODEL_ID)
+
+        // Direct call tool
+        val callTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "place_call",
+            args = mapOf(
+                "phoneNumber" to kotlinx.serialization.json.JsonPrimitive("+919876543210"),
+                "spokenHindi" to kotlinx.serialization.json.JsonPrimitive("मैं डायलर खोल रहा हूँ।")
+            ),
+            roundTripMs = 45L,
+            stepNumber = 1,
+            modelTag = "gemini-4-live",
+            batchPrefix = "LiveWS"
+        )
+        assertEquals(AgentActionType.DIAL_NUMBER, callTurn.decision.action)
+        assertEquals("+919876543210", callTurn.decision.phoneNumber)
+
+        // Direct SMS tool (multi-recipient)
+        val smsTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "send_sms_message",
+            args = mapOf(
+                "phoneNumber" to kotlinx.serialization.json.JsonPrimitive("+919876543210;9123456789"),
+                "text" to kotlinx.serialization.json.JsonPrimitive("Meeting at 5 PM"),
+                "spokenHindi" to kotlinx.serialization.json.JsonPrimitive("SMS तैयार है।")
+            ),
+            roundTripMs = 50L,
+            stepNumber = 2,
+            modelTag = "gemini-4-live",
+            batchPrefix = "LiveWS"
+        )
+        assertEquals(AgentActionType.SEND_SMS, smsTurn.decision.action)
+        assertEquals("+919876543210;9123456789", smsTurn.decision.phoneNumber)
+        assertEquals("Meeting at 5 PM", smsTurn.decision.text)
+
+        // Clipboard tool
+        val clipGetTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "device_clipboard",
+            args = mapOf("mode" to kotlinx.serialization.json.JsonPrimitive("GET")),
+            roundTripMs = 20L,
+            stepNumber = 3,
+            modelTag = "gemini-4-live",
+            batchPrefix = "LiveWS"
+        )
+        assertEquals(AgentActionType.CLIPBOARD_GET, clipGetTurn.decision.action)
+
+        val clipSetTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "device_clipboard",
+            args = mapOf(
+                "mode" to kotlinx.serialization.json.JsonPrimitive("SET"),
+                "text" to kotlinx.serialization.json.JsonPrimitive("OTP-4421")
+            ),
+            roundTripMs = 20L,
+            stepNumber = 4,
+            modelTag = "gemini-4-live",
+            batchPrefix = "LiveWS"
+        )
+        assertEquals(AgentActionType.CLIPBOARD_SET, clipSetTurn.decision.action)
+        assertEquals("OTP-4421", clipSetTurn.decision.text)
+
+        // Uncapped action batch (>15 actions) + new action types parsed completely
+        val bigActions = kotlinx.serialization.json.JsonArray(
+            (1..18).map { idx ->
+                when (idx) {
+                    1 -> kotlinx.serialization.json.JsonObject(
+                        mapOf(
+                            "action" to kotlinx.serialization.json.JsonPrimitive("SWIPE"),
+                            "x" to kotlinx.serialization.json.JsonPrimitive(500),
+                            "y" to kotlinx.serialization.json.JsonPrimitive(800),
+                            "x2" to kotlinx.serialization.json.JsonPrimitive(500),
+                            "y2" to kotlinx.serialization.json.JsonPrimitive(200),
+                            "durationMs" to kotlinx.serialization.json.JsonPrimitive(350)
+                        )
+                    )
+                    2 -> kotlinx.serialization.json.JsonObject(
+                        mapOf(
+                            "action" to kotlinx.serialization.json.JsonPrimitive("KEY_PRESS"),
+                            "text" to kotlinx.serialization.json.JsonPrimitive("NOTIFICATIONS")
+                        )
+                    )
+                    3 -> kotlinx.serialization.json.JsonObject(
+                        mapOf(
+                            "action" to kotlinx.serialization.json.JsonPrimitive("MEDIA_CONTROL"),
+                            "text" to kotlinx.serialization.json.JsonPrimitive("NEXT")
+                        )
+                    )
+                    4 -> kotlinx.serialization.json.JsonObject(
+                        mapOf(
+                            "action" to kotlinx.serialization.json.JsonPrimitive("SYSTEM_SETTINGS"),
+                            "text" to kotlinx.serialization.json.JsonPrimitive("BLUETOOTH")
+                        )
+                    )
+                    5 -> kotlinx.serialization.json.JsonObject(
+                        mapOf(
+                            "action" to kotlinx.serialization.json.JsonPrimitive("DEVICE_UTILITY"),
+                            "text" to kotlinx.serialization.json.JsonPrimitive("TORCH_ON")
+                        )
+                    )
+                    else -> kotlinx.serialization.json.JsonObject(
+                        mapOf(
+                            "action" to kotlinx.serialization.json.JsonPrimitive("CLICK"),
+                            "elementId" to kotlinx.serialization.json.JsonPrimitive(idx)
+                        )
+                    )
+                }
+            }
+        )
+        val uncappedTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "execute_actions",
+            args = mapOf("actions" to bigActions),
+            roundTripMs = 100L,
+            stepNumber = 5,
+            modelTag = "gemini-4-live",
+            batchPrefix = "LiveWS"
+        )
+        assertEquals(18, uncappedTurn.decision.chainedActions.size)
+        assertEquals(AgentActionType.SWIPE, uncappedTurn.decision.chainedActions[0].action)
+        assertEquals(500, uncappedTurn.decision.chainedActions[0].x2)
+        assertEquals(200, uncappedTurn.decision.chainedActions[0].y2)
+        assertEquals(350, uncappedTurn.decision.chainedActions[0].durationMs)
+        assertEquals(AgentActionType.KEY_PRESS, uncappedTurn.decision.chainedActions[1].action)
+        assertEquals(AgentActionType.MEDIA_CONTROL, uncappedTurn.decision.chainedActions[2].action)
+        assertEquals(AgentActionType.SYSTEM_SETTINGS, uncappedTurn.decision.chainedActions[3].action)
+        assertEquals(AgentActionType.DEVICE_UTILITY, uncappedTurn.decision.chainedActions[4].action)
+
+        // Long 35+ word conversational query is no longer artificially capped at 30 words
+        val longQuestion =
+            "Please explain in simple words why the sky looks blue during daytime and turns orange red at sunset " +
+                "and also tell me how Rayleigh scattering scatters shorter blue wavelengths more than red wavelengths " +
+                "in our atmosphere today"
+        assertTrue(com.example.ai.LivePipeProtocol.isLikelyPureConversationalGoal(longQuestion))
+
+        // Action intents trigger full agent tools
+        assertFalse(com.example.ai.LivePipeProtocol.isLikelyPureConversationalGoal("Rahul ko phone call lagao"))
+        assertFalse(com.example.ai.LivePipeProtocol.isLikelyPureConversationalGoal("clipboard copy check karo"))
+    }
+
+    @Test
+    fun multiContactSosHelpers_deduplicateAndFormatMultiRecipientUri() {
+        assertEquals(
+            com.example.band.TapMindUtilityEngine.normalizePhoneKey("+91 98765-43210"),
+            com.example.band.TapMindUtilityEngine.normalizePhoneKey("9876543210")
+        )
+        val uriString = com.example.band.TapMindUtilityEngine.buildMultiRecipientSmsUriString(
+            listOf("+91 98765 43210", "9123456789", "9876543210")
+        )
+        assertEquals("smsto:+919876543210;9123456789", uriString)
+
+        val invalid = com.example.band.TapMindUtilityEngine.saveSosContactInMemory(emptyList(), "Test", "12")
+        assertEquals(com.example.band.SosSaveStatus.INVALID, invalid.status)
+
+        val firstSave = com.example.band.TapMindUtilityEngine.saveSosContactInMemory(emptyList(), "Papa", "+91 98765 43210")
+        assertEquals(com.example.band.SosSaveStatus.SAVED, firstSave.status)
+        assertEquals(1, firstSave.contacts.size)
+
+        val duplicateSave = com.example.band.TapMindUtilityEngine.saveSosContactInMemory(firstSave.contacts, "Papa 2", "9876543210")
+        assertEquals(com.example.band.SosSaveStatus.ALREADY_SAVED, duplicateSave.status)
+        assertEquals(1, duplicateSave.contacts.size)
+
+        val secondSave = com.example.band.TapMindUtilityEngine.saveSosContactInMemory(duplicateSave.contacts, "Mummy", "9123456789")
+        assertEquals(com.example.band.SosSaveStatus.SAVED, secondSave.status)
+        assertEquals(2, secondSave.contacts.size)
+
+        val afterRemove = com.example.band.TapMindUtilityEngine.removeSosContactInMemory(secondSave.contacts, "+919876543210")
+        assertEquals(1, afterRemove.size)
+        assertEquals("Mummy", afterRemove.first().name)
     }
 }

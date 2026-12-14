@@ -1,16 +1,8 @@
 package com.example.ai
 
 import android.util.Log
-import com.google.firebase.Firebase
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.GenerativeBackend
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -26,22 +18,15 @@ enum class AutoRouteTarget {
 data class IntentRouteDecision(
     val target: AutoRouteTarget,
     val reason: String,
-    val modelUsed: String = "Firebase AI Router"
+    val modelUsed: String = "${AiProviderConfig.LIVE_MODEL_ID} ⚡ WS"
 )
 
 /**
  * 100% AI-powered dynamic intent router with ZERO hardcoded keyword rules.
- * Uses Gemini reasoning to decide whether a user's utterance belongs to:
- *  - TASK Mode (Android device / app UI automation)
- *  - NORMAL Mode (Direct conversational AI, live Google Search Q&A, study help, memory, translation, utilities)
+ * Runs exclusively over `gemini-4-live` WebSocket using the user's Gemini API key.
  */
 object TapMindIntentRouter {
     private const val TAG = "TapMindIntentRouter"
-
-    private val routerModels = listOf(
-        "gemini-3.5-flash-lite" to ThinkingLevel.MINIMAL,
-        "gemini-4-hydrogen" to ThinkingLevel.LOW
-    )
 
     private val routerSystemPrompt = """
 You are the real-time Intent Classifier for TapMind, a dual-mode Android AI Assistant.
@@ -91,69 +76,32 @@ OR
             append(cleanInput)
         }
 
-        if (TapMindDirectAiFallback.shouldPreferDirectUserKey()) {
-            if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
-                runCatching {
-                    val (rawText, usedModel) = TapMindDirectAiFallback.generateTextWithUserKey(
+        if (TapMindDirectAiFallback.hasUserDirectApiKey()) {
+            try {
+                val (rawText, usedModel) = withTimeout(10_000L) {
+                    TapMindDirectAiFallback.generateTextWithUserKey(
                         systemPrompt = routerSystemPrompt,
                         userPrompt = prompt,
                         enableGoogleSearch = false,
                         temperature = 0.0
                     )
-                    if (rawText.isNotBlank()) {
-                        val parsed = parseIntentRouteJson(rawText)
-                        return@withContext parsed.copy(modelUsed = usedModel)
-                    }
                 }
-            }
-            if (!TapMindDirectAiFallback.isFirebaseReady()) {
-                return@withContext IntentRouteDecision(
-                    target = AutoRouteTarget.NORMAL,
-                    reason = "Direct API routing active",
-                    modelUsed = "DirectFallback"
-                )
-            }
-        }
-
-        for ((modelId, thinkingLvl) in routerModels) {
-            try {
-                val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-                    modelName = modelId,
-                    generationConfig = generationConfig {
-                        temperature = 0.0f
-                        thinkingConfig = thinkingConfig {
-                            thinkingLevel = thinkingLvl
-                        }
-                    },
-                    systemInstruction = content { text(routerSystemPrompt) }
-                )
-
-                val rawText = withTimeout(8_000L) {
-                    val sb = StringBuilder()
-                    model.generateContentStream(content { text(prompt) }).collect { chunk ->
-                        coroutineContext.ensureActive()
-                        chunk.text?.let { sb.append(it) }
-                    }
-                    sb.toString().trim()
-                }
-
                 if (rawText.isNotBlank()) {
                     val parsed = parseIntentRouteJson(rawText)
-                    Log.i(TAG, "AI Routed '${cleanInput.take(50)}' -> ${parsed.target} (${parsed.reason}) via $modelId")
-                    return@withContext parsed.copy(modelUsed = modelId)
+                    Log.i(TAG, "AI Routed '${cleanInput.take(50)}' -> ${parsed.target} (${parsed.reason}) via $usedModel")
+                    return@withContext parsed.copy(modelUsed = usedModel)
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Log.w(TAG, "Router model $modelId failed: ${e.message}")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Gemini 4 Live WS intent router warning: ${t.message}")
             }
         }
 
-        // Offline/network fallback — default safely to NORMAL so pocket utilities and graceful replies still work
         IntentRouteDecision(
             target = AutoRouteTarget.NORMAL,
-            reason = "Router offline fallback",
-            modelUsed = "OfflineFallback"
+            reason = "Router defaulted to Normal Mode",
+            modelUsed = AiProviderConfig.LIVE_MODEL_ID
         )
     }
 
@@ -187,7 +135,6 @@ OR
             }
         }
 
-        // Ultra-defensive non-JSON fallback if model emitted bare token
         val upper = cleaned.uppercase()
         return if (upper == "TASK" || upper.startsWith("TASK ")) {
             IntentRouteDecision(target = AutoRouteTarget.TASK, reason = "Direct AI route token")

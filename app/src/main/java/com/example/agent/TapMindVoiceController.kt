@@ -2,6 +2,7 @@ package com.example.agent
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -54,8 +55,40 @@ class TapMindVoiceController(private val context: Context) {
     @Volatile
     private var lastWakeTriggerUptimeMs: Long = 0L
 
+    @Volatile
+    private var preferOnDeviceForWake: Boolean = true
+
+    @Volatile
+    private var wakeLanguageTag: String = "en-IN"
+
+    @Volatile
+    private var consecutiveWakeErrors: Int = 0
+
     private val wakeRestartRunnable = Runnable {
         startWakeWordRecognizerSessionOnMain()
+    }
+
+    private fun isAnySpeechRecognitionAvailable(): Boolean {
+        val appCtx = context.applicationContext
+        val standardAvail = runCatching { SpeechRecognizer.isRecognitionAvailable(appCtx) }.getOrDefault(false)
+        val onDeviceAvail = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(appCtx) }.getOrDefault(false)
+        return standardAvail || onDeviceAvail
+    }
+
+    private fun createBestWakeRecognizer(): Pair<SpeechRecognizer?, Boolean> {
+        val appCtx = context.applicationContext
+        if (preferOnDeviceForWake &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(appCtx) }.getOrDefault(false)
+        ) {
+            val onDevice = runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(appCtx) }.getOrNull()
+            if (onDevice != null) {
+                return onDevice to true
+            }
+        }
+        val standard = runCatching { SpeechRecognizer.createSpeechRecognizer(appCtx) }.getOrNull()
+        return standard to false
     }
 
     /**
@@ -123,7 +156,7 @@ class TapMindVoiceController(private val context: Context) {
     }
 
     /**
-     * Starts continuous hands-free "Hey TapMind" / "Hey Mind" wake-word listening on Android's Main Thread.
+     * Starts continuous hands-free "Hey Remind" / "Hey TapMind" / "Hey Mind" wake-word listening on Android's Main Thread.
      */
     fun startHeyMindWakeWordListening(onWakeWordDetected: (inlineCommand: String) -> Unit) {
         wakeWordCallback = onWakeWordDetected
@@ -133,14 +166,15 @@ class TapMindVoiceController(private val context: Context) {
             AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
             return
         }
-        if (!SpeechRecognizer.isRecognitionAvailable(context.applicationContext)) {
-            Log.w(TAG, "Cannot start wake word: SpeechRecognizer service unavailable")
+        if (!isAnySpeechRecognitionAvailable()) {
+            Log.w(TAG, "Cannot start wake word: SpeechRecognizer & OnDeviceRecognizer both unavailable")
             isWakeWordLoopEnabled = false
             AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
             return
         }
         isWakeWordLoopEnabled = true
         isWakeWordPausedForActiveVoice = false
+        consecutiveWakeErrors = 0
         mainHandler.removeCallbacks(wakeRestartRunnable)
         mainHandler.post {
             startWakeWordRecognizerSessionOnMain()
@@ -160,11 +194,18 @@ class TapMindVoiceController(private val context: Context) {
 
     /**
      * Synchronously cancels and destroys all active SpeechRecognizers on Main thread and waits for
-     * Android's Audio HAL to release the hardware microphone lock before MediaRecorder starts.
+     * Android's Audio HAL to release the hardware microphone lock before MediaRecorder or live loops start.
      */
-    suspend fun stopHeyMindWakeWordAndReleaseMic(hardwareSettleDelayMs: Long = 380L) {
-        isWakeWordLoopEnabled = false
-        isWakeWordPausedForActiveVoice = false
+    suspend fun stopHeyMindWakeWordAndReleaseMic(
+        hardwareSettleDelayMs: Long = 380L,
+        temporaryPauseOnly: Boolean = false
+    ) {
+        if (temporaryPauseOnly) {
+            isWakeWordPausedForActiveVoice = true
+        } else {
+            isWakeWordLoopEnabled = false
+            isWakeWordPausedForActiveVoice = false
+        }
         withContext(Dispatchers.Main) {
             mainHandler.removeCallbacks(wakeRestartRunnable)
             destroyWakeWordRecognizerOnMain()
@@ -181,7 +222,10 @@ class TapMindVoiceController(private val context: Context) {
         }
     }
 
-    fun resumeHeyMindWakeWordIfEnabled(delayMs: Long = 1000L) {
+    fun resumeHeyMindWakeWordIfEnabled(delayMs: Long = 1000L, forceRearm: Boolean = false) {
+        if (forceRearm && wakeWordCallback != null && PermissionUtils.isMicrophonePermissionGranted(context)) {
+            isWakeWordLoopEnabled = true
+        }
         if (!isWakeWordLoopEnabled) return
         mainHandler.post {
             resumeWakeWordAfterActiveVoiceOnMain(delayMs = delayMs)
@@ -199,6 +243,7 @@ class TapMindVoiceController(private val context: Context) {
     private fun resumeWakeWordAfterActiveVoiceOnMain(delayMs: Long = 650L) {
         if (!isWakeWordLoopEnabled) return
         isWakeWordPausedForActiveVoice = false
+        consecutiveWakeErrors = 0
         scheduleWakeWordRestartOnMain(delayMs)
     }
 
@@ -229,15 +274,13 @@ class TapMindVoiceController(private val context: Context) {
             return
         }
 
-        // Route mic to Bluetooth Smart Band (M3) when connected
+        // Route mic to Bluetooth Smart Band (M3) only when an authorized Band is actually connected
         if (bandManager.state.value.isAuthorizedBandConnected) {
             bandManager.startBandScoMic()
         }
 
         destroyWakeWordRecognizerOnMain()
-        val recognizer = runCatching {
-            SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
-        }.getOrNull()
+        val (recognizer, usingOnDevice) = createBestWakeRecognizer()
 
         if (recognizer == null) {
             AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
@@ -253,12 +296,13 @@ class TapMindVoiceController(private val context: Context) {
         fun fireHeyMindMatchNow(rawCandidate: String, inlineCommand: String) {
             if (triggeredInThisSession) return
             val now = android.os.SystemClock.uptimeMillis()
-            if (now - lastWakeTriggerUptimeMs < 1500L) return
+            if (now - lastWakeTriggerUptimeMs < 1200L) return
             triggeredInThisSession = true
+            consecutiveWakeErrors = 0
             lastWakeTriggerUptimeMs = now
             pendingPartialRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingPartialRunnable = null
-            Log.i(TAG, "Hey TapMind wake word detected! raw='$rawCandidate', inline='$inlineCommand'")
+            Log.i(TAG, "Hey Remind wake word detected (onDevice=$usingOnDevice)! raw='$rawCandidate', inline='$inlineCommand'")
             pauseWakeWordForActiveVoiceOnMain()
             bandManager.stopBandScoMic()
             wakeWordCallback?.invoke(inlineCommand)
@@ -285,7 +329,8 @@ class TapMindVoiceController(private val context: Context) {
                         fireHeyMindMatchNow(capturedCandidate, finalInline)
                     }
                     pendingPartialRunnable = runnable
-                    mainHandler.postDelayed(runnable, 550L)
+                    // Fast partial confirmation (260ms) so "Hey Remind" responds snappily while still catching inline commands
+                    mainHandler.postDelayed(runnable, 260L)
                     return false
                 }
             }
@@ -294,6 +339,7 @@ class TapMindVoiceController(private val context: Context) {
 
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                consecutiveWakeErrors = 0
                 AgentRuntimeState.update { it.copy(isWakeWordListening = true) }
             }
 
@@ -308,14 +354,15 @@ class TapMindVoiceController(private val context: Context) {
             }
 
             override fun onResults(results: Bundle?) {
+                consecutiveWakeErrors = 0
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val fired = inspectCandidatesForHeyMind(matches, isFinalResult = true)
                 if (!fired) {
                     val savedPartial = pendingPartialMatchCommand
                     if (savedPartial != null) {
-                        fireHeyMindMatchNow("Hey Mind $savedPartial".trim(), savedPartial)
+                        fireHeyMindMatchNow("Hey Remind $savedPartial".trim(), savedPartial)
                     } else {
-                        scheduleWakeWordRestartOnMain(380L)
+                        scheduleWakeWordRestartOnMain(250L)
                     }
                 }
             }
@@ -324,38 +371,79 @@ class TapMindVoiceController(private val context: Context) {
                 if (triggeredInThisSession) return
                 val savedPartial = pendingPartialMatchCommand
                 if (savedPartial != null) {
-                    fireHeyMindMatchNow("Hey Mind $savedPartial".trim(), savedPartial)
+                    fireHeyMindMatchNow("Hey Remind $savedPartial".trim(), savedPartial)
                     return
                 }
+                if (error == SpeechRecognizer.ERROR_AUDIO || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                    bandManager.stopBandScoMic()
+                }
+                // Automatic OnDevice <-> Standard / Language fallback if OS rejects on-device or language pack
+                if (usingOnDevice && (
+                        error == 12 || // ERROR_LANGUAGE_NOT_SUPPORTED
+                            error == 13 || // ERROR_LANGUAGE_UNAVAILABLE
+                            error == 14 || // ERROR_CANNOT_CHECK_SUPPORT
+                            error == SpeechRecognizer.ERROR_CLIENT ||
+                            error == SpeechRecognizer.ERROR_SERVER
+                        )
+                ) {
+                    consecutiveWakeErrors++
+                    if (consecutiveWakeErrors >= 2 || error >= 12) {
+                        Log.w(TAG, "OnDevice wake recognizer fallback to standard SpeechRecognizer (err=$error)")
+                        preferOnDeviceForWake = false
+                        consecutiveWakeErrors = 0
+                        scheduleWakeWordRestartOnMain(350L)
+                        return
+                    }
+                } else if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                    consecutiveWakeErrors++
+                    if (consecutiveWakeErrors >= 3 && wakeLanguageTag == "en-IN") {
+                        wakeLanguageTag = "hi-IN"
+                    } else if (consecutiveWakeErrors >= 6 && wakeLanguageTag == "hi-IN") {
+                        wakeLanguageTag = "en-IN"
+                    }
+                } else {
+                    consecutiveWakeErrors = 0
+                }
+
                 val restartDelay = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 380L
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 280L
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
-                    SpeechRecognizer.ERROR_AUDIO -> 1150L
+                    SpeechRecognizer.ERROR_AUDIO -> (900L + (consecutiveWakeErrors.coerceAtMost(4) * 350L))
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                         isWakeWordLoopEnabled = false
                         AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
                         return
                     }
-                    else -> 1300L
+                    else -> (1100L + (consecutiveWakeErrors.coerceAtMost(4) * 400L))
                 }
+                AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
                 scheduleWakeWordRestartOnMain(restartDelay)
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
 
-        val intent = buildSpeechRecognizerIntent(isWakeWordMode = true)
+        val intent = buildSpeechRecognizerIntent(
+            isWakeWordMode = true,
+            languageTag = wakeLanguageTag,
+            preferOffline = usingOnDevice
+        )
         runCatching {
             recognizer.startListening(intent)
         }.onFailure { e ->
-            Log.w(TAG, "Wake-word startListening failed: ${e.message}")
+            Log.w(TAG, "Wake-word startListening failed (onDevice=$usingOnDevice): ${e.message}")
+            if (usingOnDevice) preferOnDeviceForWake = false
             AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
-            scheduleWakeWordRestartOnMain(1500L)
+            scheduleWakeWordRestartOnMain(1200L)
         }
     }
 
-    private fun buildSpeechRecognizerIntent(isWakeWordMode: Boolean, languageTag: String = "hi-IN"): Intent {
+    private fun buildSpeechRecognizerIntent(
+        isWakeWordMode: Boolean,
+        languageTag: String = if (isWakeWordMode) wakeLanguageTag else "hi-IN",
+        preferOffline: Boolean = false
+    ): Intent {
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
@@ -363,11 +451,19 @@ class TapMindVoiceController(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
             putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
             if (isWakeWordMode) {
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                // Longer silence timeout avoids rapid 1.4s teardown gaps and Google ASR background throttling
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 5500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 4500L)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
+                    putExtra(
+                        RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES,
+                        arrayListOf("en-IN", "hi-IN")
+                    )
+                }
             } else {
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
@@ -532,13 +628,21 @@ class TapMindVoiceController(private val context: Context) {
             "hey remind",
             "hey re mind",
             "hey reminder",
+            "hey rewind",
+            "hey remain",
+            "hey rimind",
+            "hey ramind",
             "he remind",
+            "hi remind",
             "a remind",
+            "ae remind",
+            "oye remind",
             "ok remind",
             "hay remind",
             "hey tapmind",
             "hey tap mind",
             "hey mind",
+            "hi mind",
             "ok tapmind",
             "ok mind",
             "hay mind",
@@ -547,6 +651,14 @@ class TapMindVoiceController(private val context: Context) {
             "हे रिमाइन्ड",
             "हे रीमाइंड",
             "हे रीमाइन्ड",
+            "हे रेमाइंड",
+            "हे रमाइंड",
+            "हे रिमाइंडर",
+            "हे रिवाइंड",
+            "ये रिमाइंड",
+            "ए रिमाइंड",
+            "अरे रिमाइंड",
+            "है रिमाइंड",
             "हाय रिमाइंड",
             "ओके रिमाइंड",
             "हे टैपमाइंड",

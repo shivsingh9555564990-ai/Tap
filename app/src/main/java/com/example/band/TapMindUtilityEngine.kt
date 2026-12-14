@@ -14,9 +14,30 @@ import android.net.Uri
 import android.os.BatteryManager
 import androidx.core.content.ContextCompat
 import com.example.agent.TranslatorDirection
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+@Serializable
+data class SosContact(
+    val name: String,
+    val phone: String
+)
+
+enum class SosSaveStatus {
+    SAVED,
+    ALREADY_SAVED,
+    INVALID
+}
+
+data class SosSaveOutcome(
+    val status: SosSaveStatus,
+    val contacts: List<SosContact>,
+    val targetContact: SosContact?
+)
 
 data class ParsedTimerCommand(
     val durationSeconds: Int,
@@ -51,30 +72,115 @@ object TapMindUtilityEngine {
     private const val PREFS_NAME = "tapmind_utility_prefs"
     private const val KEY_GUARDIAN_PHONE = "sos_guardian_phone"
     private const val KEY_GUARDIAN_NAME = "sos_guardian_name"
+    private const val KEY_SOS_CONTACTS_JSON = "sos_contacts_json"
+    private val jsonParser = Json { ignoreUnknownKeys = true }
+
+    internal fun normalizePhoneKey(rawPhone: String): String {
+        val digitsOnly = rawPhone.filter { it.isDigit() }
+        return if (digitsOnly.length > 10) {
+            digitsOnly.takeLast(10)
+        } else if (digitsOnly.isNotEmpty()) {
+            digitsOnly
+        } else {
+            rawPhone.trim().lowercase(Locale.ROOT)
+        }
+    }
+
+    internal fun buildMultiRecipientSmsUriString(phones: List<String>): String {
+        val clean = phones
+            .map { raw -> raw.trim().filter { it.isDigit() || it == '+' } }
+            .filter { it.isNotBlank() }
+            .distinctBy { normalizePhoneKey(it) }
+        return if (clean.isEmpty()) "smsto:" else "smsto:${clean.joinToString(";")}"
+    }
+
+    fun getSosContacts(context: Context): List<SosContact> {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val rawJson = prefs.getString(KEY_SOS_CONTACTS_JSON, "").orEmpty().trim()
+        val parsed = if (rawJson.isNotBlank()) {
+            runCatching { jsonParser.decodeFromString<List<SosContact>>(rawJson) }
+                .getOrDefault(emptyList())
+                .filter { it.phone.isNotBlank() }
+        } else {
+            emptyList()
+        }
+        if (parsed.isNotEmpty()) return parsed
+
+        // Migrate any legacy single guardian contact cleanly
+        val legacyPhone = prefs.getString(KEY_GUARDIAN_PHONE, "").orEmpty().trim()
+        val legacyName = prefs.getString(KEY_GUARDIAN_NAME, "").orEmpty().trim()
+        if (legacyPhone.isNotBlank()) {
+            val migrated = listOf(SosContact(name = legacyName.ifBlank { "Guardian" }, phone = legacyPhone))
+            persistSosContactsLocked(prefs, migrated)
+            return migrated
+        }
+        return emptyList()
+    }
+
+    private fun persistSosContactsLocked(prefs: android.content.SharedPreferences, contacts: List<SosContact>) {
+        val first = contacts.firstOrNull()
+        prefs.edit()
+            .putString(KEY_SOS_CONTACTS_JSON, jsonParser.encodeToString(contacts))
+            .putString(KEY_GUARDIAN_NAME, first?.name.orEmpty())
+            .putString(KEY_GUARDIAN_PHONE, first?.phone.orEmpty())
+            .apply()
+    }
+
+    internal fun saveSosContactInMemory(
+        existing: List<SosContact>,
+        name: String,
+        phone: String
+    ): SosSaveOutcome {
+        val cleanPhone = phone.trim()
+        val digitCount = cleanPhone.count { it.isDigit() }
+        if (cleanPhone.isBlank() || digitCount < 3) {
+            return SosSaveOutcome(SosSaveStatus.INVALID, existing, null)
+        }
+        val cleanName = name.trim().ifBlank { "Guardian" }
+        val incomingKey = normalizePhoneKey(cleanPhone)
+        val existingMatch = existing.firstOrNull { normalizePhoneKey(it.phone) == incomingKey }
+        if (existingMatch != null) {
+            return SosSaveOutcome(SosSaveStatus.ALREADY_SAVED, existing, existingMatch)
+        }
+        val newContact = SosContact(name = cleanName, phone = cleanPhone)
+        return SosSaveOutcome(SosSaveStatus.SAVED, existing + newContact, newContact)
+    }
+
+    internal fun removeSosContactInMemory(
+        existing: List<SosContact>,
+        phone: String
+    ): List<SosContact> {
+        val targetKey = normalizePhoneKey(phone)
+        return existing.filterNot { normalizePhoneKey(it.phone) == targetKey }
+    }
+
+    fun saveSosContact(context: Context, name: String, phone: String): SosSaveOutcome {
+        val existing = getSosContacts(context)
+        val outcome = saveSosContactInMemory(existing, name, phone)
+        if (outcome.status == SosSaveStatus.SAVED) {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            persistSosContactsLocked(prefs, outcome.contacts)
+        }
+        return outcome
+    }
+
+    fun removeSosContact(context: Context, phone: String): List<SosContact> {
+        val updated = removeSosContactInMemory(getSosContacts(context), phone)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        persistSosContactsLocked(prefs, updated)
+        return updated
+    }
 
     fun getGuardianPhone(context: Context): String {
-        return context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_GUARDIAN_PHONE, "")
-            .orEmpty()
-            .trim()
+        return getSosContacts(context).firstOrNull()?.phone.orEmpty()
     }
 
     fun getGuardianName(context: Context): String {
-        return context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_GUARDIAN_NAME, "")
-            .orEmpty()
-            .trim()
+        return getSosContacts(context).firstOrNull()?.name.orEmpty()
     }
 
     fun saveGuardianContact(context: Context, name: String, phone: String) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_GUARDIAN_NAME, name.trim())
-            .putString(KEY_GUARDIAN_PHONE, phone.trim())
-            .apply()
+        saveSosContact(context, name, phone)
     }
 
     fun isNetworkOnline(context: Context): Boolean {
@@ -239,8 +345,10 @@ object TapMindUtilityEngine {
      */
     fun parseTimerCommand(rawText: String): ParsedTimerCommand? {
         val lower = rawText.trim().lowercase(Locale.ROOT)
+        val hasAlarmWord = lower.contains("alarm") || lower.contains("अलार्म")
         val hasTimerWord = lower.contains("timer") || lower.contains("टाइमर") ||
             lower.contains("countdown") || lower.contains("pomodoro") ||
+            hasAlarmWord ||
             (lower.contains("reminder") && Regex("\\d+").containsMatchIn(lower))
         if (!hasTimerWord) return null
 
@@ -260,6 +368,7 @@ object TapMindUtilityEngine {
         }.coerceIn(5, 6 * 3600)
 
         val label = when {
+            hasAlarmWord -> "TapMind Alarm"
             lower.contains("study") || lower.contains("पढ़ाई") -> "Study Timer"
             lower.contains("revision") || lower.contains("रिवीजन") -> "Revision Timer"
             lower.contains("break") || lower.contains("ब्रेक") -> "Break Timer"
@@ -277,8 +386,9 @@ object TapMindUtilityEngine {
      */
     @SuppressLint("MissingPermission")
     fun dispatchEmergencySos(context: Context): SosDispatchResult {
-        val phone = getGuardianPhone(context)
-        val guardianName = getGuardianName(context).ifBlank { "Guardian" }
+        val contacts = getSosContacts(context)
+        val phones = contacts.map { it.phone.trim() }.filter { it.isNotBlank() }
+        val namesLabel = contacts.joinToString(", ") { "${it.name} (${it.phone})" }
         val location = getBestLastKnownLocation(context)
         val mapsLink = location?.let {
             "https://maps.google.com/?q=${it.latitude},${it.longitude}"
@@ -295,19 +405,24 @@ object TapMindUtilityEngine {
             append("\n🔋 Phone Battery: $batteryPct%")
         }
 
-        if (phone.isBlank()) {
+        if (phones.isEmpty()) {
             return SosDispatchResult(
                 launchedSmsComposer = false,
                 guardianPhone = "",
                 locationLink = mapsLink,
-                displaySummary = "⚠️ Emergency SOS: पहले Band Hub में Guardian का फ़ोन नंबर सेव करें।\n$sosBody",
-                spokenHindi = "इमरजेंसी एसओएस के लिए पहले बैंड हब में अपने अभिभावक का फ़ोन नंबर सेव करें।"
+                displaySummary = "⚠️ Emergency SOS: पहले Band Hub में कम से कम 1 SOS कॉन्टैक्ट नंबर सेव करें।\n$sosBody",
+                spokenHindi = "इमरजेंसी एसओएस के लिए पहले बैंड हब में कम से कम एक कॉन्टैक्ट नंबर सेव करें।"
             )
         }
 
+        val multiSmsUri = buildMultiRecipientSmsUriString(phones)
         val smsIntent = Intent(Intent.ACTION_SENDTO).apply {
-            data = Uri.parse("smsto:${Uri.encode(phone)}")
+            data = Uri.parse(multiSmsUri)
             putExtra("sms_body", sosBody)
+            putExtra(Intent.EXTRA_TEXT, sosBody)
+            if (phones.size > 1) {
+                putExtra("address", phones.joinToString(","))
+            }
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         val launched = runCatching {
@@ -316,15 +431,19 @@ object TapMindUtilityEngine {
         }.getOrDefault(false)
 
         val spoken = if (launched) {
-            "इमरजेंसी एसओएस तैयार है। $guardianName के लिए लोकेशन के साथ मैसेज खोल दिया गया है।"
+            if (contacts.size == 1) {
+                "इमरजेंसी एसओएस तैयार है। ${contacts.first().name} के लिए लोकेशन के साथ मैसेज खोल दिया गया है।"
+            } else {
+                "इमरजेंसी एसओएस तैयार है। एक साथ ${contacts.size} लोगों के लिए लोकेशन के साथ मैसेज खोल दिया गया है।"
+            }
         } else {
             "इमरजेंसी एसओएस लोकेशन तैयार है, लेकिन मैसेज ऐप नहीं खुल सका।"
         }
         return SosDispatchResult(
             launchedSmsComposer = launched,
-            guardianPhone = phone,
+            guardianPhone = phones.joinToString(", "),
             locationLink = mapsLink,
-            displaySummary = "🚨 Emergency SOS → $guardianName ($phone)\n$sosBody",
+            displaySummary = "🚨 Emergency SOS (${contacts.size} contact${if (contacts.size > 1) "s" else ""}) → $namesLabel\n$sosBody",
             spokenHindi = spoken
         )
     }

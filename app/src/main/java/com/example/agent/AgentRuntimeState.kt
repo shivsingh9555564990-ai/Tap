@@ -84,12 +84,14 @@ data class AgentLiveState(
     val isTaskCompletedPaused: Boolean = false,
     val pendingUnlockTaskCommand: String? = null,
     val activeAppMode: TapMindAppMode = TapMindAppMode.NORMAL_MODE,
-    val isAutoIntentRoutingEnabled: Boolean = true,
+    val isAutoIntentRoutingEnabled: Boolean = false,
     val lastAutoRouteDecision: String = "",
     val activationMode: BandActivationMode = BandActivationMode.WAKE_WORD,
     val translatorMode: TranslatorDirection = TranslatorDirection.OFF,
     val activeTimerLabel: String = "",
     val activeTimerRemainingSec: Int = 0,
+    val isAlarmRinging: Boolean = false,
+    val ringingAlarmLabel: String = "",
     val isRecordingLecture: Boolean = false,
     val lectureRecordingSeconds: Int = 0,
     val isProcessingLecturePdf: Boolean = false,
@@ -189,10 +191,11 @@ object AgentRuntimeState {
             val raw = prefs.getString(KEY_VAULT_JSON, "{}").orEmpty()
             val rawDocs = prefs.getString(KEY_DOCUMENTS_JSON, "{}").orEmpty()
             val wakeWordOn = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, true)
-            val autoRouteOn = prefs.getBoolean(KEY_AUTO_INTENT_ROUTING, true)
             val savedAppMode = runCatching {
                 TapMindAppMode.valueOf(prefs.getString(KEY_APP_MODE, TapMindAppMode.NORMAL_MODE.name).orEmpty())
-            }.getOrDefault(TapMindAppMode.NORMAL_MODE)
+            }.getOrDefault(TapMindAppMode.NORMAL_MODE).let { mode ->
+                if (mode == TapMindAppMode.AUTO_MODE) TapMindAppMode.NORMAL_MODE else mode
+            }
             val savedActivation = runCatching {
                 BandActivationMode.valueOf(prefs.getString(KEY_ACTIVATION_MODE, BandActivationMode.WAKE_WORD.name).orEmpty())
             }.getOrDefault(BandActivationMode.WAKE_WORD)
@@ -222,7 +225,7 @@ object AgentRuntimeState {
                 savedUserFields = map,
                 savedDocuments = loadedDocs,
                 isHeyMindWakeWordEnabled = wakeWordOn,
-                isAutoIntentRoutingEnabled = autoRouteOn,
+                isAutoIntentRoutingEnabled = false,
                 activeAppMode = savedAppMode,
                 activationMode = savedActivation,
                 translatorMode = savedTranslator,
@@ -234,24 +237,25 @@ object AgentRuntimeState {
 
     fun setActiveAppMode(context: Context, mode: TapMindAppMode) {
         ensureVaultLoaded(context)
-        _state.value = _state.value.copy(activeAppMode = mode)
+        val normalizedMode = if (mode == TapMindAppMode.AUTO_MODE) TapMindAppMode.NORMAL_MODE else mode
+        _state.value = _state.value.copy(activeAppMode = normalizedMode)
         runCatching {
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putString(KEY_APP_MODE, mode.name)
+                .putString(KEY_APP_MODE, normalizedMode.name)
                 .apply()
         }
     }
 
-    fun setAutoIntentRoutingEnabled(context: Context, enabled: Boolean) {
+    fun setAutoIntentRoutingEnabled(context: Context, @Suppress("UNUSED_PARAMETER") enabled: Boolean) {
         ensureVaultLoaded(context)
-        _state.value = _state.value.copy(isAutoIntentRoutingEnabled = enabled)
+        _state.value = _state.value.copy(isAutoIntentRoutingEnabled = false)
         runCatching {
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putBoolean(KEY_AUTO_INTENT_ROUTING, enabled)
+                .putBoolean(KEY_AUTO_INTENT_ROUTING, false)
                 .apply()
         }
     }

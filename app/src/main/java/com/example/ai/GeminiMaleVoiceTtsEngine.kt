@@ -8,16 +8,6 @@ import android.media.AudioTrack
 import android.util.Log
 import com.example.band.TapMindBandAudioEngine
 import com.example.band.TapMindBluetoothBandManager
-import com.google.firebase.Firebase
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.GenerativeBackend
-import com.google.firebase.ai.type.InlineDataPart
-import com.google.firebase.ai.type.PublicPreviewAPI
-import com.google.firebase.ai.type.ResponseModality
-import com.google.firebase.ai.type.SpeechConfig
-import com.google.firebase.ai.type.Voice
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,7 +19,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
 import java.util.concurrent.atomic.AtomicInteger
 
 data class MaleVoicePlaybackState(
@@ -40,17 +29,9 @@ data class MaleVoicePlaybackState(
 )
 
 /**
- * Ultra-fast Natural Human Male Voice Engine powered by Gemini TTS (`gemini-3.1-flash-tts-preview`)
- * via Firebase AI Logic (`Firebase.ai`) — ZERO API key required, ZERO robotic Android TTS!
- *
- * Features:
- * - Uses natural expressive human Male voice (`Charon` / `Fenrir`) with real-time PCM streaming into `AudioTrack`.
- * - Unlimited message length: splits multi-paragraph replies at natural sentence boundaries so speech starts
- *   almost immediately and plays the ENTIRE message without cutting off.
- * - Band-aware routing: automatically pins audio to connected TapMind Bluetooth Band when connected;
- *   strictly enforces Band Hardware Lock whenever Hardware Lock is toggled ON.
+ * Natural Human Male Voice Engine powered exclusively by `gemini-4-live` Bidirectional WebSocket
+ * (`AUDIO` modality) using the user's Gemini API Key — ZERO Firebase, ZERO Groq, ZERO robotic TTS.
  */
-@OptIn(PublicPreviewAPI::class)
 class GeminiMaleVoiceTtsEngine private constructor(
     private val appContext: Context
 ) {
@@ -106,6 +87,16 @@ class GeminiMaleVoiceTtsEngine private constructor(
             return
         }
 
+        if (!TapMindDirectAiFallback.hasUserDirectApiKey()) {
+            _state.value = MaleVoicePlaybackState(
+                activeMessageId = messageId,
+                isLoading = false,
+                isPlaying = false,
+                errorHint = TapMindDirectAiFallback.missingSetupGuidanceHindi()
+            )
+            return
+        }
+
         _state.value = MaleVoicePlaybackState(
             activeMessageId = messageId,
             isLoading = true,
@@ -115,7 +106,6 @@ class GeminiMaleVoiceTtsEngine private constructor(
 
         playbackJob = engineScope.launch {
             try {
-                // Release SCO mic before A2DP playback for crystal-clear audio on Band
                 if (preferredBtDevice != null) {
                     bandManager.stopBandScoMic()
                 }
@@ -126,7 +116,7 @@ class GeminiMaleVoiceTtsEngine private constructor(
                     currentCoroutineContext().ensureActive()
                     if (playbackEpoch.get() != myEpoch) return@launch
 
-                    val ok = streamChunkWithGeminiMaleVoice(
+                    val ok = streamChunkWithGemini4LiveMaleVoice(
                         messageId = messageId,
                         chunkText = chunk,
                         preferredBtDevice = preferredBtDevice,
@@ -145,13 +135,13 @@ class GeminiMaleVoiceTtsEngine private constructor(
                         activeMessageId = if (playedAnyChunk) null else messageId,
                         isLoading = false,
                         isPlaying = false,
-                        errorHint = if (playedAnyChunk) "" else "आवाज़ प्ले नहीं हो सकी — इंटरनेट चेक करके दोबारा दबाएँ।"
+                        errorHint = if (playedAnyChunk) "" else "आवाज़ प्ले नहीं हो सकी — Gemini API Key और इंटरनेट चेक करें।"
                     )
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                Log.w(TAG, "Gemini Male Voice playback failed: ${t.message}")
+                Log.w(TAG, "Gemini 4 Live Male Voice playback failed: ${t.message}")
                 if (playbackEpoch.get() == myEpoch) {
                     _state.value = MaleVoicePlaybackState(
                         activeMessageId = messageId,
@@ -176,7 +166,7 @@ class GeminiMaleVoiceTtsEngine private constructor(
         _state.value = MaleVoicePlaybackState()
     }
 
-    private suspend fun streamChunkWithGeminiMaleVoice(
+    private suspend fun streamChunkWithGemini4LiveMaleVoice(
         messageId: Long,
         chunkText: String,
         preferredBtDevice: AudioDeviceInfo?,
@@ -185,151 +175,53 @@ class GeminiMaleVoiceTtsEngine private constructor(
     ): Boolean {
         val readPrompt = "Read the following message aloud naturally, clearly, and warmly in a human male voice (preserving the exact language, Hindi/Hinglish/English words, and tone without adding any extra commentary):\n\n$chunkText"
 
-        // If user entered a direct Gemini API key OR Firebase isn't initialized, synthesize via direct Gemini TTS REST API
-        if (TapMindDirectAiFallback.shouldPreferDirectUserKey(appContext)) {
-            val directAudio = TapMindDirectAiFallback.generateMaleVoiceAudioWithUserKey(
-                promptText = readPrompt,
-                voiceName = "Charon"
-            )
-            if (directAudio != null) {
-                val (rawBytes, mimeType) = directAudio
-                val decoded = decodeAudioPayload(rawBytes, mimeType)
-                if (decoded.length > 0) {
-                    val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: preferredBtDevice
-                    val track = createAudioTrack(
-                        sampleRate = decoded.sampleRate,
-                        channels = decoded.channels,
-                        preferredBtDevice = liveBt,
-                        requireBtPin = hardwareLocked
-                    )
-                    if (track != null) {
-                        activeTrack = track
-                        try {
-                            track.play()
-                            if (playbackEpoch.get() == myEpoch) {
-                                _state.value = MaleVoicePlaybackState(
-                                    activeMessageId = messageId,
-                                    isLoading = false,
-                                    isPlaying = true,
-                                    errorHint = ""
-                                )
-                            }
-                            writePcmInSmallSlices(
-                                track = track,
-                                pcmBytes = decoded.bytes,
-                                startOffset = decoded.offset,
-                                totalLength = decoded.length,
-                                hardwareLocked = hardwareLocked,
-                                myEpoch = myEpoch
-                            )
-                            if (playbackEpoch.get() == myEpoch) {
-                                runCatching { Thread.sleep(120L) }
-                            }
-                            return true
-                        } finally {
-                            releaseTrackSafely(track)
-                            if (activeTrack === track) activeTrack = null
-                        }
-                    }
-                }
-            }
-            if (!TapMindDirectAiFallback.isFirebaseReady(appContext)) {
-                return false
-            }
-        }
-
-        for ((modelName, voiceName) in MALE_VOICE_MODEL_CHAIN) {
+        for (voiceName in listOf("Charon", "Fenrir")) {
             currentCoroutineContext().ensureActive()
             if (playbackEpoch.get() != myEpoch) return false
 
+            val directAudio = TapMindDirectAiFallback.generateMaleVoiceAudioWithUserKey(
+                promptText = readPrompt,
+                voiceName = voiceName
+            ) ?: continue
+
+            val (rawBytes, mimeType) = directAudio
+            val decoded = decodeAudioPayload(rawBytes, mimeType)
+            if (decoded.length <= 0) continue
+
+            val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: preferredBtDevice
+            val track = createAudioTrack(
+                sampleRate = decoded.sampleRate,
+                channels = decoded.channels,
+                preferredBtDevice = liveBt,
+                requireBtPin = hardwareLocked
+            ) ?: continue
+
+            activeTrack = track
             try {
-                val ttsModel = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-                    modelName = modelName,
-                    generationConfig = generationConfig {
-                        responseModalities = listOf(ResponseModality.AUDIO)
-                        speechConfig = SpeechConfig(voice = Voice(voiceName))
-                    }
-                )
-
-                var track: AudioTrack? = null
-                var currentSampleRate = DEFAULT_PCM_SAMPLE_RATE
-                var receivedAudioBytes = false
-
-                try {
-                    withTimeout(60_000L) {
-                        ttsModel.generateContentStream(content { text(readPrompt) }).collect { response ->
-                            currentCoroutineContext().ensureActive()
-                            if (playbackEpoch.get() != myEpoch) return@collect
-
-                            val parts = response.candidates.firstOrNull()?.content?.parts.orEmpty()
-                            for (part in parts) {
-                                val inlineAudio = part as? InlineDataPart ?: continue
-                                val rawBytes = inlineAudio.inlineData
-                                if (rawBytes.isEmpty()) continue
-
-                                if (hardwareLocked && bandManager.findAuthorizedBluetoothOutputDevice() == null) {
-                                    throw CancellationException("Authorized Band disconnected during playback")
-                                }
-
-                                val (pcmBytes, offset, length, sampleRate, channels) = decodeAudioPayload(
-                                    bytes = rawBytes,
-                                    mimeType = inlineAudio.mimeType
-                                )
-                                if (length <= 0) continue
-
-                                if (track == null || sampleRate != currentSampleRate) {
-                                    releaseTrackSafely(track)
-                                    currentSampleRate = sampleRate
-                                    val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: preferredBtDevice
-                                    track = createAudioTrack(
-                                        sampleRate = sampleRate,
-                                        channels = channels,
-                                        preferredBtDevice = liveBt,
-                                        requireBtPin = hardwareLocked
-                                    ) ?: throw IllegalStateException("AudioTrack creation failed")
-                                    activeTrack = track
-                                    track?.play()
-                                }
-
-                                if (!receivedAudioBytes && playbackEpoch.get() == myEpoch) {
-                                    receivedAudioBytes = true
-                                    _state.value = MaleVoicePlaybackState(
-                                        activeMessageId = messageId,
-                                        isLoading = false,
-                                        isPlaying = true,
-                                        errorHint = ""
-                                    )
-                                }
-
-                                writePcmInSmallSlices(
-                                    track = track!!,
-                                    pcmBytes = pcmBytes,
-                                    startOffset = offset,
-                                    totalLength = length,
-                                    hardwareLocked = hardwareLocked,
-                                    myEpoch = myEpoch
-                                )
-                            }
-                        }
-                    }
-
-                    if (receivedAudioBytes) {
-                        // Brief tail drain so last syllable finishes cleanly
-                        if (playbackEpoch.get() == myEpoch) {
-                            runCatching { Thread.sleep(120L) }
-                        }
-                        return true
-                    }
-                } finally {
-                    releaseTrackSafely(track)
-                    if (activeTrack === track) {
-                        activeTrack = null
-                    }
+                track.play()
+                if (playbackEpoch.get() == myEpoch) {
+                    _state.value = MaleVoicePlaybackState(
+                        activeMessageId = messageId,
+                        isLoading = false,
+                        isPlaying = true,
+                        errorHint = ""
+                    )
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                Log.w(TAG, "Gemini Male TTS model=$modelName voice=$voiceName failed: ${t.message}")
+                writePcmInSmallSlices(
+                    track = track,
+                    pcmBytes = decoded.bytes,
+                    startOffset = decoded.offset,
+                    totalLength = decoded.length,
+                    hardwareLocked = hardwareLocked,
+                    myEpoch = myEpoch
+                )
+                if (playbackEpoch.get() == myEpoch) {
+                    runCatching { Thread.sleep(120L) }
+                }
+                return true
+            } finally {
+                releaseTrackSafely(track)
+                if (activeTrack === track) activeTrack = null
             }
         }
         return false
@@ -428,7 +320,6 @@ class GeminiMaleVoiceTtsEngine private constructor(
     )
 
     private fun decodeAudioPayload(bytes: ByteArray, mimeType: String): DecodedPcm {
-        // If Gemini returns a WAV wrapper, parse exact header parameters
         val wav = TapMindBandAudioEngine.parseWavHeader(bytes)
         if (wav != null) {
             return DecodedPcm(
@@ -439,7 +330,6 @@ class GeminiMaleVoiceTtsEngine private constructor(
                 channels = wav.channels
             )
         }
-        // Standard Gemini TTS raw PCM: audio/L16;codec=pcm;rate=24000
         val parsedRate = parseSampleRateFromMime(mimeType)
         return DecodedPcm(
             bytes = bytes,
@@ -453,14 +343,6 @@ class GeminiMaleVoiceTtsEngine private constructor(
     companion object {
         private const val TAG = "GeminiMaleVoiceTTS"
         private const val DEFAULT_PCM_SAMPLE_RATE = 24_000
-
-        // Official low-latency Gemini TTS models with deep natural human Male voices
-        private val MALE_VOICE_MODEL_CHAIN = listOf(
-            "gemini-3.1-flash-tts-preview" to "Charon",
-            "gemini-3.1-flash-tts-preview" to "Fenrir",
-            "gemini-2.5-flash-preview-tts" to "Charon",
-            "gemini-2.5-flash-tts" to "Orus"
-        )
 
         @Volatile
         private var instance: GeminiMaleVoiceTtsEngine? = null
@@ -489,11 +371,6 @@ class GeminiMaleVoiceTtsEngine private constructor(
                 .trim()
         }
 
-        /**
-         * Splits arbitrarily long messages cleanly at natural sentence/paragraph boundaries
-         * so playback starts immediately on the first chunk and plays 100% of the message
-         * with ZERO truncation!
-         */
         internal fun chunkTextForSeamlessSpeech(
             text: String,
             firstChunkMaxChars: Int = 320,
@@ -516,7 +393,6 @@ class GeminiMaleVoiceTtsEngine private constructor(
                     if (sentence.length <= limit) {
                         current.append(sentence)
                     } else {
-                        // Split an extra-long single sentence cleanly by words without dropping a single character
                         var wordBuf = StringBuilder()
                         for (word in sentence.split(Regex("\\s+"))) {
                             val activeLimit = if (chunks.isEmpty()) firstChunkMaxChars else nextChunkMaxChars

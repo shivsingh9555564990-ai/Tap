@@ -13,17 +13,22 @@ class NotificationActionReceiver : BroadcastReceiver() {
         when (action) {
             TapMindAgentService.ACTION_HARD_KILL,
             TapMindAgentService.ACTION_STOP -> {
-                // Immediately latch & dismiss HUD + OS notification synchronously so NOTHING can resurrect them!
                 runCatching {
                     TapMindAccessibilityService.instance.value?.closeHudPreservingPermissions(explicitUserClose = true)
                 }
-                runCatching {
-                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                    nm?.cancel(TapMindAgentService.NOTIFICATION_ID)
-                    nm?.cancelAll()
+                val st = AgentRuntimeState.state.value
+                val keepWake = st.activationMode == BandActivationMode.WAKE_WORD &&
+                    st.isHeyMindWakeWordEnabled &&
+                    PermissionUtils.isMicrophonePermissionGranted(context.applicationContext)
+                if (!keepWake) {
+                    runCatching {
+                        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                        nm?.cancel(TapMindAgentService.NOTIFICATION_ID)
+                        nm?.cancelAll()
+                    }
+                    TapMindAgentService.markHardKilledByUser(context)
+                    AgentRuntimeState.resetToIdle("Closed from Notification — ready whenever you need.")
                 }
-                TapMindAgentService.markHardKilledByUser(context)
-                AgentRuntimeState.resetToIdle("Closed from Notification — ready whenever you need.")
                 TapMindAgentService.triggerHudActionImmediate(context, action)
             }
             TapMindAgentService.ACTION_PAUSE,
@@ -61,6 +66,18 @@ class NotificationActionReceiver : BroadcastReceiver() {
                         fromNotification = true
                     )
                 }
+            }
+            TapMindAgentService.ACTION_STOP_ALARM -> {
+                runCatching {
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.cancel(TapMindAgentService.ALARM_NOTIFICATION_ID)
+                }
+                TapMindAgentService.stopAlarmAction(context)
+            }
+            TapMindAgentService.ACTION_ALARM_TRIGGERED -> {
+                val alarmLabel = intent.getStringExtra(TapMindAgentService.EXTRA_COMMAND)?.trim().orEmpty()
+                    .ifBlank { "TapMind Alarm" }
+                TapMindAgentService.triggerAlarmNowAction(context, alarmLabel)
             }
         }
     }

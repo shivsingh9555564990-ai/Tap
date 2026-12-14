@@ -8,24 +8,15 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
-import android.util.Log
 import androidx.core.content.FileProvider
+import com.example.ai.TapMindDirectAiFallback
 import com.example.data.LectureNoteEntity
-import com.google.firebase.Firebase
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.GenerativeBackend
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
@@ -93,22 +84,9 @@ data class GeneratedNotesPdfResult(
 
 /**
  * Generates clean, completely unconstrained AI-crafted Study Notes PDFs directly from recorded
- * audio (MP3/M4A/WAV) using Gemini multimodal audio understanding via Firebase AI Logic.
- *
- * ZERO fixed headings, ZERO word/bullet/sentence/token caps:
- * - AI listens to the full audio, preserves EVERY important concept/fact/formula/example
- *   (never over-compressing a rich explanation into 1-2 empty lines!),
- * - Filters out only genuine filler, silence, and irrelevant chatter,
- * - Dynamically invents natural headings & structure that best fit the actual topic!
+ * audio (MP3/M4A/WAV) using `gemini-4-live` WebSocket multimodal audio understanding.
  */
 object NotesPdfGenerator {
-    private const val TAG = "NotesPdfGenerator"
-
-    private val candidateModels = listOf(
-        "gemini-2.5-flash" to ThinkingLevel.LOW,
-        "gemini-3.8-flash" to ThinkingLevel.LOW,
-        "gemini-2.5-flash-lite" to ThinkingLevel.MINIMAL
-    )
 
     suspend fun generateNotesAndPdfFromAudio(
         context: Context,
@@ -151,8 +129,12 @@ object NotesPdfGenerator {
         val uri = runCatching {
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         }.getOrNull() ?: return null
-        return Intent(Intent.ACTION_VIEW).apply {
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/pdf")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return Intent.createChooser(viewIntent, "Open Notes PDF").apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -172,6 +154,7 @@ object NotesPdfGenerator {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         return Intent.createChooser(shareIntent, "Share Notes PDF").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
@@ -187,6 +170,9 @@ object NotesPdfGenerator {
             "mp3" -> "audio/mp3"
             "wav" -> "audio/wav"
             "ogg" -> "audio/ogg"
+            "3gp" -> "audio/3gpp"
+            "amr" -> "audio/amr"
+            "aac" -> "audio/aac"
             else -> "audio/mp4"
         }
 
@@ -222,59 +208,16 @@ CRITICAL QUALITY RULES (ZERO ARTIFICIAL LIMITS!):
 }
         """.trimIndent()
 
-        if (com.example.ai.TapMindDirectAiFallback.shouldPreferDirectUserKey()) {
-            if (com.example.ai.TapMindDirectAiFallback.hasUserDirectApiKey()) {
-                val (rawText, usedModel) = com.example.ai.TapMindDirectAiFallback.analyzeAudioWithUserKey(
-                    audioBytes = audioBytes,
-                    mimeType = mimeType,
-                    prompt = prompt
-                )
-                return@withContext parseStructuredNotesJson(rawText) to usedModel
-            }
-            if (!com.example.ai.TapMindDirectAiFallback.isFirebaseReady()) {
-                throw IllegalStateException(com.example.ai.TapMindDirectAiFallback.missingSetupGuidanceHindi())
-            }
+        if (!TapMindDirectAiFallback.hasUserDirectApiKey()) {
+            throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
         }
 
-        var lastErr: Throwable? = null
-        for ((modelName, thinkingLvl) in candidateModels) {
-            try {
-                val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-                    modelName = modelName,
-                    generationConfig = generationConfig {
-                        temperature = 0.25f
-                        thinkingConfig = thinkingConfig {
-                            thinkingLevel = thinkingLvl
-                        }
-                    }
-                )
-
-                val input = content {
-                    inlineData(audioBytes, mimeType)
-                    text(prompt)
-                }
-
-                val rawText = withTimeout(120_000L) {
-                    val sb = StringBuilder()
-                    model.generateContentStream(input).collect { chunk ->
-                        chunk.text?.let { sb.append(it) }
-                    }
-                    sb.toString().trim()
-                }
-
-                if (rawText.isNotBlank()) {
-                    val parsed = parseStructuredNotesJson(rawText)
-                    return@withContext parsed to modelName
-                }
-            } catch (t: Throwable) {
-                lastErr = t
-                Log.w(TAG, "Notes generation failed on $modelName: ${t.message}")
-            }
-        }
-
-        throw IllegalStateException(
-            "Notes analysis failed: ${lastErr?.message ?: "Please check internet connection and try again."}"
+        val (rawText, usedModel) = TapMindDirectAiFallback.analyzeAudioWithUserKey(
+            audioBytes = audioBytes,
+            mimeType = mimeType,
+            prompt = prompt
         )
+        return@withContext parseStructuredNotesJson(rawText) to usedModel
     }
 
     internal fun parseStructuredNotesJson(raw: String): StructuredLectureNotes {

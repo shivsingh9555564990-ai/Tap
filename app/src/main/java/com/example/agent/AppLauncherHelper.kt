@@ -6,11 +6,15 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
+import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
+import android.view.KeyEvent
 
 object AppLauncherHelper {
     private const val TAG = "AppLauncherHelper"
@@ -723,5 +727,167 @@ object AppLauncherHelper {
 
         val genericIntent = Intent(Intent.ACTION_VIEW, uri)
         return startActivitySafely(context, genericIntent)
+    }
+
+    /**
+     * Real Call / Dial Tool (Play-Policy compliant — zero restricted CALL_PHONE permission):
+     * - If given a valid phone number, opens the Phone Dialer prefilled with `tel:<number>` so AI/user can tap Call immediately.
+     * - If given a contact name (non-numeric), opens Contacts/Dialer so AI searches the contact and taps Call autonomously!
+     */
+    fun openPhoneDialer(context: Context, phoneNumberOrName: String): String {
+        val raw = phoneNumberOrName.trim()
+        if (raw.isBlank()) {
+            val emptyDialer = Intent(Intent.ACTION_DIAL)
+            return if (startActivitySafely(context, emptyDialer) || launchAppByNameOrPackage(context, "phone")) {
+                "Opened Phone Dialer"
+            } else {
+                "Failed: Could not open Phone Dialer"
+            }
+        }
+        val dialChars = raw.filter { it.isDigit() || it in setOf('+', '*', '#') }
+        val looksLikeNumber = dialChars.count { it.isDigit() } >= 3 && raw.none { it.isLetter() }
+        if (looksLikeNumber) {
+            val telUri = Uri.parse("tel:${Uri.encode(dialChars)}")
+            val dialIntent = Intent(Intent.ACTION_DIAL, telUri)
+            if (startActivitySafely(context, dialIntent)) {
+                return "Opened Phone Dialer with number $dialChars — tap Call button on screen to place call"
+            }
+        }
+        // Contact name or non-numeric target -> open Contacts/Phone Dialer so AI can search name and tap Call
+        if (launchAppByNameOrPackage(context, "phone") ||
+            launchAppByNameOrPackage(context, "contacts") ||
+            startActivitySafely(context, Intent(Intent.ACTION_DIAL))
+        ) {
+            return "Opened Dialer/Contacts to search '$raw' and place call"
+        }
+        return "Failed to open Dialer or Contacts for '$raw'"
+    }
+
+    /**
+     * Real SMS Tool supporting single OR multiple comma/semicolon-separated phone numbers.
+     */
+    fun openSmsComposer(context: Context, rawRecipients: String, messageBody: String): String {
+        val numbers = rawRecipients
+            .split(',', ';', '\n')
+            .map { part -> part.trim().filter { it.isDigit() || it == '+' } }
+            .filter { it.isNotBlank() }
+            .distinct()
+        val uri = if (numbers.isNotEmpty()) {
+            Uri.parse("smsto:${numbers.joinToString(";")}")
+        } else {
+            Uri.parse("smsto:")
+        }
+        val smsIntent = Intent(Intent.ACTION_SENDTO, uri).apply {
+            if (messageBody.isNotBlank()) {
+                putExtra("sms_body", messageBody)
+                putExtra(Intent.EXTRA_TEXT, messageBody)
+            }
+            if (numbers.size > 1) {
+                putExtra("address", numbers.joinToString(","))
+            }
+        }
+        return if (startActivitySafely(context, smsIntent)) {
+            val targetDesc = if (numbers.isEmpty()) "SMS composer" else numbers.joinToString(", ")
+            "Opened SMS composer for [$targetDesc] with prefilled message"
+        } else {
+            "Failed to open SMS app"
+        }
+    }
+
+    fun sharePlainText(context: Context, text: String, subject: String? = null): String {
+        if (text.isBlank()) return "Failed: Blank text for SHARE_TEXT"
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+            if (!subject.isNullOrBlank()) {
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+            }
+        }
+        val chooser = Intent.createChooser(shareIntent, subject ?: "Share via")
+        return if (startActivitySafely(context, chooser) || startActivitySafely(context, shareIntent)) {
+            "Opened Share Sheet with prepared text"
+        } else {
+            "Failed to open Share Sheet"
+        }
+    }
+
+    fun openSystemSettingsPanel(context: Context, rawPanel: String): String {
+        val clean = rawPanel.trim().lowercase()
+        val action = when {
+            clean.contains("wifi") || clean.contains("wi-fi") -> Settings.ACTION_WIFI_SETTINGS
+            clean.contains("bluetooth") || clean == "bt" -> Settings.ACTION_BLUETOOTH_SETTINGS
+            clean.contains("display") || clean.contains("bright") || clean.contains("dark") -> Settings.ACTION_DISPLAY_SETTINGS
+            clean.contains("sound") || clean.contains("volume") || clean.contains("audio") -> Settings.ACTION_SOUND_SETTINGS
+            clean.contains("battery") || clean.contains("power") -> Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+            clean.contains("location") || clean.contains("gps") -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+            clean.contains("app") -> Settings.ACTION_APPLICATION_SETTINGS
+            clean.contains("access") -> Settings.ACTION_ACCESSIBILITY_SETTINGS
+            clean.contains("date") || clean.contains("time") -> Settings.ACTION_DATE_SETTINGS
+            clean.contains("security") || clean.contains("lock") -> Settings.ACTION_SECURITY_SETTINGS
+            clean.contains("airplane") || clean.contains("flight") -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
+            clean.contains("data") || clean.contains("network") || clean.contains("internet") -> Settings.ACTION_WIRELESS_SETTINGS
+            clean.contains("storage") -> Settings.ACTION_INTERNAL_STORAGE_SETTINGS
+            clean.contains("notif") -> Settings.ACTION_APP_NOTIFICATION_SETTINGS
+            clean.contains("locale") || clean.contains("language") -> Settings.ACTION_LOCALE_SETTINGS
+            else -> Settings.ACTION_SETTINGS
+        }
+        val intent = Intent(action).apply {
+            if (action == Settings.ACTION_APP_NOTIFICATION_SETTINGS) {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
+        }
+        return if (startActivitySafely(context, intent) || startActivitySafely(context, Intent(Settings.ACTION_SETTINGS))) {
+            "Opened Settings panel: $action"
+        } else {
+            "Failed to open Settings panel ($rawPanel)"
+        }
+    }
+
+    fun dispatchMediaControlCommand(context: Context, rawCommand: String): String {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return "Failed: AudioManager unavailable"
+        val cmd = rawCommand.trim().uppercase()
+        return when {
+            cmd.contains("VOLUME_UP") || cmd == "VOL_UP" -> {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                "Raised media volume"
+            }
+            cmd.contains("VOLUME_DOWN") || cmd == "VOL_DOWN" -> {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                "Lowered media volume"
+            }
+            cmd.contains("MUTE") -> {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+                "Toggled media mute"
+            }
+            else -> {
+                val keyCode = when {
+                    cmd.contains("NEXT") -> KeyEvent.KEYCODE_MEDIA_NEXT
+                    cmd.contains("PREV") -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                    cmd.contains("STOP") -> KeyEvent.KEYCODE_MEDIA_STOP
+                    cmd.contains("PAUSE") && !cmd.contains("PLAY") -> KeyEvent.KEYCODE_MEDIA_PAUSE
+                    cmd == "PLAY" -> KeyEvent.KEYCODE_MEDIA_PLAY
+                    else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                }
+                val now = SystemClock.uptimeMillis()
+                am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+                am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+                "Dispatched media command: $cmd"
+            }
+        }
+    }
+
+    fun openSystemClockAlarm(context: Context, hour: Int, minute: Int, message: String): String {
+        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, hour.coerceIn(0, 23))
+            putExtra(AlarmClock.EXTRA_MINUTES, minute.coerceIn(0, 59))
+            if (message.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, message)
+            putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+        }
+        return if (startActivitySafely(context, intent)) {
+            "Opened System Clock to set alarm for ${String.format("%02d:%02d", hour.coerceIn(0, 23), minute.coerceIn(0, 59))}"
+        } else {
+            "Failed: No Clock app handled SET_ALARM"
+        }
     }
 }

@@ -19,7 +19,8 @@ data class PermissionStatusReport(
     val isDefaultAssistantEnabled: Boolean,
     val isBluetoothEnabled: Boolean = true,
     val isLocationEnabled: Boolean = false,
-    val isOverlayEnabled: Boolean = false
+    val isOverlayEnabled: Boolean = false,
+    val isBatteryOptimizationIgnored: Boolean = false
 ) {
     val allCoreGranted: Boolean
         get() = isAccessibilityEnabled && isNotificationEnabled && isMicrophoneEnabled
@@ -38,6 +39,7 @@ object PermissionUtils {
         val bluetoothOn = isBluetoothPermissionGranted(context)
         val locationOn = isLocationPermissionGranted(context)
         val overlayOn = isOverlayPermissionGranted(context)
+        val batteryUnrestricted = isBatteryOptimizationIgnored(context)
         return PermissionStatusReport(
             isAccessibilityEnabled = accessibilityOn,
             isNotificationEnabled = notificationOn,
@@ -45,8 +47,30 @@ object PermissionUtils {
             isDefaultAssistantEnabled = assistantOn,
             isBluetoothEnabled = bluetoothOn,
             isLocationEnabled = locationOn,
-            isOverlayEnabled = overlayOn
+            isOverlayEnabled = overlayOn,
+            isBatteryOptimizationIgnored = batteryUnrestricted
         )
+    }
+
+    fun isBatteryOptimizationIgnored(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            runCatching { pm?.isIgnoringBatteryOptimizations(context.packageName) == true }.getOrDefault(false)
+        } else {
+            true
+        }
+    }
+
+    fun openBatteryOptimizationSettingsDirect(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(intent) }
+                .onFailure { openAppDetailsSettings(context) }
+        } else {
+            openAppDetailsSettings(context)
+        }
     }
 
     fun isOverlayPermissionGranted(context: Context): Boolean {

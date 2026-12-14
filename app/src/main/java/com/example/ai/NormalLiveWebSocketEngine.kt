@@ -4,44 +4,19 @@ import android.content.Context
 import android.util.Log
 import com.example.agent.TranslatorDirection
 import com.example.data.ChatRepository
-import com.google.firebase.Firebase
-import com.google.firebase.ai.LiveGenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.AudioTranscriptionConfig
-import com.google.firebase.ai.type.ContextWindowCompressionConfig
-import com.google.firebase.ai.type.FunctionResponsePart
-import com.google.firebase.ai.type.GenerativeBackend
-import com.google.firebase.ai.type.LiveServerContent
-import com.google.firebase.ai.type.LiveServerGoAway
-import com.google.firebase.ai.type.LiveServerMessage
-import com.google.firebase.ai.type.LiveServerSetupComplete
-import com.google.firebase.ai.type.LiveServerToolCall
-import com.google.firebase.ai.type.LiveServerToolCallCancellation
-import com.google.firebase.ai.type.LiveSession
-import com.google.firebase.ai.type.PublicPreviewAPI
-import com.google.firebase.ai.type.ResponseModality
-import com.google.firebase.ai.type.SlidingWindow
-import com.google.firebase.ai.type.TextPart
-import com.google.firebase.ai.type.Tool
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.liveGenerationConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
@@ -56,7 +31,9 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import java.io.IOException
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 data class NormalLiveConnectInfo(
@@ -68,39 +45,23 @@ data class NormalLiveConnectInfo(
 )
 
 /**
- * Persistent single-connect Live Bidirectional WebSocket Engine for Normal AI Mode.
+ * Dedicated Persistent Bidirectional Live WebSocket Tunnel for **Normal AI Mode**.
  *
- * Strictly honors the 3 isolated provider roots with ZERO cross-mixing:
- *  1. Firebase Free 🔥: Opens ONE persistent Firebase AI Logic LiveSession WebSocket ONLY when
- *     Auto/Live model is active or user taps Connect Live WS. Standard non-live models use fast HTTPS.
- *  2. My Gemini Key 🔑: Opens ONE real OkHttp BidiGenerateContent WebSocket directly against
- *     `generativelanguage.googleapis.com` when a Live/Bidi model is active or user taps Connect Live WS.
- *     Standard non-live Gemini models (e.g. `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-3.5-*`) use
- *     direct HTTPS without forcing WebSocket!
- *  3. My Groq Key ⚡: Never forces WebSocket; routes directly over fast Groq HTTP/2 pipe.
- *
- * Includes `web_search_live(query)` real-time Google Search tool + Zero-Hardcoding Live-Search Rescue Gate
- * + Long-Term Personal Memory injection (`[MEMORY_SAVE: Key=Value]`).
+ * Strictly locked to:
+ * - Direct Gemini API Key (`AIza...` / `AQ....`) — ZERO Firebase, ZERO Groq, ZERO REST chat!
+ * - Single Model: `gemini-4-live` over `BidiGenerateContent` WebSocket.
+ * - Independent & Always-On: Connects on tap OR auto-pairs on first Normal Mode message, stays open
+ *   permanently across all replies, auto-reconnects transparently on `goAway` / socket drop, and
+ *   never disconnects unless the user explicitly taps Disconnect / Stop.
  */
-@OptIn(PublicPreviewAPI::class)
 class NormalLiveWebSocketEngine(
     private val context: Context,
     private val chatRepository: ChatRepository
 ) {
-    private val fallbackNormalEngine by lazy { TapMindNormalAiEngine(context, chatRepository) }
-
     private val sessionMutex = Mutex()
     private val turnMutex = Mutex()
     private var engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    // Backend A: Firebase AI Logic LiveSession (STRICTLY for FIREBASE_FREE mode)
-    @Volatile
-    private var liveSession: LiveSession? = null
-
-    @Volatile
-    private var receiverJob: Job? = null
-
-    // Backend B: Direct Gemini API Key OkHttp Bidi WebSocket (STRICTLY for GEMINI_LIVE_WEBSOCKET mode)
     @Volatile
     private var directBidiWs: WebSocket? = null
 
@@ -114,7 +75,7 @@ class NormalLiveWebSocketEngine(
     private var activeProviderFingerprint: String = ""
 
     @Volatile
-    private var activeModelName: String = LIVE_CANDIDATE_MODELS.first()
+    private var activeModelName: String = AiProviderConfig.LIVE_MODEL_ID
 
     @Volatile
     private var activeGoogleSearchEnabled: Boolean = true
@@ -129,15 +90,6 @@ class NormalLiveWebSocketEngine(
     private var goAwayPending: Boolean = false
 
     @Volatile
-    private var setupCompleteDeferred: CompletableDeferred<Boolean>? = null
-
-    @Volatile
-    private var activeTurnDeferred: CompletableDeferred<String>? = null
-
-    @Volatile
-    private var activeTurnPartialCallback: ((String) -> Unit)? = null
-
-    @Volatile
     private var activeTurnUsedGoogleSearch: Boolean = false
 
     @Volatile
@@ -146,16 +98,17 @@ class NormalLiveWebSocketEngine(
     @Volatile
     var onLiveSearchStatus: ((String) -> Unit)? = null
 
-    private val activeTurnBuffer = StringBuilder()
+    @Volatile
+    var onPhoneUtilityCall: (suspend (action: String, minutes: Int?, label: String?, direction: String?) -> String)? = null
 
-    private val isFirebaseSessionAlive: Boolean
-        get() = liveSession != null && !(liveSession?.isClosed() ?: true)
+    @Volatile
+    var onSaveMemoryCall: (suspend (key: String, value: String) -> Unit)? = null
 
     private val isDirectBidiAlive: Boolean
         get() = directBidiWs != null && directBidiCloseError == null
 
     val isConnected: Boolean
-        get() = isConnectedFlag && (isFirebaseSessionAlive || isDirectBidiAlive)
+        get() = isConnectedFlag && isDirectBidiAlive
 
     val connectedModel: String
         get() = activeModelName
@@ -167,7 +120,7 @@ class NormalLiveWebSocketEngine(
         get() = activeGoogleSearchEnabled
 
     private fun computeEndpointFingerprint(endpoint: ResolvedProviderEndpoint): String {
-        return "${endpoint.mode.name}|${endpoint.primaryApiKey.takeLast(8)}|${endpoint.selectedModel}"
+        return "${endpoint.primaryApiKey.takeLast(8)}|${AiProviderConfig.LIVE_MODEL_ID}"
     }
 
     private fun buildSystemPrompt(memoryContext: String, recentHistory: String): String {
@@ -176,66 +129,27 @@ class NormalLiveWebSocketEngine(
             appendLine("LIVE SESSION RULES:")
             appendLine("1. Respond naturally and helpfully in clean Devanagari Hindi (or fluent English/Hinglish matching the user's language). Adapt response length freely to the user's need — keep casual chat natural, and provide COMPLETE, thorough, full-detail answers (entire schedules, complete lists, full explanations, step-by-step guides) whenever the user asks for details or complete information! Never artificially shorten or refuse details.")
             appendLine("2. Keep text clean without cluttered markdown symbols (*, **, #, backticks) so voice output sounds completely natural.")
-            appendLine("3. MANDATORY LIVE WEB & GOOGLE SEARCH TOOL (`${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}`): You have a real-time live web search tool `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)` connected directly to Live Google Search & Google News! Whenever the user asks about today's live matches/cricket/sports scores, exam timetables/datesheets, live news, today's weather, current prices, recent events, or ANY real-time/external fact (including follow-ups like 'tum btao' or 'poora btao'), ALWAYS call `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)` FIRST using a complete English query. NEVER tell the user to check another website without searching first!")
-            appendLine("4. LONG-TERM PERSONAL MEMORY: Whenever the user shares a lasting personal fact (name, exam/class, goal, city, school/college, preferences, or says remember this), emit a tag on a new line at the very end: [MEMORY_SAVE: Key=Value].")
+            appendLine("3. MANDATORY LIVE WEB & GOOGLE SEARCH TOOL (`${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}`): You have a real-time live web search tool `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)` connected directly to Live Google Search & Google News! Whenever the user asks about today's live matches/cricket/sports scores, exam timetables/datesheets, live news, today's weather, current prices, recent events, or ANY real-time/external fact, ALWAYS call `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)` FIRST using a complete English query.")
+            appendLine("4. LONG-TERM PERSONAL MEMORY TOOL (`save_memory(key, value)`): Whenever the user shares a lasting personal fact (name, exam/class, goal, city, school/college, preferences, or asks you to remember something), call `save_memory(key, value)` directly (you may also emit [MEMORY_SAVE: Key=Value] if needed).")
+            appendLine("5. PHONE UTILITIES TOOL (`phone_utility(action, minutes, label, direction)`): You have live phone utilities via `phone_utility`: use `get_time_date_battery_band` for current clock time/date/phone battery/Bluetooth band status, `set_study_timer` / `cancel_study_timer` for timers & alarms, `stop_alarm` to stop a ringing alarm, `trigger_sos` for emergency SOS alerts to saved contacts, `switch_translator` (`HI_TO_EN`, `EN_TO_HI`, `OFF`), and `start_lecture_recording` / `stop_lecture_recording` for lecture notes recording. Only call `phone_utility` when the user actually wants that device utility — NEVER misfire on general knowledge questions like 'what is battery chemistry' or 'what is time travel'!")
+            appendLine("6. PHONE & APP AUTOMATION TASKS (REDIRECT TO TASK MODE): You are Normal AI for free chat, questions, advice, study help, live web search, and phone utilities — you do NOT automate phone screens, open external apps, send WhatsApp/SMS messages, dial phone calls, or change device settings directly. Whenever the user asks you to perform a real mobile/app/call/UI task, politely tell them in their language (Hindi/Hinglish/English) to switch to Task Mode (the Task tab) so TapMind can execute that phone task for them. Answer everything else normally and completely!")
             if (memoryContext.isNotBlank()) {
                 appendLine("\nSAVED LONG-TERM PERSONAL MEMORIES:")
                 appendLine(memoryContext)
             }
             if (recentHistory.isNotBlank()) {
                 appendLine("\nRECENT NORMAL AI CONVERSATION CONTEXT:")
-                appendLine(recentHistory.take(900))
+                appendLine(recentHistory.take(4000))
             }
         }
-    }
-
-    private enum class ToolProbeMode {
-        FUNCTION_WEB_SEARCH,
-        BUILTIN_GOOGLE_SEARCH,
-        NONE
-    }
-
-    private fun buildLiveModel(
-        modelId: String,
-        modality: ResponseModality,
-        toolMode: ToolProbeMode,
-        systemPrompt: String
-    ): LiveGenerativeModel {
-        val toolsList = when (toolMode) {
-            ToolProbeMode.FUNCTION_WEB_SEARCH -> listOf(
-                Tool.functionDeclarations(listOf(TapMindLiveGoogleSearchEngine.buildWebSearchToolDeclaration()))
-            )
-            ToolProbeMode.BUILTIN_GOOGLE_SEARCH -> listOf(Tool.googleSearch())
-            ToolProbeMode.NONE -> null
-        }
-        return Firebase.ai(backend = GenerativeBackend.googleAI()).liveModel(
-            modelName = modelId,
-            generationConfig = liveGenerationConfig {
-                temperature = 0.45f
-                responseModality = modality
-                if (modality == ResponseModality.AUDIO) {
-                    outputAudioTranscription = AudioTranscriptionConfig()
-                }
-                contextWindowCompression = ContextWindowCompressionConfig(
-                    slidingWindow = SlidingWindow()
-                )
-            },
-            tools = toolsList,
-            systemInstruction = content("system") {
-                text(systemPrompt)
-            }
-        )
     }
 
     /**
-     * Opens ONE persistent Live WebSocket session strictly for the active provider root.
-     * When `forceLiveWebSocket = true` (user tapped Connect Live WS), auto-selects the highest
-     * available Live model for that root! When `forceLiveWebSocket = false` and user chose a
-     * standard non-live model (e.g. `gemini-2.5-flash`, `gemini-2.5-pro`, Groq), does NOT force WS.
+     * Opens the persistent `gemini-4-live` Bidirectional WebSocket tunnel for Normal Mode.
      */
     suspend fun connect(
         forceReconnect: Boolean = false,
-        forceLiveWebSocket: Boolean = false
+        @Suppress("UNUSED_PARAMETER") forceLiveWebSocket: Boolean = true
     ): NormalLiveConnectInfo = withContext(Dispatchers.IO) {
         sessionMutex.withLock {
             val endpoint = AiProviderConfigStore.resolveEndpoint()
@@ -252,168 +166,21 @@ class NormalLiveWebSocketEngine(
 
             closeInternal()
 
-            when (endpoint.mode) {
-                AiProviderMode.GROQ_LIVE_PIPE -> {
-                    val label = endpoint.selectedModel.ifBlank { "Groq Fast Pipe ⚡" }
-                    activeModelName = label
-                    activeProviderFingerprint = fingerprint
-                    return@withLock NormalLiveConnectInfo(
-                        connected = false,
-                        modelName = label,
-                        latencyMs = 0L,
-                        googleSearchEnabled = true,
-                        fallbackNote = if (endpoint.apiKeys.isNotEmpty()) {
-                            "Groq Fast HTTP/2 Pipe active (no WebSocket required)"
-                        } else {
-                            TapMindDirectAiFallback.missingSetupGuidanceHindi()
-                        }
-                    )
-                }
-
-                AiProviderMode.GEMINI_LIVE_WEBSOCKET -> {
-                    if (endpoint.apiKeys.isEmpty()) {
-                        return@withLock NormalLiveConnectInfo(
-                            connected = false,
-                            modelName = "Gemini Key Missing",
-                            latencyMs = 0L,
-                            googleSearchEnabled = true,
-                            fallbackNote = TapMindDirectAiFallback.missingSetupGuidanceHindi()
-                        )
-                    }
-                    val wantLiveWs = forceLiveWebSocket || endpoint.useGeminiLiveWebSocket
-                    if (!wantLiveWs) {
-                        val stdModel = endpoint.selectedModel.ifBlank { "Gemini Direct API" }
-                        activeModelName = stdModel
-                        activeProviderFingerprint = fingerprint
-                        return@withLock NormalLiveConnectInfo(
-                            connected = false,
-                            modelName = stdModel,
-                            latencyMs = 0L,
-                            googleSearchEnabled = true,
-                            fallbackNote = "Standard Gemini model ($stdModel) active via fast HTTPS"
-                        )
-                    }
-                    return@withLock connectDirectGeminiKeyBidiWsLocked(endpoint, fingerprint)
-                }
-
-                AiProviderMode.FIREBASE_FREE -> {
-                    if (!TapMindDirectAiFallback.isFirebaseReady()) {
-                        return@withLock NormalLiveConnectInfo(
-                            connected = false,
-                            modelName = "Firebase Offline",
-                            latencyMs = 0L,
-                            googleSearchEnabled = true,
-                            fallbackNote = TapMindDirectAiFallback.missingSetupGuidanceHindi()
-                        )
-                    }
-                    val wantLiveWs = forceLiveWebSocket || endpoint.useGeminiLiveWebSocket
-                    if (!wantLiveWs) {
-                        val stdModel = endpoint.selectedModel.ifBlank { "Firebase Gemini" }
-                        activeModelName = stdModel
-                        activeProviderFingerprint = fingerprint
-                        return@withLock NormalLiveConnectInfo(
-                            connected = false,
-                            modelName = stdModel,
-                            latencyMs = 0L,
-                            googleSearchEnabled = true,
-                            fallbackNote = "Standard Firebase model ($stdModel) active"
-                        )
-                    }
-                    return@withLock connectFirebaseLiveWsLocked(endpoint, fingerprint)
-                }
+            if (endpoint.apiKeys.isEmpty()) {
+                return@withLock NormalLiveConnectInfo(
+                    connected = false,
+                    modelName = AiProviderConfig.LIVE_MODEL_ID,
+                    latencyMs = 0L,
+                    googleSearchEnabled = true,
+                    fallbackNote = TapMindDirectAiFallback.missingSetupGuidanceHindi()
+                )
             }
+
+            return@withLock connectDirectGemini4LiveWsLocked(endpoint, fingerprint)
         }
     }
 
-    private suspend fun connectFirebaseLiveWsLocked(
-        endpoint: ResolvedProviderEndpoint,
-        fingerprint: String
-    ): NormalLiveConnectInfo {
-        val memoryContext = runCatching { chatRepository.getFormattedPersonalMemories(30) }.getOrDefault("")
-        val recentHistory = runCatching { chatRepository.getRecentNormalConversationForAi(8) }.getOrDefault("")
-        val systemPrompt = buildSystemPrompt(memoryContext, recentHistory)
-
-        val candidates = buildList {
-            val chosen = endpoint.selectedModel.trim()
-            if (chosen.isNotBlank() && GeminiDirectKeyLiveEngine.isBidiOnlyModel(chosen)) {
-                add(chosen)
-            }
-            addAll(LIVE_CANDIDATE_MODELS)
-        }.distinct()
-
-        val errors = mutableListOf<String>()
-        for (candidateModel in candidates) {
-            val probes = listOf(
-                Triple(ResponseModality.TEXT, ToolProbeMode.FUNCTION_WEB_SEARCH, "TEXT+WebSearchLive"),
-                Triple(ResponseModality.AUDIO, ToolProbeMode.FUNCTION_WEB_SEARCH, "AUDIO+WebSearchLive"),
-                Triple(ResponseModality.TEXT, ToolProbeMode.BUILTIN_GOOGLE_SEARCH, "TEXT+BuiltinSearch"),
-                Triple(ResponseModality.AUDIO, ToolProbeMode.BUILTIN_GOOGLE_SEARCH, "AUDIO+BuiltinSearch"),
-                Triple(ResponseModality.TEXT, ToolProbeMode.NONE, "TEXT"),
-                Triple(ResponseModality.AUDIO, ToolProbeMode.NONE, "AUDIO")
-            )
-            for ((modality, toolMode, probeLabel) in probes) {
-                val startMs = System.currentTimeMillis()
-                try {
-                    val model = buildLiveModel(candidateModel, modality, toolMode, systemPrompt)
-                    val session = model.connect()
-                    val setupDeferred = CompletableDeferred<Boolean>()
-                    setupCompleteDeferred = setupDeferred
-                    liveSession = session
-                    activeModelName = candidateModel
-                    activeProviderFingerprint = fingerprint
-                    activeGoogleSearchEnabled = true
-                    goAwayPending = false
-                    startReceiveLoop(session)
-
-                    val ready = runCatching {
-                        withTimeout(450L) { setupDeferred.await() }
-                    }.getOrDefault(!session.isClosed())
-
-                    if (ready && !session.isClosed()) {
-                        val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                        lastConnectLatencyMs = latency
-                        isConnectedFlag = true
-                        Log.i(TAG, "Firebase Normal Live WS connected: $candidateModel ($probeLabel) in ${latency}ms")
-                        return NormalLiveConnectInfo(
-                            connected = true,
-                            modelName = candidateModel,
-                            latencyMs = latency,
-                            googleSearchEnabled = true
-                        )
-                    } else {
-                        errors.add("$candidateModel[$probeLabel]: handshake closed")
-                        closeInternal()
-                    }
-                } catch (e: CancellationException) {
-                    closeInternal()
-                    throw e
-                } catch (e: Throwable) {
-                    val msg = e.message.orEmpty().take(100)
-                    errors.add("$candidateModel[$probeLabel]: $msg")
-                    Log.w(TAG, "Firebase Normal Live WS probe failed ($candidateModel/$probeLabel): $msg")
-                    closeInternal()
-                    if (msg.contains("not found", ignoreCase = true) || msg.contains("404")) {
-                        break
-                    }
-                }
-            }
-        }
-
-        Log.w(TAG, "Firebase Live WS unavailable, using Firebase AI stream: ${errors.takeLast(3)}")
-        return NormalLiveConnectInfo(
-            connected = false,
-            modelName = endpoint.selectedModel.ifBlank { "Firebase AI Stream" },
-            latencyMs = 0L,
-            googleSearchEnabled = true,
-            fallbackNote = errors.lastOrNull().orEmpty().take(120)
-        )
-    }
-
-    /**
-     * Opens ONE real OkHttp Bidirectional WebSocket (`BidiGenerateContent`) using the user's own
-     * Google AI Studio Gemini API Key (`AIza...`) for Live/Native-Audio models!
-     */
-    private suspend fun connectDirectGeminiKeyBidiWsLocked(
+    private suspend fun connectDirectGemini4LiveWsLocked(
         endpoint: ResolvedProviderEndpoint,
         fingerprint: String
     ): NormalLiveConnectInfo {
@@ -421,110 +188,83 @@ class NormalLiveWebSocketEngine(
         val orderedKeys = buildList {
             add(endpoint.apiKeys[activeIdx])
             endpoint.apiKeys.forEachIndexed { idx, k -> if (idx != activeIdx) add(k) }
-        }.filter { GeminiDirectKeyLiveEngine.supportsGenerativeLanguageBidi(it) }
-
-        if (orderedKeys.isEmpty()) {
-            val stdLabel = endpoint.selectedModel.ifBlank { "Vertex Express Gemini" }
-            activeModelName = stdLabel
-            activeProviderFingerprint = fingerprint
-            return NormalLiveConnectInfo(
-                connected = false,
-                modelName = stdLabel,
-                latencyMs = 0L,
-                googleSearchEnabled = true,
-                fallbackNote = "Express API key uses fast direct HTTPS ($stdLabel)"
-            )
         }
-
-        val discovered = runCatching {
-            GeminiDirectKeyLiveEngine.fetchLiveGeminiModels(
-                apiKeys = endpoint.apiKeys,
-                selectedKeyIndex = activeIdx,
-                forceRefresh = false
-            ).models
-        }.getOrDefault(emptyList())
-
-        val candidates = buildList {
-            val chosen = endpoint.selectedModel.trim()
-            if (chosen.isNotBlank() && GeminiDirectKeyLiveEngine.isBidiOnlyModel(chosen)) {
-                add(chosen)
-            }
-            GeminiDirectKeyLiveEngine.findHighestLiveModel(discovered)?.let { add(it) }
-            discovered.filter { GeminiDirectKeyLiveEngine.isBidiOnlyModel(it) }.forEach { add(it) }
-            addAll(DIRECT_LIVE_CANDIDATE_MODELS)
-        }.distinct()
 
         val memoryContext = runCatching { chatRepository.getFormattedPersonalMemories(30) }.getOrDefault("")
         val recentHistory = runCatching { chatRepository.getRecentNormalConversationForAi(8) }.getOrDefault("")
         val systemPrompt = buildSystemPrompt(memoryContext, recentHistory)
 
+        val modelId = AiProviderConfig.LIVE_MODEL_ID
+        val modalities = listOf("AUDIO", "TEXT")
         val errors = mutableListOf<String>()
+
         for (apiKey in orderedKeys) {
-            for (candidateModel in candidates) {
-                val modalitiesToTry = if (candidateModel.contains("native-audio", ignoreCase = true)) {
-                    listOf("AUDIO", "TEXT")
-                } else {
-                    listOf("TEXT", "AUDIO")
-                }
-                for (modality in modalitiesToTry) {
-                    val startMs = System.currentTimeMillis()
-                    try {
-                        val ok = openSingleDirectBidiSocketLocked(
-                            apiKey = apiKey,
-                            modelId = candidateModel,
-                            modality = modality,
-                            systemPrompt = systemPrompt
-                        )
-                        if (ok) {
-                            val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                            lastConnectLatencyMs = latency
-                            activeModelName = candidateModel
-                            activeProviderFingerprint = fingerprint
-                            activeGoogleSearchEnabled = true
-                            isConnectedFlag = true
-                            goAwayPending = false
-                            Log.i(TAG, "Direct Gemini Key Live WS CONNECTED: $candidateModel ($modality) in ${latency}ms")
-                            return NormalLiveConnectInfo(
-                                connected = true,
-                                modelName = candidateModel,
-                                latencyMs = latency,
-                                googleSearchEnabled = true
+            val wsUrls = TapMindDirectAiFallback.buildBidiWebSocketUrls(apiKey)
+            for (wsUrl in wsUrls) {
+                for (modality in modalities) {
+                    for (includeCompression in listOf(true, false)) {
+                        val startMs = System.currentTimeMillis()
+                        try {
+                            val ok = openSingleDirectBidiSocketLocked(
+                                apiKey = apiKey,
+                                wsUrl = wsUrl,
+                                modelId = modelId,
+                                modality = modality,
+                                includeCompression = includeCompression,
+                                systemPrompt = systemPrompt
                             )
-                        }
-                    } catch (ce: CancellationException) {
-                        closeInternal()
-                        throw ce
-                    } catch (t: Throwable) {
-                        val msg = t.message.orEmpty().take(100)
-                        errors.add("$candidateModel[$modality]: $msg")
-                        Log.w(TAG, "Direct Gemini Live WS probe failed ($candidateModel/$modality): $msg")
-                        closeInternal()
-                        if (msg.contains("not found", ignoreCase = true) || msg.contains("404")) {
-                            break
+                            if (ok) {
+                                val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                                lastConnectLatencyMs = latency
+                                activeModelName = modelId
+                                activeProviderFingerprint = fingerprint
+                                activeGoogleSearchEnabled = true
+                                isConnectedFlag = true
+                                goAwayPending = false
+                                Log.i(TAG, "Normal Mode $modelId Live WS CONNECTED ($modality, comp=$includeCompression) in ${latency}ms")
+                                return NormalLiveConnectInfo(
+                                    connected = true,
+                                    modelName = modelId,
+                                    latencyMs = latency,
+                                    googleSearchEnabled = true
+                                )
+                            }
+                        } catch (ce: CancellationException) {
+                            closeInternal()
+                            throw ce
+                        } catch (t: Throwable) {
+                            val msg = t.message.orEmpty().take(120)
+                            errors.add("$modelId[$modality]: $msg")
+                            Log.w(TAG, "Normal Mode $modelId Live WS probe failed ($modality/comp=$includeCompression): $msg")
+                            closeInternal()
+                            if (msg.contains("401") || msg.contains("api key not valid", ignoreCase = true)) {
+                                break
+                            }
                         }
                     }
                 }
             }
         }
 
-        val fallbackLabel = endpoint.selectedModel.ifBlank {
-            discovered.firstOrNull { !GeminiDirectKeyLiveEngine.isBidiOnlyModel(it) } ?: "Gemini Direct API"
-        }
-        activeModelName = fallbackLabel
+        activeModelName = modelId
         activeProviderFingerprint = fingerprint
         return NormalLiveConnectInfo(
             connected = false,
-            modelName = fallbackLabel,
+            modelName = modelId,
             latencyMs = 0L,
             googleSearchEnabled = true,
-            fallbackNote = errors.lastOrNull().orEmpty().take(120)
+            fallbackNote = errors.lastOrNull().orEmpty().ifBlank {
+                "Gemini 4 Live WebSocket connect nahi ho paya — Settings mein Gemini API key check karein."
+            }
         )
     }
 
     private suspend fun openSingleDirectBidiSocketLocked(
         apiKey: String,
+        wsUrl: String,
         modelId: String,
         modality: String,
+        includeCompression: Boolean,
         systemPrompt: String
     ): Boolean {
         closeInternal()
@@ -533,8 +273,10 @@ class NormalLiveWebSocketEngine(
         directBidiCloseError = null
         directBidiChannel = channel
 
-        val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
-        val request = Request.Builder().url(url).build()
+        val request = Request.Builder()
+            .url(wsUrl)
+            .header("x-goog-api-key", apiKey)
+            .build()
 
         val ws = directWsClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -545,12 +287,13 @@ class NormalLiveWebSocketEngine(
                 channel.trySend(text)
             }
 
-            override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 channel.trySend(bytes.utf8())
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                val err = IOException("Bidi WS failure: ${t.message ?: response?.message ?: "closed"}", t)
+                val code = response?.code ?: 0
+                val err = IOException("Bidi WS failure${if (code > 0) " ($code)" else ""}: ${t.message ?: response?.message ?: "closed"}", t)
                 directBidiCloseError = err
                 if (!openDeferred.isCompleted) openDeferred.completeExceptionally(err)
                 channel.close(err)
@@ -588,6 +331,18 @@ class NormalLiveWebSocketEngine(
                     )
                     if (modality == "AUDIO") {
                         put("outputAudioTranscription", buildJsonObject {})
+                    }
+                    if (includeCompression) {
+                        put(
+                            "contextWindowCompression",
+                            buildJsonObject {
+                                put("triggerTokens", 104_857)
+                                put(
+                                    "slidingWindow",
+                                    buildJsonObject { put("targetTokens", 52_428) }
+                                )
+                            }
+                        )
                     }
                     put(
                         "systemInstruction",
@@ -634,6 +389,80 @@ class NormalLiveWebSocketEngine(
                                                     )
                                                 }
                                             )
+                                            add(
+                                                buildJsonObject {
+                                                    put("name", "phone_utility")
+                                                    put(
+                                                        "description",
+                                                        "Run phone/band utilities: get_time_date_battery_band, set_study_timer, cancel_study_timer, stop_alarm, trigger_sos, switch_translator, start_lecture_recording, stop_lecture_recording."
+                                                    )
+                                                    put(
+                                                        "parameters",
+                                                        buildJsonObject {
+                                                            put("type", "OBJECT")
+                                                            put(
+                                                                "properties",
+                                                                buildJsonObject {
+                                                                    put(
+                                                                        "action",
+                                                                        buildJsonObject {
+                                                                            put("type", "STRING")
+                                                                            put(
+                                                                                "enum",
+                                                                                buildJsonArray {
+                                                                                    listOf(
+                                                                                        "get_time_date_battery_band",
+                                                                                        "set_study_timer",
+                                                                                        "cancel_study_timer",
+                                                                                        "stop_alarm",
+                                                                                        "trigger_sos",
+                                                                                        "switch_translator",
+                                                                                        "start_lecture_recording",
+                                                                                        "stop_lecture_recording"
+                                                                                    ).forEach { add(JsonPrimitive(it)) }
+                                                                                }
+                                                                            )
+                                                                        }
+                                                                    )
+                                                                    put("minutes", buildJsonObject { put("type", "INTEGER") })
+                                                                    put("label", buildJsonObject { put("type", "STRING") })
+                                                                    put("direction", buildJsonObject { put("type", "STRING") })
+                                                                }
+                                                            )
+                                                            put("required", buildJsonArray { add(JsonPrimitive("action")) })
+                                                        }
+                                                    )
+                                                }
+                                            )
+                                            add(
+                                                buildJsonObject {
+                                                    put("name", "save_memory")
+                                                    put(
+                                                        "description",
+                                                        "Save a lasting personal user fact (name, exam, goal, city, preference) to long-term memory."
+                                                    )
+                                                    put(
+                                                        "parameters",
+                                                        buildJsonObject {
+                                                            put("type", "OBJECT")
+                                                            put(
+                                                                "properties",
+                                                                buildJsonObject {
+                                                                    put("key", buildJsonObject { put("type", "STRING") })
+                                                                    put("value", buildJsonObject { put("type", "STRING") })
+                                                                }
+                                                            )
+                                                            put(
+                                                                "required",
+                                                                buildJsonArray {
+                                                                    add(JsonPrimitive("key"))
+                                                                    add(JsonPrimitive("value"))
+                                                                }
+                                                            )
+                                                        }
+                                                    )
+                                                }
+                                            )
                                         }
                                     )
                                 }
@@ -648,23 +477,26 @@ class NormalLiveWebSocketEngine(
             throw IOException("Failed sending Bidi setup frame")
         }
 
-        // Wait for setupComplete frame
-        val setupOk = withTimeout(6_000L) {
-            val raw = channel.receiveCatching()
-            if (raw.isClosed) {
-                throw raw.exceptionOrNull() ?: directBidiCloseError ?: IOException("Bidi setup rejected")
+        val setupOk = withTimeout(8_000L) {
+            while (true) {
+                val raw = channel.receiveCatching()
+                if (raw.isClosed) {
+                    throw raw.exceptionOrNull() ?: directBidiCloseError ?: IOException("Bidi setup rejected")
+                }
+                val msg = raw.getOrNull().orEmpty()
+                if (msg.contains("setupComplete", ignoreCase = true)) {
+                    return@withTimeout true
+                }
             }
-            val msg = raw.getOrNull().orEmpty()
-            msg.contains("setupComplete", ignoreCase = true)
+            @Suppress("UNREACHABLE_CODE")
+            false
         }
         return setupOk && directBidiCloseError == null
     }
 
     /**
-     * Sends a user turn through the active Normal Mode tunnel:
-     * - If Firebase Live WS or Direct Gemini Key Live WS is connected for the active provider, streams over that single WS!
-     * - If the active provider/model is a standard non-live model (e.g. `gemini-2.5-flash`, `gemini-2.5-pro`, Groq),
-     *   routes straight to `fallbackNormalEngine.respondToUser(...)` WITHOUT forcing WebSocket!
+     * Sends a user turn strictly through Normal Mode's persistent `gemini-4-live` WebSocket tunnel.
+     * Auto-pairs immediately on the first message and auto-reconnects transparently if needed!
      */
     suspend fun sendTurnAndAwaitReply(
         userMessage: String,
@@ -679,130 +511,106 @@ class NormalLiveWebSocketEngine(
             )
         }
 
-        if (translatorDirection != TranslatorDirection.OFF) {
-            return@withContext fallbackNormalEngine.respondToUser(cleanInput, translatorDirection)
+        val effectivePrompt = when (translatorDirection) {
+            TranslatorDirection.HI_TO_EN ->
+                "TRANSLATE STRICTLY TO NATURAL ENGLISH (output ONLY the English translation with zero extra notes):\n$cleanInput"
+            TranslatorDirection.EN_TO_HI ->
+                "TRANSLATE STRICTLY TO NATURAL DEVANAGARI HINDI (output ONLY the Hindi translation with zero extra notes):\n$cleanInput"
+            TranslatorDirection.OFF -> cleanInput
         }
 
         turnMutex.withLock {
             val endpoint = AiProviderConfigStore.resolveEndpoint()
+            if (endpoint.apiKeys.isEmpty()) {
+                throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
+            }
             val fingerprint = computeEndpointFingerprint(endpoint)
 
-            // If user changed provider/key/model in Settings, close the old provider's WS cleanly!
             if (isConnected && activeProviderFingerprint != fingerprint) {
                 sessionMutex.withLock { closeInternal() }
             }
 
-            // SMART NON-FORCED WS RULE:
-            // Only auto-connect WebSocket if the active endpoint actually uses a Live WS model.
-            // If user picked a standard model (e.g. gemini-2.5-flash / gemini-2.5-pro / Groq) and did NOT
-            // open a Live WS session, go straight to fast HTTPS without wasting time on WebSocket!
-            if (!isConnected) {
-                if (!endpoint.useGeminiLiveWebSocket) {
-                    return@withContext fallbackNormalEngine.respondToUser(cleanInput, translatorDirection)
-                }
-                val info = connect(forceReconnect = false, forceLiveWebSocket = false)
+            if (!isConnected || goAwayPending) {
+                val info = connect(forceReconnect = goAwayPending, forceLiveWebSocket = true)
                 if (!info.connected) {
-                    return@withContext fallbackNormalEngine.respondToUser(cleanInput, translatorDirection)
-                }
-            } else if (goAwayPending) {
-                val info = connect(forceReconnect = true, forceLiveWebSocket = true)
-                if (!info.connected) {
-                    return@withContext fallbackNormalEngine.respondToUser(cleanInput, translatorDirection)
+                    throw IllegalStateException(
+                        info.fallbackNote.ifBlank { TapMindDirectAiFallback.missingSetupGuidanceHindi() }
+                    )
                 }
             }
 
-            if (isDirectBidiAlive) {
-                return@withContext sendTurnViaDirectBidiWsLocked(cleanInput, translatorDirection, onPartialText)
-            }
-
-            val session = liveSession
-            if (session == null || session.isClosed()) {
-                return@withContext fallbackNormalEngine.respondToUser(cleanInput, translatorDirection)
-            }
-
-            try {
-                synchronized(activeTurnBuffer) {
-                    activeTurnBuffer.setLength(0)
+            var lastErr: Throwable? = null
+            for (attempt in 1..2) {
+                try {
+                    return@withContext sendTurnViaDirectBidiWsLocked(
+                        rawUserInput = cleanInput,
+                        wirePrompt = effectivePrompt,
+                        translatorDirection = translatorDirection,
+                        onPartialText = onPartialText
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    lastErr = t
+                    Log.w(TAG, "Normal Mode ${AiProviderConfig.LIVE_MODEL_ID} WS turn attempt $attempt failed (${t.message}); re-pairing tunnel...")
+                    val info = connect(forceReconnect = true, forceLiveWebSocket = true)
+                    if (!info.connected) break
                 }
-                activeTurnUsedGoogleSearch = false
-                activeTurnSearchSucceeded = false
-                val deferred = CompletableDeferred<String>()
-                activeTurnDeferred = deferred
-                activeTurnPartialCallback = onPartialText
-
-                session.send(
-                    content = content("user") { text(cleanInput) },
-                    turnComplete = true
-                )
-
-                var rawReply = withTimeout(45_000L) { deferred.await() }.trim()
-                activeTurnDeferred = null
-                activeTurnPartialCallback = null
-                onLiveSearchStatus?.invoke("")
-
-                if (rawReply.isBlank()) {
-                    return@withContext fallbackNormalEngine.respondToUser(cleanInput, translatorDirection)
-                }
-
-                return@withContext finalizeLiveWsReply(cleanInput, rawReply, onPartialText)
-            } catch (e: CancellationException) {
-                activeTurnDeferred = null
-                activeTurnPartialCallback = null
-                onLiveSearchStatus?.invoke("")
-                throw e
-            } catch (e: Throwable) {
-                Log.w(TAG, "Firebase Live WS turn error (${e.message}), falling back smoothly")
-                activeTurnDeferred = null
-                activeTurnPartialCallback = null
-                onLiveSearchStatus?.invoke("")
-                if (liveSession?.isClosed() == true) {
-                    isConnectedFlag = false
-                }
-                return@withContext fallbackNormalEngine.respondToUser(cleanInput, translatorDirection)
             }
+            throw IllegalStateException(
+                "Gemini 4 Live WebSocket error: ${lastErr?.message ?: "Connection failed"}",
+                lastErr
+            )
         }
     }
 
     private suspend fun sendTurnViaDirectBidiWsLocked(
-        cleanInput: String,
+        rawUserInput: String,
+        wirePrompt: String,
         translatorDirection: TranslatorDirection,
         onPartialText: (String) -> Unit
     ): NormalAiTurnResult {
-        val ws = directBidiWs
-        val channel = directBidiChannel
-        if (ws == null || channel == null || directBidiCloseError != null) {
+        val ws = directBidiWs ?: throw IOException("Normal Bidi WS not connected")
+        val channel = directBidiChannel ?: throw IOException("Normal Bidi WS channel missing")
+        if (directBidiCloseError != null) {
             isConnectedFlag = false
-            return fallbackNormalEngine.respondToUser(cleanInput, translatorDirection)
+            throw directBidiCloseError!!
         }
-        return try {
-            activeTurnUsedGoogleSearch = false
-            activeTurnSearchSucceeded = false
-            val turnBuffer = StringBuilder()
 
-            val userMsgJson = buildJsonObject {
-                put(
-                    "clientContent",
-                    buildJsonObject {
-                        put(
-                            "turns",
-                            buildJsonArray {
-                                add(
-                                    buildJsonObject {
-                                        put("role", "user")
-                                        put("parts", buildJsonArray { add(buildJsonObject { put("text", cleanInput) }) })
-                                    }
-                                )
-                            }
-                        )
-                        put("turnComplete", true)
-                    }
-                )
-            }
-            if (!ws.send(userMsgJson.toString())) {
-                throw IOException("Direct Bidi WS send failed")
-            }
+        // Drain any stale idle frames before sending the new turn
+        while (channel.tryReceive().isSuccess) {
+            // discard stale heartbeat/idle frames
+        }
 
-            val rawReply = withTimeout(45_000L) {
+        activeTurnUsedGoogleSearch = false
+        activeTurnSearchSucceeded = false
+        val turnBuffer = StringBuilder()
+
+        val userMsgJson = buildJsonObject {
+            put(
+                "clientContent",
+                buildJsonObject {
+                    put(
+                        "turns",
+                        buildJsonArray {
+                            add(
+                                buildJsonObject {
+                                    put("role", "user")
+                                    put("parts", buildJsonArray { add(buildJsonObject { put("text", wirePrompt) }) })
+                                }
+                            )
+                        }
+                    )
+                    put("turnComplete", true)
+                }
+            )
+        }
+        if (!ws.send(userMsgJson.toString())) {
+            throw IOException("Direct Bidi WS send failed")
+        }
+
+        val rawReply = try {
+            withTimeout(45_000L) {
                 while (true) {
                     val recv = channel.receiveCatching()
                     if (recv.isClosed) {
@@ -818,7 +626,6 @@ class NormalLiveWebSocketEngine(
                         goAwayPending = true
                     }
 
-                    // Handle real-time `web_search_live` tool calls over Direct Gemini Key Bidi WS!
                     val toolCallObj = root["toolCall"]?.jsonObject
                     val functionCalls = toolCallObj?.get("functionCalls")?.jsonArray
                     if (!functionCalls.isNullOrEmpty()) {
@@ -832,7 +639,7 @@ class NormalLiveWebSocketEngine(
                                     callName == "google_search"
                                 ) {
                                     val query = argsObj?.get("query")?.jsonPrimitive?.contentOrNull.orEmpty().trim()
-                                        .ifBlank { cleanInput }
+                                        .ifBlank { rawUserInput }
                                     activeTurnUsedGoogleSearch = true
                                     onLiveSearchStatus?.invoke("🌐 Live Google Search: $query...")
                                     runCatching { onPartialText("🌐 Google Search कर रहा हूँ: \"$query\"...") }
@@ -849,6 +656,49 @@ class NormalLiveWebSocketEngine(
                                                     put("status", if (searchRes.succeeded) "ok" else "error")
                                                     put("query", query)
                                                     put("results", searchRes.toToolPayloadText())
+                                                }
+                                            )
+                                        }
+                                    )
+                                } else if (callName == "phone_utility") {
+                                    val utilAction = argsObj?.get("action")?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                                    val minutesArg = argsObj?.get("minutes")?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()?.toInt()
+                                    val labelArg = argsObj?.get("label")?.jsonPrimitive?.contentOrNull?.trim()
+                                    val dirArg = argsObj?.get("direction")?.jsonPrimitive?.contentOrNull?.trim()
+                                    val utilOutcome = runCatching {
+                                        onPhoneUtilityCall?.invoke(utilAction, minutesArg, labelArg, dirArg)
+                                            ?: "Utility handler unavailable"
+                                    }.getOrElse { "Error: ${it.message}" }
+                                    add(
+                                        buildJsonObject {
+                                            if (callId.isNotBlank()) put("id", callId)
+                                            put("name", callName)
+                                            put(
+                                                "response",
+                                                buildJsonObject {
+                                                    put("status", "ok")
+                                                    put("action", utilAction)
+                                                    put("result", utilOutcome)
+                                                }
+                                            )
+                                        }
+                                    )
+                                } else if (callName == "save_memory") {
+                                    val memKey = argsObj?.get("key")?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                                    val memVal = argsObj?.get("value")?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                                    if (memKey.isNotBlank() && memVal.isNotBlank()) {
+                                        runCatching { onSaveMemoryCall?.invoke(memKey, memVal) }
+                                    }
+                                    add(
+                                        buildJsonObject {
+                                            if (callId.isNotBlank()) put("id", callId)
+                                            put("name", callName)
+                                            put(
+                                                "response",
+                                                buildJsonObject {
+                                                    put("status", "saved")
+                                                    put("key", memKey)
+                                                    put("value", memVal)
                                                 }
                                             )
                                         }
@@ -909,22 +759,26 @@ class NormalLiveWebSocketEngine(
                 @Suppress("UNREACHABLE_CODE")
                 ""
             }
-
+        } finally {
             onLiveSearchStatus?.invoke("")
-            if (rawReply.isBlank()) {
-                fallbackNormalEngine.respondToUser(cleanInput, translatorDirection)
-            } else {
-                finalizeLiveWsReply(cleanInput, rawReply, onPartialText)
-            }
-        } catch (ce: CancellationException) {
-            onLiveSearchStatus?.invoke("")
-            throw ce
-        } catch (t: Throwable) {
-            Log.w(TAG, "Direct Gemini Key Live WS turn error (${t.message}), falling back to Direct Gemini REST")
-            onLiveSearchStatus?.invoke("")
-            isConnectedFlag = false
-            fallbackNormalEngine.respondToUser(cleanInput, translatorDirection)
         }
+
+        if (rawReply.isBlank()) {
+            throw IOException("Empty response from ${AiProviderConfig.LIVE_MODEL_ID} WebSocket")
+        }
+
+        if (translatorDirection != TranslatorDirection.OFF) {
+            val cleanTranslation = rawReply.trim()
+            val spokenLang = if (translatorDirection == TranslatorDirection.HI_TO_EN) "en-IN" else "hi-IN"
+            return NormalAiTurnResult(
+                displayText = "🌐 ${translatorDirection.label}\n$cleanTranslation",
+                spokenText = cleanTranslation,
+                spokenLanguageTag = spokenLang,
+                modelUsed = "⚡ ${AiProviderConfig.LIVE_MODEL_ID} WS • Translator"
+            )
+        }
+
+        return finalizeLiveWsReply(rawUserInput, rawReply, onPartialText)
     }
 
     private suspend fun finalizeLiveWsReply(
@@ -984,160 +838,15 @@ class NormalLiveWebSocketEngine(
             spokenText = finalReply,
             spokenLanguageTag = spokenLang,
             savedMemories = extractedMemories,
-            modelUsed = "⚡ Live WS ($activeModelName$searchTag)",
+            modelUsed = "⚡ ${AiProviderConfig.LIVE_MODEL_ID} WS ($searchTag)",
             usedLiveSearch = activeTurnSearchSucceeded
         )
-    }
-
-    private fun startReceiveLoop(session: LiveSession) {
-        receiverJob?.cancel()
-        if (!engineScope.coroutineContext[Job]!!.isActive) {
-            engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        }
-        receiverJob = engineScope.launch {
-            try {
-                session.receive()
-                    .catch { err ->
-                        Log.w(TAG, "Normal Live WS receive stream error: ${err.message}")
-                        handleDisconnect(err)
-                    }
-                    .collect { message ->
-                        handleServerMessage(session, message)
-                    }
-                handleDisconnect(IOException("Live WebSocket stream ended"))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                handleDisconnect(e)
-            }
-        }
-    }
-
-    private fun handleServerMessage(session: LiveSession, message: LiveServerMessage) {
-        when (message) {
-            is LiveServerSetupComplete -> {
-                setupCompleteDeferred?.complete(true)
-            }
-            is LiveServerGoAway -> {
-                Log.w(TAG, "Normal Live WS GoAway received (${message.timeLeft}); will auto-reconnect next turn.")
-                goAwayPending = true
-            }
-            is LiveServerToolCall -> {
-                setupCompleteDeferred?.complete(true)
-                val calls = message.functionCalls
-                if (calls.isNotEmpty()) {
-                    engineScope.launch {
-                        val responses = mutableListOf<FunctionResponsePart>()
-                        for (call in calls) {
-                            if (call.name == TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH ||
-                                call.name == "google_search"
-                            ) {
-                                val query = call.args["query"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
-                                activeTurnUsedGoogleSearch = true
-                                val displayQuery = query.ifBlank { "Live Web" }
-                                Log.i(TAG, "Normal Live WS invoked ${call.name}('$displayQuery')")
-                                onLiveSearchStatus?.invoke("🌐 Live Google Search: $displayQuery...")
-                                runCatching {
-                                    activeTurnPartialCallback?.invoke("🌐 Google Search कर रहा हूँ: \"$displayQuery\"...")
-                                }
-                                val searchResult = TapMindLiveGoogleSearchEngine.searchLiveGoogle(displayQuery)
-                                activeTurnSearchSucceeded = searchResult.succeeded && searchResult.groundedViaWeb
-                                onLiveSearchStatus?.invoke("")
-                                responses.add(
-                                    FunctionResponsePart(
-                                        name = call.name,
-                                        response = JsonObject(
-                                            mapOf(
-                                                "status" to JsonPrimitive(if (searchResult.succeeded) "ok" else "error"),
-                                                "query" to JsonPrimitive(displayQuery),
-                                                "results" to JsonPrimitive(searchResult.toToolPayloadText())
-                                            )
-                                        ),
-                                        id = call.id
-                                    )
-                                )
-                            } else {
-                                responses.add(
-                                    FunctionResponsePart(
-                                        name = call.name,
-                                        response = JsonObject(mapOf("status" to JsonPrimitive("unsupported_tool"))),
-                                        id = call.id
-                                    )
-                                )
-                            }
-                        }
-                        if (responses.isNotEmpty() && !session.isClosed()) {
-                            synchronized(activeTurnBuffer) {
-                                activeTurnBuffer.setLength(0)
-                            }
-                            runCatching {
-                                session.sendFunctionResponse(responses)
-                            }.onFailure { err ->
-                                Log.w(TAG, "Failed sending web_search_live FunctionResponse: ${err.message}")
-                            }
-                        }
-                    }
-                }
-            }
-            is LiveServerToolCallCancellation -> {
-                onLiveSearchStatus?.invoke("")
-            }
-            is LiveServerContent -> {
-                setupCompleteDeferred?.complete(true)
-                val chunkText = buildString {
-                    val transcription = message.outputTranscription?.text.orEmpty()
-                    if (transcription.isNotEmpty()) {
-                        append(transcription)
-                    } else {
-                        message.content?.parts?.forEach { part ->
-                            if (part is TextPart && part.text.isNotEmpty()) {
-                                append(part.text)
-                            }
-                        }
-                    }
-                }
-                if (chunkText.isNotEmpty()) {
-                    val currentSnapshot = synchronized(activeTurnBuffer) {
-                        activeTurnBuffer.append(chunkText)
-                        activeTurnBuffer.toString()
-                    }
-                    runCatching {
-                        val preview = TapMindNormalAiEngine.extractAndStripMemoryDirectives(currentSnapshot).first
-                        activeTurnPartialCallback?.invoke(preview)
-                    }
-                }
-                if (message.turnComplete) {
-                    val completedText = synchronized(activeTurnBuffer) {
-                        activeTurnBuffer.toString().trim()
-                    }
-                    if (completedText.isNotBlank()) {
-                        activeTurnDeferred?.complete(completedText)
-                    }
-                }
-            }
-            else -> Unit
-        }
-    }
-
-    private fun handleDisconnect(cause: Throwable) {
-        isConnectedFlag = false
-        setupCompleteDeferred?.complete(false)
-        onLiveSearchStatus?.invoke("")
-        val partial = synchronized(activeTurnBuffer) { activeTurnBuffer.toString().trim() }
-        val deferred = activeTurnDeferred
-        if (deferred != null && !deferred.isCompleted) {
-            if (partial.isNotBlank()) {
-                deferred.complete(partial)
-            } else {
-                deferred.completeExceptionally(cause)
-            }
-        }
     }
 
     suspend fun disconnect() = withContext(Dispatchers.IO) {
         sessionMutex.withLock {
             closeInternal()
-            Log.i(TAG, "Normal Live WS explicitly disconnected.")
+            Log.i(TAG, "Normal Mode Gemini 4 Live WS explicitly disconnected.")
         }
     }
 
@@ -1147,23 +856,10 @@ class NormalLiveWebSocketEngine(
         }
     }
 
-    private suspend fun closeInternal() {
+    private fun closeInternal() {
         isConnectedFlag = false
         goAwayPending = false
         onLiveSearchStatus?.invoke("")
-        setupCompleteDeferred?.complete(false)
-        setupCompleteDeferred = null
-        activeTurnPartialCallback = null
-        activeTurnDeferred?.cancel()
-        activeTurnDeferred = null
-        receiverJob?.cancel()
-        receiverJob = null
-        val session = liveSession
-        liveSession = null
-        if (session != null) {
-            runCatching { session.stopReceiving() }
-            runCatching { session.close() }
-        }
         val ws = directBidiWs
         directBidiWs = null
         if (ws != null) {
@@ -1175,6 +871,7 @@ class NormalLiveWebSocketEngine(
     }
 
     fun destroy() {
+        closeInternal()
         runCatching { engineScope.cancel() }
     }
 
@@ -1192,22 +889,12 @@ class NormalLiveWebSocketEngine(
                 .readTimeout(0, TimeUnit.MILLISECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)
                 .pingInterval(20, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
                 .build()
         }
 
-        val LIVE_CANDIDATE_MODELS = listOf(
-            "gemini-4-live",
-            "gemini-3.1-flash-live-preview",
-            "gemini-2.5-flash-native-audio-preview-12-2025",
-            "gemini-live-2.5-flash-preview"
-        )
-
-        val DIRECT_LIVE_CANDIDATE_MODELS = listOf(
-            "gemini-2.5-flash-native-audio-preview-12-2025",
-            "gemini-live-2.5-flash-preview",
-            "gemini-2.0-flash-live-001",
-            "gemini-3.1-flash-live-preview"
-        )
+        val LIVE_CANDIDATE_MODELS = listOf(AiProviderConfig.LIVE_MODEL_ID)
+        val DIRECT_LIVE_CANDIDATE_MODELS = listOf(AiProviderConfig.LIVE_MODEL_ID)
 
         private fun isPredominantlyAsciiEnglish(text: String): Boolean {
             val letters = text.filter { it.isLetter() }

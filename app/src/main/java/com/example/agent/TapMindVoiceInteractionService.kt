@@ -16,6 +16,9 @@ class TapMindVoiceInteractionService : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
         Log.i(TAG, "TapMind VoiceInteractionService ready as Default Digital Assistant")
+        runCatching {
+            TapMindAgentService.ensureWakeWordServiceAlive(applicationContext)
+        }
     }
 
     companion object {

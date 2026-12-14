@@ -80,11 +80,21 @@ enum class AgentActionType {
     OPEN_APP,
     OPEN_ACTIVITY,
     OPEN_URL,
+    DIAL_NUMBER,
+    SEND_SMS,
+    SHARE_TEXT,
     CLICK,
     LONG_CLICK,
     TYPE,
     SCROLL,
+    SWIPE,
     TAP_XY,
+    KEY_PRESS,
+    CLIPBOARD_SET,
+    CLIPBOARD_GET,
+    MEDIA_CONTROL,
+    SYSTEM_SETTINGS,
+    DEVICE_UTILITY,
     PEEK_NOTIFICATIONS,
     INSPECT_APP,
     BACK,
@@ -106,6 +116,7 @@ data class ChainedSubAction(
     val subAgentName: String = "",
     val spokenHindiNote: String = "",
     val text: String? = null,
+    val phoneNumber: String? = null,
     val appNameOrPackage: String? = null,
     val activityName: String? = null,
     val intentAction: String? = null,
@@ -115,6 +126,9 @@ data class ChainedSubAction(
     val scrollPixels: Int? = null,
     val x: Int? = null,
     val y: Int? = null,
+    val x2: Int? = null,
+    val y2: Int? = null,
+    val durationMs: Int? = null,
     val pressEnter: Boolean = true,
     val waitAfterMs: Long = 450L,
     val waitSeconds: Int? = null,
@@ -141,6 +155,7 @@ data class AgentActionDecision(
     val targetLabel: String? = null,
     val targetViewIdName: String? = null,
     val text: String? = null,
+    val phoneNumber: String? = null,
     val appNameOrPackage: String? = null,
     val activityName: String? = null,
     val intentAction: String? = null,
@@ -150,6 +165,9 @@ data class AgentActionDecision(
     val scrollPixels: Int? = null,
     val x: Int? = null,
     val y: Int? = null,
+    val x2: Int? = null,
+    val y2: Int? = null,
+    val durationMs: Int? = null,
     val pressEnter: Boolean = true,
     val waitSeconds: Int? = null,
     val waitUntilText: String? = null,
@@ -172,6 +190,9 @@ data class AgentActionDecision(
             AgentActionType.OPEN_APP -> "OPEN APP • ${appNameOrPackage ?: ""}$batchSuffix".trim()
             AgentActionType.OPEN_ACTIVITY -> "TELEPORT • ${activityName?.substringAfterLast('.') ?: appNameOrPackage ?: ""}$batchSuffix".trim()
             AgentActionType.OPEN_URL -> "OPEN URL / SEARCH$batchSuffix"
+            AgentActionType.DIAL_NUMBER -> "CALL / DIAL • ${phoneNumber ?: text ?: ""}$batchSuffix".trim()
+            AgentActionType.SEND_SMS -> "SEND SMS • ${phoneNumber ?: ""}$batchSuffix".trim()
+            AgentActionType.SHARE_TEXT -> "SHARE TEXT$batchSuffix"
             AgentActionType.CLICK -> (if (elementId != null) "CLICK #$elementId" else "CLICK") + batchSuffix
             AgentActionType.LONG_CLICK -> (if (elementId != null) "HOLD #$elementId" else "LONG CLICK") + batchSuffix
             AgentActionType.TYPE -> (if (elementId != null) "TYPE #$elementId" else "TYPE TEXT") + batchSuffix
@@ -179,7 +200,14 @@ data class AgentActionDecision(
                 val pxInfo = if (scrollPixels != null) " (${scrollPixels}px)" else if (scrollSteps > 1) " x$scrollSteps" else ""
                 "SCROLL ${direction ?: "DOWN"}$pxInfo$batchSuffix"
             }
+            AgentActionType.SWIPE -> "SWIPE (${x ?: 0},${y ?: 0})→(${x2 ?: 0},${y2 ?: 0})$batchSuffix"
             AgentActionType.TAP_XY -> "TAP (${x ?: 0}, ${y ?: 0})$batchSuffix"
+            AgentActionType.KEY_PRESS -> "KEY • ${(text ?: intentAction ?: "ENTER").uppercase()}$batchSuffix"
+            AgentActionType.CLIPBOARD_SET -> "CLIPBOARD COPY$batchSuffix"
+            AgentActionType.CLIPBOARD_GET -> "CLIPBOARD READ$batchSuffix"
+            AgentActionType.MEDIA_CONTROL -> "MEDIA • ${(text ?: intentAction ?: "PLAY_PAUSE").uppercase()}$batchSuffix"
+            AgentActionType.SYSTEM_SETTINGS -> "SETTINGS • ${(text ?: appNameOrPackage ?: "MAIN").uppercase()}$batchSuffix"
+            AgentActionType.DEVICE_UTILITY -> "UTILITY • ${(intentAction ?: text ?: "CHECK").uppercase()}$batchSuffix"
             AgentActionType.PEEK_NOTIFICATIONS -> "FETCH OTP / NOTIFICATIONS 🔔"
             AgentActionType.INSPECT_APP -> "DEEP APP X-RAY 🔍"
             AgentActionType.BACK -> "NAV BACK"

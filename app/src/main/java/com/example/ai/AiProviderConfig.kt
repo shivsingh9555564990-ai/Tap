@@ -13,28 +13,24 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 /**
- * TapMind's three strictly isolated AI Provider Roots (ZERO cross-mixing!):
- * 1. [FIREBASE_FREE] — Built-in Firebase AI Logic (0 API keys required; supports built-in Gemini Live WS & standard models).
- * 2. [GEMINI_LIVE_WEBSOCKET] — User's own Gemini API Key(s) (AIza / AQ.) supporting ALL models (Flash, Pro, 3.5, 4, AND Direct Bidi Live WebSocket for Live models).
- * 3. [GROQ_LIVE_PIPE] — User's own Groq API Key(s) (`gsk_...`) over persistent HTTP/2 Keep-Alive native tool-calling pipe (`api.groq.com`).
+ * TapMind operates 100% exclusively on Direct Gemini API Key(s) (`AIza...` / `AQ....`)
+ * running ONLY `gemini-4-live` over Bidirectional Live WebSocket (`BidiGenerateContent`).
+ * No Firebase AI, no Groq, and no non-live REST chat models.
  */
 enum class AiProviderMode(val displayName: String) {
-    FIREBASE_FREE("Firebase Free 🔥"),
-    GEMINI_LIVE_WEBSOCKET("My Gemini Key 🔑"),
-    GROQ_LIVE_PIPE("My Groq Key ⚡")
+    GEMINI_LIVE_WEBSOCKET("Gemini 4 Live ⚡")
 }
 
 data class ProviderProfileConfig(
     val apiKeys: List<String> = emptyList(),
     val selectedKeyIndex: Int = 0,
-    val selectedModel: String = "",
-    val cachedFetchedModels: List<String> = emptyList()
+    val selectedModel: String = AiProviderConfig.LIVE_MODEL_ID,
+    val cachedFetchedModels: List<String> = listOf(AiProviderConfig.LIVE_MODEL_ID)
 ) {
     fun primaryApiKey(): String = orderedKeysForFailover().firstOrNull().orEmpty()
 
@@ -86,69 +82,49 @@ data class ProviderProfileConfig(
         return copy(
             apiKeys = nonBlankDistinct,
             selectedKeyIndex = resolvedIdx,
-            selectedModel = selectedModel.trim(),
-            cachedFetchedModels = cachedFetchedModels.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            selectedModel = AiProviderConfig.LIVE_MODEL_ID,
+            cachedFetchedModels = listOf(AiProviderConfig.LIVE_MODEL_ID)
         )
     }
 }
 
 data class AiProviderConfig(
-    val mode: AiProviderMode = AiProviderMode.FIREBASE_FREE,
-    val firebaseProfile: ProviderProfileConfig = ProviderProfileConfig(),
-    val geminiProfile: ProviderProfileConfig = ProviderProfileConfig(),
-    val groqProfile: ProviderProfileConfig = ProviderProfileConfig(),
-    val customBaseUrl: String = GROQ_BASE_URL
+    val mode: AiProviderMode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+    val geminiProfile: ProviderProfileConfig = ProviderProfileConfig()
 ) {
     val universalApiKey: String
-        get() = activeProfile().primaryApiKey()
+        get() = geminiProfile.primaryApiKey()
 
     val selectedModel: String
-        get() = activeProfile().selectedModel
+        get() = LIVE_MODEL_ID
 
-    fun activeProfile(): ProviderProfileConfig = profileFor(mode)
+    fun activeProfile(): ProviderProfileConfig = geminiProfile
 
-    fun profileFor(targetMode: AiProviderMode): ProviderProfileConfig = when (targetMode) {
-        AiProviderMode.FIREBASE_FREE -> firebaseProfile
-        AiProviderMode.GEMINI_LIVE_WEBSOCKET -> geminiProfile
-        AiProviderMode.GROQ_LIVE_PIPE -> groqProfile
-    }
+    fun profileFor(@Suppress("UNUSED_PARAMETER") targetMode: AiProviderMode): ProviderProfileConfig = geminiProfile
 
-    fun withProfile(targetMode: AiProviderMode, profile: ProviderProfileConfig): AiProviderConfig = when (targetMode) {
-        AiProviderMode.FIREBASE_FREE -> copy(firebaseProfile = profile)
-        AiProviderMode.GEMINI_LIVE_WEBSOCKET -> copy(geminiProfile = profile)
-        AiProviderMode.GROQ_LIVE_PIPE -> copy(groqProfile = profile)
-    }
+    fun withProfile(@Suppress("UNUSED_PARAMETER") targetMode: AiProviderMode, profile: ProviderProfileConfig): AiProviderConfig =
+        copy(mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET, geminiProfile = profile)
 
-    fun shortBadgeLabel(): String {
-        val detected = AiProviderConfigStore.detectProviderLabel(this)
-        val model = activeProfile().selectedModel
-        return if (model.isNotBlank()) {
-            "$detected • ${model.substringAfterLast('/')}"
-        } else {
-            detected
-        }
-    }
+    fun shortBadgeLabel(): String = "Gemini 4 Live ⚡ WS"
 
     companion object {
-        const val DEFAULT_CUSTOM_BASE_URL = "https://api.groq.com/openai/v1"
-        const val GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+        const val LIVE_MODEL_ID = "gemini-4-live"
         const val GEMINI_GL_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-        const val GEMINI_VERTEX_EXPRESS_BASE_URL = "https://aiplatform.googleapis.com/v1/publishers/google"
     }
 }
 
 data class ResolvedProviderEndpoint(
-    val mode: AiProviderMode = AiProviderMode.FIREBASE_FREE,
-    val useFirebaseFreeTier: Boolean,
-    val useGeminiDirectApiKey: Boolean = false,
-    val useGeminiLiveWebSocket: Boolean = false,
+    val mode: AiProviderMode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+    val useFirebaseFreeTier: Boolean = false,
+    val useGeminiDirectApiKey: Boolean = true,
+    val useGeminiLiveWebSocket: Boolean = true,
     val useGroqLivePipe: Boolean = false,
-    val providerLabel: String,
-    val baseUrl: String,
+    val providerLabel: String = "Gemini 4 Live ⚡",
+    val baseUrl: String = AiProviderConfig.GEMINI_GL_BASE_URL,
     val apiKey: String,
     val apiKeys: List<String> = emptyList(),
     val selectedKeyIndex: Int = 0,
-    val selectedModel: String
+    val selectedModel: String = AiProviderConfig.LIVE_MODEL_ID
 ) {
     val primaryApiKey: String
         get() = apiKey
@@ -159,11 +135,7 @@ object AiProviderConfigStore {
     private const val KEY_PROFILES_JSON_V3 = "provider_profiles_v3_json"
     private const val KEY_MODE = "provider_mode"
     private const val KEY_LEGACY_API_KEY = "universal_api_key"
-    private const val KEY_LEGACY_SELECTED_MODEL = "selected_model"
-    private const val KEY_LAST_SEEDED_BUILD_GROQ = "last_seeded_build_groq"
     private const val KEY_LAST_SEEDED_BUILD_GEMINI = "last_seeded_build_gemini"
-
-    private const val GROQ_KEY_PLACEHOLDER = "YOUR_GROQ_API_KEY"
     private const val GEMINI_KEY_PLACEHOLDER = "YOUR_GEMINI_API_KEY"
 
     @Volatile
@@ -172,16 +144,7 @@ object AiProviderConfigStore {
     private val _config = MutableStateFlow(createDefaultInitialConfig())
     val config: StateFlow<AiProviderConfig> = _config.asStateFlow()
 
-    internal fun configuredBuildGroqApiKey(): String {
-        val raw = runCatching { BuildConfig.GROQ_API_KEY }.getOrDefault("").trim()
-        return if (raw.isBlank() || raw.equals(GROQ_KEY_PLACEHOLDER, ignoreCase = true)) {
-            ""
-        } else {
-            raw
-        }
-    }
-
-    internal fun configuredBuildGeminiApiKey(): String {
+    fun configuredBuildGeminiApiKey(): String {
         val raw = runCatching { BuildConfig.GEMINI_API_KEY }.getOrDefault("").trim()
         return if (raw.isBlank() || raw.equals(GEMINI_KEY_PLACEHOLDER, ignoreCase = true)) {
             ""
@@ -192,24 +155,14 @@ object AiProviderConfigStore {
 
     internal fun createDefaultInitialConfig(): AiProviderConfig {
         val buildGemini = configuredBuildGeminiApiKey()
-        val buildGroq = configuredBuildGroqApiKey()
-        val initialMode = if (buildGemini.isNotBlank()) {
-            AiProviderMode.GEMINI_LIVE_WEBSOCKET
-        } else {
-            AiProviderMode.FIREBASE_FREE
-        }
         return AiProviderConfig(
-            mode = initialMode,
-            firebaseProfile = ProviderProfileConfig(),
+            mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
             geminiProfile = ProviderProfileConfig(
                 apiKeys = listOfNotNull(buildGemini.takeIf { it.isNotBlank() }),
-                selectedKeyIndex = 0
-            ),
-            groqProfile = ProviderProfileConfig(
-                apiKeys = listOfNotNull(buildGroq.takeIf { it.isNotBlank() }),
-                selectedKeyIndex = 0
-            ),
-            customBaseUrl = AiProviderConfig.GROQ_BASE_URL
+                selectedKeyIndex = 0,
+                selectedModel = AiProviderConfig.LIVE_MODEL_ID,
+                cachedFetchedModels = listOf(AiProviderConfig.LIVE_MODEL_ID)
+            )
         )
     }
 
@@ -218,7 +171,6 @@ object AiProviderConfigStore {
         synchronized(this) {
             if (isInitialized) return
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val buildGroqKey = configuredBuildGroqApiKey()
             val buildGeminiKey = configuredBuildGeminiApiKey()
 
             val rawJson = prefs.getString(KEY_PROFILES_JSON_V3, "").orEmpty().trim()
@@ -231,86 +183,45 @@ object AiProviderConfigStore {
             var loadedConfig = if (parsed != null) {
                 parsed
             } else {
-                // First migration from legacy v1/v2 prefs into independent Gemini + Groq roots
-                val legacyMode = runCatching {
-                    AiProviderMode.valueOf(
-                        prefs.getString(KEY_MODE, AiProviderMode.GEMINI_LIVE_WEBSOCKET.name)
-                            ?: AiProviderMode.GEMINI_LIVE_WEBSOCKET.name
-                    )
-                }.getOrDefault(AiProviderMode.GEMINI_LIVE_WEBSOCKET)
                 val legacyKey = prefs.getString(KEY_LEGACY_API_KEY, "").orEmpty().trim()
-                val legacyModel = prefs.getString(KEY_LEGACY_SELECTED_MODEL, "").orEmpty().trim()
+                    .takeIf { it.isNotBlank() && !it.startsWith("gsk_") }
+                    .orEmpty()
 
                 val initialGeminiKeys = buildList {
                     if (buildGeminiKey.isNotBlank()) add(buildGeminiKey)
-                    if (legacyMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET && legacyKey.isNotBlank()) add(legacyKey)
-                }.distinct()
-
-                val initialGroqKeys = buildList {
-                    if (buildGroqKey.isNotBlank()) add(buildGroqKey)
-                    if (legacyKey.startsWith("gsk_") || (legacyMode == AiProviderMode.GROQ_LIVE_PIPE && legacyKey.isNotBlank())) {
-                        add(legacyKey)
-                    }
+                    if (legacyKey.isNotBlank()) add(legacyKey)
                 }.distinct()
 
                 AiProviderConfig(
-                    mode = legacyMode,
+                    mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
                     geminiProfile = ProviderProfileConfig(
                         apiKeys = initialGeminiKeys,
                         selectedKeyIndex = 0,
-                        selectedModel = if (legacyMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET) legacyModel else ""
-                    ),
-                    groqProfile = ProviderProfileConfig(
-                        apiKeys = initialGroqKeys,
-                        selectedKeyIndex = 0,
-                        selectedModel = if (legacyMode == AiProviderMode.GROQ_LIVE_PIPE) legacyModel else ""
-                    ),
-                    customBaseUrl = AiProviderConfig.GROQ_BASE_URL
-                )
-            }
-
-            // Auto-seed BuildConfig keys (injected from .env) as default primary whenever profile is empty or key upgraded
-            val lastSeededGemini = prefs.getString(KEY_LAST_SEEDED_BUILD_GEMINI, "").orEmpty()
-            val lastSeededGroq = prefs.getString(KEY_LAST_SEEDED_BUILD_GROQ, "").orEmpty()
-
-            if (buildGeminiKey.isNotBlank() &&
-                (loadedConfig.geminiProfile.apiKeys.isEmpty() || buildGeminiKey != lastSeededGemini || parsed == null)
-            ) {
-                val isGeminiUpgrade = (lastSeededGemini.isNotBlank() && buildGeminiKey != lastSeededGemini) ||
-                    (lastSeededGemini.isBlank() &&
-                        buildGeminiKey.startsWith("AIza") &&
-                        loadedConfig.geminiProfile.apiKeys.size == 1 &&
-                        loadedConfig.geminiProfile.apiKeys.first().startsWith("AQ."))
-                val updatedGeminiKeys = (
-                    listOf(buildGeminiKey) +
-                        loadedConfig.geminiProfile.apiKeys.filter {
-                            it != buildGeminiKey &&
-                                (!isGeminiUpgrade || (it != lastSeededGemini && !(lastSeededGemini.isBlank() && it.startsWith("AQ."))))
-                        }
-                ).distinct()
-                loadedConfig = loadedConfig.copy(
-                    geminiProfile = loadedConfig.geminiProfile.copy(
-                        apiKeys = updatedGeminiKeys,
-                        selectedKeyIndex = 0,
-                        cachedFetchedModels = if (isGeminiUpgrade) emptyList() else loadedConfig.geminiProfile.cachedFetchedModels
+                        selectedModel = AiProviderConfig.LIVE_MODEL_ID,
+                        cachedFetchedModels = listOf(AiProviderConfig.LIVE_MODEL_ID)
                     )
                 )
             }
-            if (buildGroqKey.isNotBlank() &&
-                (loadedConfig.groqProfile.apiKeys.isEmpty() || buildGroqKey != lastSeededGroq || parsed == null)
+
+            // Auto-seed BuildConfig GEMINI_API_KEY (from .env / Secrets) whenever profile is empty or key upgraded
+            val lastSeededGemini = prefs.getString(KEY_LAST_SEEDED_BUILD_GEMINI, "").orEmpty()
+            if (buildGeminiKey.isNotBlank() &&
+                (loadedConfig.geminiProfile.apiKeys.isEmpty() || buildGeminiKey != lastSeededGemini || parsed == null)
             ) {
-                val isGroqUpgrade = lastSeededGroq.isNotBlank() && buildGroqKey != lastSeededGroq
-                val updatedGroqKeys = (
-                    listOf(buildGroqKey) +
-                        loadedConfig.groqProfile.apiKeys.filter {
-                            it != buildGroqKey && (!isGroqUpgrade || it != lastSeededGroq)
+                val isGeminiUpgrade = lastSeededGemini.isNotBlank() && buildGeminiKey != lastSeededGemini
+                val updatedGeminiKeys = (
+                    listOf(buildGeminiKey) +
+                        loadedConfig.geminiProfile.apiKeys.filter {
+                            it != buildGeminiKey && (!isGeminiUpgrade || it != lastSeededGemini)
                         }
                 ).distinct()
                 loadedConfig = loadedConfig.copy(
-                    groqProfile = loadedConfig.groqProfile.copy(
-                        apiKeys = updatedGroqKeys,
+                    mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+                    geminiProfile = loadedConfig.geminiProfile.copy(
+                        apiKeys = updatedGeminiKeys,
                         selectedKeyIndex = 0,
-                        cachedFetchedModels = if (isGroqUpgrade) emptyList() else loadedConfig.groqProfile.cachedFetchedModels
+                        selectedModel = AiProviderConfig.LIVE_MODEL_ID,
+                        cachedFetchedModels = listOf(AiProviderConfig.LIVE_MODEL_ID)
                     )
                 )
             }
@@ -321,7 +232,6 @@ object AiProviderConfigStore {
                 .putString(KEY_PROFILES_JSON_V3, serializeConfig(sanitized))
                 .putString(KEY_MODE, sanitized.mode.name)
                 .putString(KEY_LAST_SEEDED_BUILD_GEMINI, buildGeminiKey)
-                .putString(KEY_LAST_SEEDED_BUILD_GROQ, buildGroqKey)
                 .apply()
 
             isInitialized = true
@@ -338,223 +248,130 @@ object AiProviderConfigStore {
             .apply()
     }
 
-    /**
-     * Updates only one provider root (Gemini or Groq) with freshly fetched models or rotated active key
-     * WITHOUT altering the other provider's saved keys/model or current mode!
-     */
     fun updateProfileCacheAndSave(
         context: Context,
-        targetMode: AiProviderMode,
+        targetMode: AiProviderMode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
         fetchedModels: List<String>? = null,
         selectedKeyIndex: Int? = null
     ) {
         val currentCfg = _config.value
         val existingProfile = currentCfg.profileFor(targetMode)
         val updatedProfile = existingProfile.copy(
-            cachedFetchedModels = fetchedModels ?: existingProfile.cachedFetchedModels,
-            selectedKeyIndex = selectedKeyIndex ?: existingProfile.selectedKeyIndex
+            cachedFetchedModels = fetchedModels ?: listOf(AiProviderConfig.LIVE_MODEL_ID),
+            selectedKeyIndex = selectedKeyIndex ?: existingProfile.selectedKeyIndex,
+            selectedModel = AiProviderConfig.LIVE_MODEL_ID
         )
         updateAndSave(context, currentCfg.withProfile(targetMode, updatedProfile))
+    }
+
+    /**
+     * Restores the preloaded build GEMINI_API_KEY back into Slot #1 (Active Primary)
+     * in case the user accidentally deleted or cleared it from the vault.
+     */
+    fun reloadPreloadedKey(context: Context): Result<AiProviderConfig> {
+        val buildGeminiKey = configuredBuildGeminiApiKey()
+        if (buildGeminiKey.isBlank()) {
+            return Result.failure(
+                IllegalStateException("Preloaded key unavailable — set GEMINI_API_KEY in AI Studio or GitHub Secrets.")
+            )
+        }
+        val currentCfg = _config.value
+        val existingOthers = currentCfg.geminiProfile.apiKeys
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it != buildGeminiKey && !it.startsWith("gsk_") }
+        val mergedKeys = listOf(buildGeminiKey) + existingOthers
+        val updated = AiProviderConfig(
+            mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+            geminiProfile = currentCfg.geminiProfile.copy(
+                apiKeys = mergedKeys,
+                selectedKeyIndex = 0,
+                selectedModel = AiProviderConfig.LIVE_MODEL_ID,
+                cachedFetchedModels = listOf(AiProviderConfig.LIVE_MODEL_ID)
+            )
+        )
+        updateAndSave(context, updated)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_SEEDED_BUILD_GEMINI, buildGeminiKey)
+            .apply()
+        return Result.success(_config.value)
     }
 
     fun current(): AiProviderConfig = _config.value
 
     internal fun sanitizeConfig(cfg: AiProviderConfig): AiProviderConfig {
-        val cleanFirebaseBase = cfg.firebaseProfile.sanitizedForPersistence()
-        val cleanFirebase = cleanFirebaseBase.copy(
-            apiKeys = emptyList(),
-            selectedKeyIndex = 0,
-            selectedModel = cleanFirebaseBase.selectedModel.takeIf {
-                it.isBlank() || GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it)
-            }.orEmpty(),
-            cachedFetchedModels = cleanFirebaseBase.cachedFetchedModels.filter {
-                GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(it)
-            }
+        val cleanGemini = cfg.geminiProfile.sanitizedForPersistence().copy(
+            selectedModel = AiProviderConfig.LIVE_MODEL_ID,
+            cachedFetchedModels = listOf(AiProviderConfig.LIVE_MODEL_ID)
         )
-        // User's OWN Gemini API key supports ALL usable Gemini models (Flash, Pro, 2.5, 3.5, 4, Live/Bidi) — NO free-tier cap!
-        val cleanGeminiBase = cfg.geminiProfile.sanitizedForPersistence()
-        val cleanGemini = cleanGeminiBase.copy(
-            selectedModel = cleanGeminiBase.selectedModel.takeIf {
-                it.isBlank() || GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel(it)
-            }.orEmpty(),
-            cachedFetchedModels = cleanGeminiBase.cachedFetchedModels.filter {
-                GeminiDirectKeyLiveEngine.isUsableDirectKeyGeminiModel(it)
-            }
-        )
-        val cleanGroqBase = cfg.groqProfile.sanitizedForPersistence()
-        val cleanGroq = cleanGroqBase.copy(
-            selectedModel = cleanGroqBase.selectedModel.takeIf {
-                it != "qwen/qwen3.8-27b"
-            }.orEmpty(),
-            cachedFetchedModels = cleanGroqBase.cachedFetchedModels.filter {
-                it != "qwen/qwen3.8-27b"
-            }
-        )
-        return cfg.copy(
-            firebaseProfile = cleanFirebase,
-            geminiProfile = cleanGemini,
-            groqProfile = cleanGroq,
-            customBaseUrl = AiProviderConfig.GROQ_BASE_URL
+        return AiProviderConfig(
+            mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+            geminiProfile = cleanGemini
         )
     }
 
     private val configJsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
 
     internal fun serializeConfig(cfg: AiProviderConfig): String {
-        fun profileToJson(p: ProviderProfileConfig): JsonObject {
-            return buildJsonObject {
-                put("apiKeys", buildJsonArray { p.apiKeys.forEach { add(JsonPrimitive(it)) } })
-                put("selectedKeyIndex", p.selectedKeyIndex)
-                put("selectedModel", p.selectedModel)
-                put("cachedFetchedModels", buildJsonArray { p.cachedFetchedModels.forEach { add(JsonPrimitive(it)) } })
-            }
+        val p = cfg.geminiProfile
+        val profileJson = buildJsonObject {
+            put("apiKeys", buildJsonArray { p.apiKeys.forEach { add(JsonPrimitive(it)) } })
+            put("selectedKeyIndex", p.selectedKeyIndex)
+            put("selectedModel", AiProviderConfig.LIVE_MODEL_ID)
+            put("cachedFetchedModels", buildJsonArray { add(JsonPrimitive(AiProviderConfig.LIVE_MODEL_ID)) })
         }
         return buildJsonObject {
-            put("mode", cfg.mode.name)
-            put("firebaseProfile", profileToJson(cfg.firebaseProfile))
-            put("geminiProfile", profileToJson(cfg.geminiProfile))
-            put("groqProfile", profileToJson(cfg.groqProfile))
+            put("mode", AiProviderMode.GEMINI_LIVE_WEBSOCKET.name)
+            put("geminiProfile", profileJson)
         }.toString()
     }
 
     internal fun deserializeConfig(rawJson: String): AiProviderConfig? {
         return runCatching {
             val root = configJsonParser.parseToJsonElement(rawJson).jsonObject
-            val modeName = root["mode"]?.jsonPrimitive?.contentOrNull ?: AiProviderMode.FIREBASE_FREE.name
-            val parsedMode = runCatching {
-                AiProviderMode.valueOf(modeName)
-            }.getOrDefault(AiProviderMode.FIREBASE_FREE)
-
-            fun jsonToProfile(obj: JsonObject?): ProviderProfileConfig {
-                if (obj == null) return ProviderProfileConfig()
-                val keys = (obj["apiKeys"] as? JsonArray)
-                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotBlank() } }
-                    ?.distinct()
-                    .orEmpty()
-                val cachedModels = (obj["cachedFetchedModels"] as? JsonArray)
-                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotBlank() } }
-                    ?.distinct()
-                    .orEmpty()
-                val selIdx = (obj["selectedKeyIndex"] as? JsonPrimitive)?.intOrNull ?: 0
-                val clampedIdx = if (keys.isEmpty()) 0 else selIdx.coerceIn(0, keys.lastIndex)
-                val selModel = obj["selectedModel"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                return ProviderProfileConfig(
-                    apiKeys = keys,
-                    selectedKeyIndex = clampedIdx,
-                    selectedModel = selModel,
-                    cachedFetchedModels = cachedModels
-                )
-            }
-
-            val firebaseProfile = jsonToProfile(root["firebaseProfile"] as? JsonObject)
-            val geminiProfile = jsonToProfile(root["geminiProfile"] as? JsonObject)
-            val groqProfile = jsonToProfile(root["groqProfile"] as? JsonObject)
-
-            // Seamless migration from older v3 configs that had GEMINI_LIVE_WEBSOCKET with 0 keys (meaning Firebase Free)
-            val hasFirebaseField = root.containsKey("firebaseProfile")
-            val effectiveMode = if (!hasFirebaseField &&
-                parsedMode == AiProviderMode.GEMINI_LIVE_WEBSOCKET &&
-                geminiProfile.apiKeys.isEmpty()
-            ) {
-                AiProviderMode.FIREBASE_FREE
-            } else {
-                parsedMode
-            }
+            val geminiObj = root["geminiProfile"] as? JsonObject
+            val keys = (geminiObj?.get("apiKeys") as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotBlank() && !s.startsWith("gsk_") } }
+                ?.distinct()
+                .orEmpty()
+            val selIdx = (geminiObj?.get("selectedKeyIndex") as? JsonPrimitive)?.intOrNull ?: 0
+            val clampedIdx = if (keys.isEmpty()) 0 else selIdx.coerceIn(0, keys.lastIndex)
 
             AiProviderConfig(
-                mode = effectiveMode,
-                firebaseProfile = if (!hasFirebaseField && effectiveMode == AiProviderMode.FIREBASE_FREE) {
-                    firebaseProfile.copy(selectedModel = geminiProfile.selectedModel)
-                } else {
-                    firebaseProfile
-                },
-                geminiProfile = geminiProfile,
-                groqProfile = groqProfile,
-                customBaseUrl = AiProviderConfig.GROQ_BASE_URL
+                mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+                geminiProfile = ProviderProfileConfig(
+                    apiKeys = keys,
+                    selectedKeyIndex = clampedIdx,
+                    selectedModel = AiProviderConfig.LIVE_MODEL_ID,
+                    cachedFetchedModels = listOf(AiProviderConfig.LIVE_MODEL_ID)
+                )
             )
         }.getOrNull()
     }
 
     fun normalizeBaseUrl(rawUrl: String): String {
         val trimmed = rawUrl.trim().trimEnd('/')
-        if (trimmed.isBlank()) return AiProviderConfig.GROQ_BASE_URL
-        return when {
-            trimmed.endsWith("/chat/completions", ignoreCase = true) ->
-                trimmed.removeSuffix("/chat/completions").trimEnd('/')
-            trimmed.endsWith("/models", ignoreCase = true) ->
-                trimmed.removeSuffix("/models").trimEnd('/')
-            else -> trimmed
-        }
+        return if (trimmed.isBlank()) AiProviderConfig.GEMINI_GL_BASE_URL else trimmed
     }
 
     fun detectProviderLabel(cfg: AiProviderConfig): String = resolveEndpoint(cfg).providerLabel
 
     fun resolveEndpoint(cfg: AiProviderConfig = _config.value): ResolvedProviderEndpoint {
-        return when (cfg.mode) {
-            AiProviderMode.FIREBASE_FREE -> {
-                val profile = cfg.firebaseProfile.sanitizedForPersistence()
-                val sel = profile.selectedModel
-                // Smart WebSocket Rule: Auto Fastest (blank) OR any Live/Bidi model uses Firebase Live WS;
-                // standard Firebase models (e.g. gemini-4-hydrogen, gemini-3.5-flash-lite) stay strictly on standard Firebase stream!
-                val wantsWs = sel.isBlank() || GeminiDirectKeyLiveEngine.isBidiOnlyModel(sel)
-                ResolvedProviderEndpoint(
-                    mode = AiProviderMode.FIREBASE_FREE,
-                    useFirebaseFreeTier = true,
-                    useGeminiDirectApiKey = false,
-                    useGeminiLiveWebSocket = wantsWs,
-                    useGroqLivePipe = false,
-                    providerLabel = if (wantsWs) "Firebase Live WS 🔥" else "Firebase Free 🔥",
-                    baseUrl = "",
-                    apiKey = "",
-                    apiKeys = emptyList(),
-                    selectedKeyIndex = 0,
-                    selectedModel = sel
-                )
-            }
-            AiProviderMode.GEMINI_LIVE_WEBSOCKET -> {
-                val profile = cfg.geminiProfile.sanitizedForPersistence()
-                val orderedKeys = profile.orderedKeysForFailover()
-                val primaryKey = orderedKeys.firstOrNull().orEmpty()
-                val baseUrl = when {
-                    primaryKey.isBlank() -> AiProviderConfig.GEMINI_GL_BASE_URL
-                    GeminiDirectKeyLiveEngine.isVertexExpressOnlyKey(primaryKey) -> AiProviderConfig.GEMINI_VERTEX_EXPRESS_BASE_URL
-                    else -> AiProviderConfig.GEMINI_GL_BASE_URL
-                }
-                // Smart WebSocket Rule: ONLY connect via Direct Bidi WebSocket if user selected a Live/Bidi model!
-                // Standard models (gemini-2.5-flash, gemini-2.5-pro, gemini-3.5-*, etc.) run directly on fast REST without forcing WS!
-                val wantsWs = profile.selectedModel.isNotBlank() &&
-                    GeminiDirectKeyLiveEngine.isBidiOnlyModel(profile.selectedModel)
-                ResolvedProviderEndpoint(
-                    mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
-                    useFirebaseFreeTier = false,
-                    useGeminiDirectApiKey = true,
-                    useGeminiLiveWebSocket = wantsWs,
-                    useGroqLivePipe = false,
-                    providerLabel = if (wantsWs) "Gemini Key Live WS 🔑" else "Gemini API Key 🔑",
-                    baseUrl = baseUrl,
-                    apiKey = primaryKey,
-                    apiKeys = profile.apiKeys,
-                    selectedKeyIndex = profile.selectedKeyIndex,
-                    selectedModel = profile.selectedModel
-                )
-            }
-            AiProviderMode.GROQ_LIVE_PIPE -> {
-                val profile = cfg.groqProfile.sanitizedForPersistence()
-                val orderedKeys = profile.orderedKeysForFailover()
-                ResolvedProviderEndpoint(
-                    mode = AiProviderMode.GROQ_LIVE_PIPE,
-                    useFirebaseFreeTier = false,
-                    useGeminiDirectApiKey = false,
-                    useGeminiLiveWebSocket = false,
-                    useGroqLivePipe = true,
-                    providerLabel = "Groq API Key ⚡",
-                    baseUrl = AiProviderConfig.GROQ_BASE_URL,
-                    apiKey = orderedKeys.firstOrNull().orEmpty(),
-                    apiKeys = profile.apiKeys,
-                    selectedKeyIndex = profile.selectedKeyIndex,
-                    selectedModel = profile.selectedModel
-                )
-            }
-        }
+        val profile = cfg.geminiProfile.sanitizedForPersistence()
+        val orderedKeys = profile.orderedKeysForFailover()
+        val primaryKey = orderedKeys.firstOrNull().orEmpty()
+        return ResolvedProviderEndpoint(
+            mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+            useFirebaseFreeTier = false,
+            useGeminiDirectApiKey = true,
+            useGeminiLiveWebSocket = true,
+            useGroqLivePipe = false,
+            providerLabel = "Gemini 4 Live ⚡",
+            baseUrl = AiProviderConfig.GEMINI_GL_BASE_URL,
+            apiKey = primaryKey,
+            apiKeys = profile.apiKeys,
+            selectedKeyIndex = profile.selectedKeyIndex,
+            selectedModel = AiProviderConfig.LIVE_MODEL_ID
+        )
     }
 }

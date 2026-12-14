@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -40,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -76,6 +79,37 @@ fun NotesPdfScreen(
 ) {
     val context = LocalContext.current
     var expandedNoteId by remember { mutableStateOf<Long?>(null) }
+    var pendingDeleteNote by remember { mutableStateOf<LectureNoteEntity?>(null) }
+
+    pendingDeleteNote?.let { targetNote ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteNote = null },
+            title = { Text("Delete Notes PDF?") },
+            text = {
+                Text("Are you sure you want to delete \"${targetNote.title}\"? This will remove the saved PDF file.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteNote(targetNote.id)
+                        pendingDeleteNote = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TapMindErrorRose),
+                    modifier = Modifier.testTag("confirm_delete_note_${targetNote.id}")
+                ) {
+                    Text("Delete", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteNote = null },
+                    modifier = Modifier.testTag("cancel_delete_note")
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -315,7 +349,7 @@ fun NotesPdfScreen(
                                 )
                             }
                             IconButton(
-                                onClick = { onDeleteNote(note.id) },
+                                onClick = { pendingDeleteNote = note },
                                 modifier = Modifier.testTag("delete_note_${note.id}")
                             ) {
                                 Icon(
@@ -345,8 +379,11 @@ fun NotesPdfScreen(
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    NotesPdfGenerator.buildOpenPdfIntent(context, note.pdfFilePath)?.let { intent ->
-                                        runCatching { context.startActivity(intent) }
+                                    val intent = NotesPdfGenerator.buildOpenPdfIntent(context, note.pdfFilePath)
+                                    if (intent == null) {
+                                        Toast.makeText(context, "PDF फ़ाइल डिवाइस पर नहीं मिली।", Toast.LENGTH_SHORT).show()
+                                    } else if (runCatching { context.startActivity(intent) }.isFailure) {
+                                        Toast.makeText(context, "PDF खोलने वाला ऐप (PDF Viewer) नहीं मिला।", Toast.LENGTH_SHORT).show()
                                     }
                                 },
                                 modifier = Modifier
@@ -360,8 +397,11 @@ fun NotesPdfScreen(
                             }
                             OutlinedButton(
                                 onClick = {
-                                    NotesPdfGenerator.buildSharePdfIntent(context, note.pdfFilePath, note.title)?.let { intent ->
-                                        runCatching { context.startActivity(intent) }
+                                    val intent = NotesPdfGenerator.buildSharePdfIntent(context, note.pdfFilePath, note.title)
+                                    if (intent == null) {
+                                        Toast.makeText(context, "Share करने के लिए PDF फ़ाइल नहीं मिली।", Toast.LENGTH_SHORT).show()
+                                    } else if (runCatching { context.startActivity(intent) }.isFailure) {
+                                        Toast.makeText(context, "PDF शेयर नहीं हो सका।", Toast.LENGTH_SHORT).show()
                                     }
                                 },
                                 modifier = Modifier

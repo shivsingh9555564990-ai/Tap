@@ -1,6 +1,8 @@
 package com.example.ui
 
+import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -23,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
@@ -40,6 +43,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -53,6 +57,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,21 +67,27 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import com.example.agent.AgentLiveState
 import com.example.agent.BandActivationMode
 import com.example.agent.PermissionStatusReport
+import com.example.agent.SavedDocumentRecord
 import com.example.agent.TranslatorDirection
 import com.example.band.BluetoothBandState
+import com.example.band.SosContact
+import com.example.band.SosSaveStatus
 import com.example.data.NormalMemoryEntity
 import com.example.ui.theme.TapMindCyan
 import com.example.ui.theme.TapMindErrorRose
 import com.example.ui.theme.TapMindIndigo
 import com.example.ui.theme.TapMindSuccessGreen
 import com.example.ui.theme.TapMindWarningAmber
+import java.io.File
 
 @Composable
 fun SmartBandHubScreen(
@@ -86,6 +97,8 @@ fun SmartBandHubScreen(
     memories: List<NormalMemoryEntity>,
     guardianName: String,
     guardianPhone: String,
+    sosContacts: List<SosContact>,
+    sosSaveStatus: SosSaveStatus?,
     onRequestBluetoothPermission: () -> Unit,
     onRequestLocationPermission: () -> Unit,
     onRequestMicPermission: () -> Unit,
@@ -99,12 +112,15 @@ fun SmartBandHubScreen(
     onSelectTranslatorMode: (TranslatorDirection) -> Unit,
     onStartStudyTimer: (minutes: Int, label: String) -> Unit,
     onCancelStudyTimer: () -> Unit,
+    onStopAlarm: () -> Unit,
     onRunOfflineUtility: () -> Unit,
     onAddMemory: (key: String, value: String) -> Unit,
     onDeleteMemory: (Long) -> Unit,
     onSaveDocumentToVault: (key: String, labelHindi: String, uri: Uri) -> Unit,
     onDeleteDocumentFromVault: (key: String) -> Unit,
     onSaveGuardian: (name: String, phone: String) -> Unit,
+    onRemoveSosContact: (phone: String) -> Unit,
+    onResetSosSaveStatus: () -> Unit,
     onTriggerSos: () -> Unit,
     onClearFeedback: () -> Unit
 ) {
@@ -113,8 +129,8 @@ fun SmartBandHubScreen(
     var docLabelInput by remember { mutableStateOf("") }
     var pendingDocKey by remember { mutableStateOf("document") }
     var pendingDocLabel by remember { mutableStateOf("Document") }
-    var editGuardianName by remember(guardianName) { mutableStateOf(guardianName) }
-    var editGuardianPhone by remember(guardianPhone) { mutableStateOf(guardianPhone) }
+    var editGuardianName by remember { mutableStateOf("") }
+    var editGuardianPhone by remember { mutableStateOf("") }
 
     val vaultDocPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -528,7 +544,40 @@ fun SmartBandHubScreen(
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    if (liveState.activeTimerRemainingSec > 0) {
+                    if (liveState.isAlarmRinging) {
+                        Surface(
+                            color = TapMindErrorRose.copy(alpha = 0.18f),
+                            border = BorderStroke(1.5.dp, TapMindErrorRose),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "⏰ ${liveState.ringingAlarmLabel.ifBlank { "TapMind Alarm" }} Ringing!",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = TapMindErrorRose,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
+                                    onClick = onStopAlarm,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = TapMindErrorRose,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier.testTag("hub_stop_alarm_button")
+                                ) {
+                                    Text("🔕 Stop Alarm", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    } else if (liveState.activeTimerRemainingSec > 0) {
                         val m = liveState.activeTimerRemainingSec / 60
                         val s = liveState.activeTimerRemainingSec % 60
                         Surface(
@@ -790,12 +839,51 @@ fun SmartBandHubScreen(
                     }
 
                     if (savedDocsList.isNotEmpty()) {
+                        val hubContext = LocalContext.current
+                        var pendingDeleteDoc by remember { mutableStateOf<SavedDocumentRecord?>(null) }
+
+                        fun openVaultDocument(doc: SavedDocumentRecord) {
+                            val file = File(doc.localFilePath)
+                            if (!file.exists()) {
+                                Toast.makeText(hubContext, "फ़ाइल डिवाइस पर नहीं मिली। कृपया दोबारा सेव करें।", Toast.LENGTH_SHORT).show()
+                                return
+                            }
+                            val contentUri = runCatching {
+                                FileProvider.getUriForFile(hubContext, "${hubContext.packageName}.fileprovider", file)
+                            }.getOrNull()
+                            if (contentUri == null) {
+                                Toast.makeText(hubContext, "Document URI तैयार नहीं हो सका।", Toast.LENGTH_SHORT).show()
+                                return
+                            }
+                            val mime = doc.mimeType.ifBlank { "*/*" }
+                            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(contentUri, mime)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            val launched = runCatching {
+                                hubContext.startActivity(
+                                    Intent.createChooser(viewIntent, "Open ${doc.labelHindi}").apply {
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                )
+                            }.isSuccess
+                            if (!launched) {
+                                Toast.makeText(hubContext, "इस फ़ाइल को खोलने वाला ऐप फ़ोन में नहीं मिला।", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             savedDocsList.forEach { doc ->
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
                                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                                    border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.35f))
+                                    border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { openVaultDocument(doc) }
+                                        .testTag("open_vault_doc_card_${doc.key}")
                                 ) {
                                     Row(
                                         modifier = Modifier
@@ -814,7 +902,7 @@ fun SmartBandHubScreen(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
-                                                text = doc.displayName,
+                                                text = "${doc.displayName} • Tap to open",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
@@ -822,7 +910,17 @@ fun SmartBandHubScreen(
                                             )
                                         }
                                         IconButton(
-                                            onClick = { onDeleteDocumentFromVault(doc.key) },
+                                            onClick = { openVaultDocument(doc) },
+                                            modifier = Modifier.testTag("open_vault_doc_${doc.key}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                                contentDescription = "Open saved document",
+                                                tint = TapMindCyan
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { pendingDeleteDoc = doc },
                                             modifier = Modifier.testTag("delete_vault_doc_${doc.key}")
                                         ) {
                                             Icon(
@@ -835,12 +933,42 @@ fun SmartBandHubScreen(
                                 }
                             }
                         }
+
+                        pendingDeleteDoc?.let { targetDoc ->
+                            AlertDialog(
+                                onDismissRequest = { pendingDeleteDoc = null },
+                                title = { Text("Delete Saved Document?") },
+                                text = {
+                                    Text("Are you sure you want to permanently delete \"${targetDoc.labelHindi}\" (${targetDoc.displayName})?")
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = {
+                                            onDeleteDocumentFromVault(targetDoc.key)
+                                            pendingDeleteDoc = null
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = TapMindErrorRose),
+                                        modifier = Modifier.testTag("confirm_delete_vault_doc")
+                                    ) {
+                                        Text("Delete", color = Color.White)
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(
+                                        onClick = { pendingDeleteDoc = null },
+                                        modifier = Modifier.testTag("cancel_delete_vault_doc")
+                                    ) {
+                                        Text("Cancel")
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // 5. Emergency SOS Guardian Setup & 1-Tap Trigger
+        // 5. Emergency SOS Multi-Contact Setup & 1-Tap Trigger
         item {
             Card(
                 shape = RoundedCornerShape(18.dp),
@@ -857,21 +985,24 @@ fun SmartBandHubScreen(
                     ) {
                         Icon(Icons.Default.Emergency, contentDescription = null, tint = TapMindErrorRose)
                         Text(
-                            text = "Emergency SOS Trigger",
+                            text = "Emergency SOS (${sosContacts.size} Saved)",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = TapMindErrorRose
                         )
                     }
                     Text(
-                        text = "Say \"Emergency SOS\" on your Band or tap below to open a pre-filled SOS alert with your live GPS location link.",
+                        text = "Add multiple emergency numbers. Say \"Emergency SOS\" or tap below to send your live GPS alert to all saved contacts at once.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     OutlinedTextField(
                         value = editGuardianName,
-                        onValueChange = { editGuardianName = it },
-                        label = { Text("Guardian Name") },
+                        onValueChange = {
+                            editGuardianName = it
+                            onResetSosSaveStatus()
+                        },
+                        label = { Text("Contact Name (e.g. Papa, Mom)") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -879,8 +1010,11 @@ fun SmartBandHubScreen(
                     )
                     OutlinedTextField(
                         value = editGuardianPhone,
-                        onValueChange = { editGuardianPhone = it },
-                        label = { Text("Guardian Phone Number") },
+                        onValueChange = {
+                            editGuardianPhone = it
+                            onResetSosSaveStatus()
+                        },
+                        label = { Text("Phone Number (+91...)") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -890,13 +1024,31 @@ fun SmartBandHubScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        OutlinedButton(
-                            onClick = { onSaveGuardian(editGuardianName, editGuardianPhone) },
+                        val saveBtnLabel = when (sosSaveStatus) {
+                            SosSaveStatus.SAVED -> "Saved ✓"
+                            SosSaveStatus.ALREADY_SAVED -> "Already Saved"
+                            else -> "Save Contact"
+                        }
+                        val saveBtnColor = when (sosSaveStatus) {
+                            SosSaveStatus.SAVED -> TapMindSuccessGreen
+                            SosSaveStatus.ALREADY_SAVED -> TapMindWarningAmber
+                            else -> TapMindIndigo
+                        }
+                        Button(
+                            onClick = {
+                                val submittedPhone = editGuardianPhone
+                                onSaveGuardian(editGuardianName, submittedPhone)
+                                if (submittedPhone.count { it.isDigit() } >= 3) {
+                                    editGuardianName = ""
+                                    editGuardianPhone = ""
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = saveBtnColor),
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("save_guardian_button")
                         ) {
-                            Text("Save Contact")
+                            Text(saveBtnLabel, color = Color.White, fontWeight = FontWeight.Bold)
                         }
                         if (!permissionStatus.isLocationEnabled) {
                             OutlinedButton(
@@ -909,6 +1061,69 @@ fun SmartBandHubScreen(
                             }
                         }
                     }
+
+                    if (sosSaveStatus == SosSaveStatus.SAVED) {
+                        Text(
+                            text = "✅ Saved! यह नंबर SOS लिस्ट में जुड़ गया है।",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TapMindSuccessGreen,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.testTag("sos_save_status_saved")
+                        )
+                    } else if (sosSaveStatus == SosSaveStatus.ALREADY_SAVED) {
+                        Text(
+                            text = "ℹ️ Already Saved! यह नंबर पहले से SOS लिस्ट में मौजूद है।",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TapMindWarningAmber,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.testTag("sos_save_status_already_saved")
+                        )
+                    }
+
+                    if (sosContacts.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            sosContacts.forEachIndexed { idx, contact ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                    border = BorderStroke(1.dp, TapMindErrorRose.copy(alpha = 0.25f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "${idx + 1}. ${contact.name}",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = contact.phone,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onRemoveSosContact(contact.phone) },
+                                            modifier = Modifier.testTag("remove_sos_contact_$idx")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.DeleteOutline,
+                                                contentDescription = "Remove SOS contact",
+                                                tint = TapMindErrorRose
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Button(
                         onClick = onTriggerSos,
                         modifier = Modifier
@@ -918,7 +1133,12 @@ fun SmartBandHubScreen(
                     ) {
                         Icon(Icons.Default.Emergency, contentDescription = null, tint = Color.White)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Trigger Emergency SOS Now", color = Color.White, fontWeight = FontWeight.Bold)
+                        val sosBtnText = if (sosContacts.size > 1) {
+                            "Send Emergency SOS (${sosContacts.size} Contacts)"
+                        } else {
+                            "Trigger Emergency SOS Now"
+                        }
+                        Text(sosBtnText, color = Color.White, fontWeight = FontWeight.Bold)
                     }
                 }
             }
