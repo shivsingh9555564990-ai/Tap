@@ -1487,5 +1487,30 @@ class ExampleUnitTest {
         val afterRemove = com.example.band.TapMindUtilityEngine.removeSosContactInMemory(promoted, "+919876543210")
         assertEquals(1, afterRemove.size)
         assertEquals("Mummy", afterRemove.first().name)
+
+        // Crash-regression test: zero-plugin JSON serialization/deserialization must never throw SerializationException
+        val serializedSos = com.example.band.TapMindUtilityEngine.serializeSosContacts(promoted)
+        val deserializedSos = com.example.band.TapMindUtilityEngine.deserializeSosContacts(serializedSos)
+        assertEquals(2, deserializedSos.size)
+        assertEquals("Mummy", deserializedSos[0].name)
+        assertEquals("9123456789", deserializedSos[0].phone)
+        assertEquals("Papa", deserializedSos[1].name)
+        assertEquals("+91 98765 43210", deserializedSos[1].phone)
+
+        // Permanent document vault round-trip preserves both primary internal path and mirrored phone storage backup path
+        val docRecord = com.example.agent.SavedDocumentRecord(
+            key = "aadhaar",
+            labelHindi = "Aadhaar",
+            displayName = "aadhaar.pdf",
+            mimeType = "application/pdf",
+            localFilePath = "/data/user/0/app/files/tapmind_doc_vault/aadhaar_aadhaar.pdf",
+            backupFilePath = "/storage/emulated/0/Android/data/app/files/Documents/TapMindVault/Documents/aadhaar_aadhaar.pdf",
+            savedAtMs = 1734150000000L
+        )
+        val serializedDocs = com.example.agent.AgentRuntimeState.serializeDocumentsMap(mapOf("aadhaar" to docRecord))
+        val deserializedDocs = com.example.agent.AgentRuntimeState.deserializeDocumentsMap(serializedDocs)
+        assertEquals(1, deserializedDocs.size)
+        assertEquals(docRecord.localFilePath, deserializedDocs["aadhaar"]?.localFilePath)
+        assertEquals(docRecord.backupFilePath, deserializedDocs["aadhaar"]?.backupFilePath)
     }
 }

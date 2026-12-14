@@ -1,7 +1,11 @@
 package com.example.agent
 
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import com.example.ai.UpfrontInputFieldSpec
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -55,6 +59,7 @@ data class SavedDocumentRecord(
     val displayName: String,
     val mimeType: String = "*/*",
     val localFilePath: String = "",
+    val backupFilePath: String = "",
     val savedAtMs: Long = System.currentTimeMillis()
 )
 
@@ -139,6 +144,88 @@ object AgentRuntimeState {
     @Volatile
     private var vaultLoaded = false
 
+    private const val DOC_VAULT_INTERNAL_DIR = "tapmind_doc_vault"
+    private const val DOC_VAULT_EXTERNAL_SUBDIR = "TapMindVault/Documents"
+    private const val DOC_MANIFEST_FILE_NAME = "documents_manifest.json"
+
+    private fun internalDocManifestFile(appCtx: Context): File {
+        val dir = File(appCtx.filesDir, DOC_VAULT_INTERNAL_DIR).apply { mkdirs() }
+        return File(dir, DOC_MANIFEST_FILE_NAME)
+    }
+
+    private fun externalDocVaultDir(appCtx: Context): File? {
+        return runCatching {
+            val baseDir = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: return null
+            File(baseDir, DOC_VAULT_EXTERNAL_SUBDIR).apply { mkdirs() }
+        }.getOrNull()
+    }
+
+    private fun externalDocManifestFile(appCtx: Context): File? {
+        return runCatching {
+            val baseDir = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: return null
+            val dir = File(baseDir, "TapMindVault").apply { mkdirs() }
+            File(dir, DOC_MANIFEST_FILE_NAME)
+        }.getOrNull()
+    }
+
+    private fun writeTextAtomically(file: File, content: String) {
+        runCatching {
+            file.parentFile?.mkdirs()
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(content, Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(content, Charsets.UTF_8)
+                runCatching { tmp.delete() }
+            }
+        }
+    }
+
+    private fun exportDocumentCopyToPublicDocuments(
+        appCtx: Context,
+        sourceFile: File,
+        displayName: String,
+        mimeType: String
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        runCatching {
+            val resolver = appCtx.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOCUMENTS}/TapMind")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val itemUri = resolver.insert(collection, values) ?: return
+            resolver.openOutputStream(itemUri)?.use { out ->
+                sourceFile.inputStream().use { input -> input.copyTo(out) }
+            }
+            val doneValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(itemUri, doneValues, null, null)
+        }
+    }
+
+    private fun persistDocumentsAndFieldsLocked(
+        appCtx: Context,
+        docs: Map<String, SavedDocumentRecord>,
+        fields: Map<String, String>
+    ) {
+        val docsJson = serializeDocumentsMap(docs)
+        runCatching {
+            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val fieldsObj = JSONObject()
+            fields.forEach { (k, v) -> fieldsObj.put(k, v) }
+            prefs.edit()
+                .putString(KEY_DOCUMENTS_JSON, docsJson)
+                .putString(KEY_VAULT_JSON, fieldsObj.toString())
+                .commit()
+        }
+        writeTextAtomically(internalDocManifestFile(appCtx), docsJson)
+        externalDocManifestFile(appCtx)?.let { writeTextAtomically(it, docsJson) }
+    }
+
     fun serializeDocumentsMap(docs: Map<String, SavedDocumentRecord>): String {
         val entries = docs.entries.associate { (k, rec) ->
             k to JsonObject(
@@ -148,6 +235,7 @@ object AgentRuntimeState {
                     "displayName" to JsonPrimitive(rec.displayName),
                     "mimeType" to JsonPrimitive(rec.mimeType),
                     "localFilePath" to JsonPrimitive(rec.localFilePath),
+                    "backupFilePath" to JsonPrimitive(rec.backupFilePath),
                     "savedAtMs" to JsonPrimitive(rec.savedAtMs)
                 )
             )
@@ -167,6 +255,7 @@ object AgentRuntimeState {
                 val displayName = (obj["displayName"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                 val mimeType = (obj["mimeType"] as? JsonPrimitive)?.contentOrNull.orEmpty().ifBlank { "*/*" }
                 val localFilePath = (obj["localFilePath"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val backupFilePath = (obj["backupFilePath"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                 val savedAtMs = (obj["savedAtMs"] as? JsonPrimitive)?.longOrNull ?: 0L
                 if (key.isNotBlank() && displayName.isNotBlank()) {
                     result[key] = SavedDocumentRecord(
@@ -175,6 +264,7 @@ object AgentRuntimeState {
                         displayName = displayName,
                         mimeType = mimeType,
                         localFilePath = localFilePath,
+                        backupFilePath = backupFilePath,
                         savedAtMs = savedAtMs
                     )
                 }
@@ -187,7 +277,8 @@ object AgentRuntimeState {
         if (vaultLoaded) return
         synchronized(this) {
             if (vaultLoaded) return
-            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val appCtx = context.applicationContext
+            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val raw = prefs.getString(KEY_VAULT_JSON, "{}").orEmpty()
             val rawDocs = prefs.getString(KEY_DOCUMENTS_JSON, "{}").orEmpty()
             val wakeWordOn = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, true)
@@ -218,9 +309,82 @@ object AgentRuntimeState {
                     }
                 }
             }
-            val loadedDocs = deserializeDocumentsMap(rawDocs).filterValues { rec ->
-                rec.localFilePath.isBlank() || File(rec.localFilePath).exists()
+
+            // Auto-recover saved documents from internal or external phone storage manifest if prefs were ever cleared
+            val internalManifestFile = internalDocManifestFile(appCtx)
+            val externalManifestFile = externalDocManifestFile(appCtx)
+            val fromPrefs = deserializeDocumentsMap(rawDocs)
+            val fromInternal = runCatching {
+                if (internalManifestFile.exists()) deserializeDocumentsMap(internalManifestFile.readText(Charsets.UTF_8)) else emptyMap()
+            }.getOrDefault(emptyMap())
+            val fromExternal = runCatching {
+                if (externalManifestFile != null && externalManifestFile.exists()) {
+                    deserializeDocumentsMap(externalManifestFile.readText(Charsets.UTF_8))
+                } else {
+                    emptyMap()
+                }
+            }.getOrDefault(emptyMap())
+
+            val recoveredRaw = when {
+                fromInternal.isNotEmpty() -> fromInternal
+                fromExternal.isNotEmpty() -> fromExternal
+                else -> fromPrefs
             }
+
+            // Self-heal missing primary/backup file copies without ever auto-deleting user's saved document records
+            var healedAny = (fromPrefs.isEmpty() && recoveredRaw.isNotEmpty()) ||
+                (recoveredRaw.isNotEmpty() && !internalManifestFile.exists()) ||
+                (recoveredRaw.isNotEmpty() && externalManifestFile != null && !externalManifestFile.exists())
+            val extDir = externalDocVaultDir(appCtx)
+            val intDir = File(appCtx.filesDir, DOC_VAULT_INTERNAL_DIR).apply { mkdirs() }
+            val loadedDocs = linkedMapOf<String, SavedDocumentRecord>()
+            recoveredRaw.forEach { (k, rec) ->
+                val localFile = rec.localFilePath.takeIf { it.isNotBlank() }?.let { File(it) }
+                val backupFile = rec.backupFilePath.takeIf { it.isNotBlank() }?.let { File(it) }
+                    ?: extDir?.let { dir ->
+                        localFile?.name?.let { name -> File(dir, name) }
+                    }
+
+                var finalLocalPath = rec.localFilePath
+                var finalBackupPath = backupFile?.absolutePath.orEmpty()
+
+                if (localFile != null && !localFile.exists() && backupFile != null && backupFile.exists()) {
+                    val restored = runCatching {
+                        val dest = File(intDir, backupFile.name)
+                        backupFile.copyTo(dest, overwrite = true)
+                        dest.absolutePath
+                    }.getOrNull()
+                    if (!restored.isNullOrBlank()) {
+                        finalLocalPath = restored
+                        healedAny = true
+                    } else {
+                        finalLocalPath = backupFile.absolutePath
+                        healedAny = true
+                    }
+                } else if (localFile != null && localFile.exists() && backupFile != null && !backupFile.exists()) {
+                    runCatching {
+                        backupFile.parentFile?.mkdirs()
+                        localFile.copyTo(backupFile, overwrite = true)
+                        finalBackupPath = backupFile.absolutePath
+                        healedAny = true
+                    }
+                }
+
+                val healedRecord = rec.copy(
+                    localFilePath = finalLocalPath,
+                    backupFilePath = finalBackupPath
+                )
+                loadedDocs[k] = healedRecord
+                if (!map.containsKey(k)) {
+                    map[k] = "SAVED_DOCUMENT: ${healedRecord.displayName} (${healedRecord.mimeType}) | file=${healedRecord.localFilePath}"
+                    healedAny = true
+                }
+            }
+
+            if (healedAny && loadedDocs.isNotEmpty()) {
+                persistDocumentsAndFieldsLocked(appCtx, loadedDocs, map)
+            }
+
             _state.value = _state.value.copy(
                 savedUserFields = map,
                 savedDocuments = loadedDocs,
@@ -380,7 +544,7 @@ object AgentRuntimeState {
                 }
             }
         }
-        val vaultDir = File(appCtx.filesDir, "tapmind_doc_vault").apply { mkdirs() }
+        val vaultDir = File(appCtx.filesDir, DOC_VAULT_INTERNAL_DIR).apply { mkdirs() }
         val safeFileName = "${cleanKey}_${displayName.replace(Regex("[^A-Za-z0-9._-]+"), "_")}"
         val destFile = File(vaultDir, safeFileName)
         val copied = runCatching {
@@ -391,12 +555,29 @@ object AgentRuntimeState {
         }.getOrDefault(false)
         if (!copied || !destFile.exists()) return null
 
+        // Mirror permanent backup copy to phone external Documents storage (zero storage permission required)
+        val backupFilePath = runCatching {
+            val extDir = externalDocVaultDir(appCtx) ?: return@runCatching ""
+            val backupFile = File(extDir, safeFileName)
+            destFile.copyTo(backupFile, overwrite = true)
+            backupFile.absolutePath
+        }.getOrDefault("")
+
+        // Also export a user-visible permanent copy to Phone Storage -> Documents/TapMind (Android 10+)
+        exportDocumentCopyToPublicDocuments(
+            appCtx = appCtx,
+            sourceFile = destFile,
+            displayName = safeFileName,
+            mimeType = mimeType
+        )
+
         val record = SavedDocumentRecord(
             key = cleanKey,
             labelHindi = labelHindi.trim().ifBlank { displayName },
             displayName = displayName,
             mimeType = mimeType,
             localFilePath = destFile.absolutePath,
+            backupFilePath = backupFilePath,
             savedAtMs = System.currentTimeMillis()
         )
         val mergedDocs = linkedMapOf<String, SavedDocumentRecord>()
@@ -411,15 +592,7 @@ object AgentRuntimeState {
             savedDocuments = mergedDocs,
             savedUserFields = mergedFields
         )
-        runCatching {
-            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val fieldsObj = JSONObject()
-            mergedFields.forEach { (k, v) -> fieldsObj.put(k, v) }
-            prefs.edit()
-                .putString(KEY_DOCUMENTS_JSON, serializeDocumentsMap(mergedDocs))
-                .putString(KEY_VAULT_JSON, fieldsObj.toString())
-                .apply()
-        }
+        persistDocumentsAndFieldsLocked(appCtx, mergedDocs, mergedFields)
         return record
     }
 
@@ -427,8 +600,13 @@ object AgentRuntimeState {
         ensureVaultLoaded(context)
         val appCtx = context.applicationContext
         val existing = _state.value.savedDocuments[key]
-        if (existing != null && existing.localFilePath.isNotBlank()) {
-            runCatching { File(existing.localFilePath).delete() }
+        if (existing != null) {
+            if (existing.localFilePath.isNotBlank()) {
+                runCatching { File(existing.localFilePath).delete() }
+            }
+            if (existing.backupFilePath.isNotBlank()) {
+                runCatching { File(existing.backupFilePath).delete() }
+            }
         }
         val updatedDocs = _state.value.savedDocuments - key
         val updatedFields = _state.value.savedUserFields - key
@@ -436,15 +614,7 @@ object AgentRuntimeState {
             savedDocuments = updatedDocs,
             savedUserFields = updatedFields
         )
-        runCatching {
-            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val fieldsObj = JSONObject()
-            updatedFields.forEach { (k, v) -> fieldsObj.put(k, v) }
-            prefs.edit()
-                .putString(KEY_DOCUMENTS_JSON, serializeDocumentsMap(updatedDocs))
-                .putString(KEY_VAULT_JSON, fieldsObj.toString())
-                .apply()
-        }
+        persistDocumentsAndFieldsLocked(appCtx, updatedDocs, updatedFields)
     }
 
     fun getSavedUserFieldsFormatted(): String {

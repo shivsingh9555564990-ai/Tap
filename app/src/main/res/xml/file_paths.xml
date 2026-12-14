@@ -9,6 +9,9 @@
     <files-path
         name="tapmind_doc_vault"
         path="tapmind_doc_vault/" />
+    <external-files-path
+        name="tapmind_external_doc_vault"
+        path="Documents/TapMindVault/" />
     <cache-path
         name="tapmind_cache"
         path="." />

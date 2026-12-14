@@ -847,8 +847,14 @@ fun SmartBandHubScreen(
                         var pendingDeleteDoc by remember { mutableStateOf<SavedDocumentRecord?>(null) }
 
                         fun openVaultDocument(doc: SavedDocumentRecord) {
-                            val file = File(doc.localFilePath)
-                            if (!file.exists()) {
+                            val primaryFile = doc.localFilePath.takeIf { it.isNotBlank() }?.let { File(it) }
+                            val backupFile = doc.backupFilePath.takeIf { it.isNotBlank() }?.let { File(it) }
+                            val file = when {
+                                primaryFile != null && primaryFile.exists() -> primaryFile
+                                backupFile != null && backupFile.exists() -> backupFile
+                                else -> null
+                            }
+                            if (file == null) {
                                 Toast.makeText(hubContext, "फ़ाइल डिवाइस पर नहीं मिली। कृपया दोबारा सेव करें।", Toast.LENGTH_SHORT).show()
                                 return
                             }

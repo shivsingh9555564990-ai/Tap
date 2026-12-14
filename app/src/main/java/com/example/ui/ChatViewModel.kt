@@ -281,16 +281,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveDocumentToVault(key: String, labelHindi: String, uri: Uri): SavedDocumentRecord? {
-        val saved = AgentRuntimeState.saveDocumentToVaultFromUri(
-            context = getApplication(),
-            key = key,
-            labelHindi = labelHindi,
-            uri = uri
-        )
+        val saved = runCatching {
+            AgentRuntimeState.saveDocumentToVaultFromUri(
+                context = getApplication(),
+                key = key,
+                labelHindi = labelHindi,
+                uri = uri
+            )
+        }.getOrNull()
         AgentRuntimeState.update {
             it.copy(
                 lastBandHubFeedback = if (saved != null) {
-                    "📄 Document Permanently Saved: ${saved.labelHindi} (${saved.displayName}) — AI अब इसे ऑटो-यूज़ करेगा!"
+                    "📄 Document Permanently Saved on Phone Storage: ${saved.labelHindi} (${saved.displayName}) — अपने आप कभी डिलीट नहीं होगा!"
                 } else {
                     "⚠️ Document सेव नहीं हो सका — कृपया दोबारा फाइल चुनें।"
                 }
@@ -374,7 +376,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveGuardianContact(name: String, phone: String) {
-        val outcome = TapMindUtilityEngine.saveSosContact(getApplication(), name, phone)
+        val outcome = runCatching {
+            TapMindUtilityEngine.saveSosContact(getApplication(), name, phone)
+        }.getOrNull()
+        if (outcome == null) {
+            AgentRuntimeState.update {
+                it.copy(lastBandHubFeedback = "⚠️ Contact सेव करते समय समस्या आई — कृपया दोबारा कोशिश करें।")
+            }
+            return
+        }
         _sosContacts.value = outcome.contacts
         _sosSaveStatus.value = outcome.status
         val primary = outcome.contacts.firstOrNull()
@@ -383,7 +393,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         val feedback = when (outcome.status) {
             SosSaveStatus.SAVED ->
-                "✅ Saved! ${outcome.targetContact?.name} (${outcome.targetContact?.phone}) सेव हो गया • कुल ${outcome.contacts.size} SOS कॉन्टैक्ट सक्रिय।"
+                "✅ Saved Permanently on Phone Storage! ${outcome.targetContact?.name} (${outcome.targetContact?.phone}) • कुल ${outcome.contacts.size} SOS कॉन्टैक्ट सुरक्षित।"
             SosSaveStatus.ALREADY_SAVED ->
                 "ℹ️ Already Saved! ${outcome.targetContact?.name} (${outcome.targetContact?.phone}) पहले से SOS लिस्ट में सेव है।"
             SosSaveStatus.INVALID ->

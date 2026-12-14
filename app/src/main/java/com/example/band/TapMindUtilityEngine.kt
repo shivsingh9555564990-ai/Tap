@@ -18,6 +18,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.Environment
 import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.example.agent.TranslatorDirection
@@ -31,15 +32,17 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 
-@Serializable
 data class SosContact(
     val name: String,
     val phone: String
@@ -165,36 +168,129 @@ object TapMindUtilityEngine {
         }
     }
 
-    fun getSosContacts(context: Context): List<SosContact> {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val rawJson = prefs.getString(KEY_SOS_CONTACTS_JSON, "").orEmpty().trim()
-        val parsed = if (rawJson.isNotBlank()) {
-            runCatching { jsonParser.decodeFromString<List<SosContact>>(rawJson) }
-                .getOrDefault(emptyList())
-                .filter { it.phone.isNotBlank() }
-        } else {
-            emptyList()
-        }
-        if (parsed.isNotEmpty()) return parsed
+    private const val PERMANENT_VAULT_DIR = "tapmind_permanent_vault"
+    private const val EXTERNAL_VAULT_SUBDIR = "TapMindVault"
+    private const val SOS_CONTACTS_FILE_NAME = "sos_contacts.json"
 
-        // Migrate any legacy single guardian contact cleanly
+    internal fun serializeSosContacts(contacts: List<SosContact>): String {
+        val items = contacts
+            .filter { it.phone.isNotBlank() }
+            .map { contact ->
+                JsonObject(
+                    mapOf(
+                        "name" to JsonPrimitive(contact.name.trim().ifBlank { "Guardian" }),
+                        "phone" to JsonPrimitive(contact.phone.trim())
+                    )
+                )
+            }
+        return JsonArray(items).toString()
+    }
+
+    internal fun deserializeSosContacts(rawJson: String): List<SosContact> {
+        if (rawJson.isBlank()) return emptyList()
+        return runCatching {
+            val arr = jsonParser.parseToJsonElement(rawJson) as? JsonArray ?: return emptyList()
+            val out = mutableListOf<SosContact>()
+            for (element in arr) {
+                val obj = element as? JsonObject ?: continue
+                val name = (obj["name"] as? JsonPrimitive)?.contentOrNull.orEmpty().trim().ifBlank { "Guardian" }
+                val phone = (obj["phone"] as? JsonPrimitive)?.contentOrNull.orEmpty().trim()
+                if (phone.isNotBlank()) {
+                    out.add(SosContact(name = name, phone = phone))
+                }
+            }
+            out
+        }.getOrDefault(emptyList())
+    }
+
+    private fun internalSosStorageFile(appCtx: Context): File {
+        val dir = File(appCtx.filesDir, PERMANENT_VAULT_DIR).apply { mkdirs() }
+        return File(dir, SOS_CONTACTS_FILE_NAME)
+    }
+
+    private fun externalSosStorageFile(appCtx: Context): File? {
+        return runCatching {
+            val baseDir = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: return null
+            val dir = File(baseDir, EXTERNAL_VAULT_SUBDIR).apply { mkdirs() }
+            File(dir, SOS_CONTACTS_FILE_NAME)
+        }.getOrNull()
+    }
+
+    private fun writeTextAtomically(file: File, content: String) {
+        runCatching {
+            file.parentFile?.mkdirs()
+            val tmpFile = File(file.parentFile, "${file.name}.tmp")
+            tmpFile.writeText(content, Charsets.UTF_8)
+            if (!tmpFile.renameTo(file)) {
+                file.writeText(content, Charsets.UTF_8)
+                runCatching { tmpFile.delete() }
+            }
+        }
+    }
+
+    private fun readContactsFromFile(file: File?): List<SosContact> {
+        if (file == null || !file.exists() || !file.isFile) return emptyList()
+        return runCatching {
+            val text = file.readText(Charsets.UTF_8)
+            deserializeSosContacts(text)
+        }.getOrDefault(emptyList())
+    }
+
+    fun getSosContacts(context: Context): List<SosContact> {
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val rawJson = prefs.getString(KEY_SOS_CONTACTS_JSON, "").orEmpty().trim()
+        val fromPrefs = deserializeSosContacts(rawJson)
+        val internalFile = internalSosStorageFile(appCtx)
+        val externalFile = externalSosStorageFile(appCtx)
+        val fromInternal = readContactsFromFile(internalFile)
+        val fromExternal = readContactsFromFile(externalFile)
+
+        // Permanent phone-storage recovery: prefer non-empty file/prefs and auto-heal any empty copy
+        val resolved = when {
+            fromInternal.isNotEmpty() -> fromInternal
+            fromExternal.isNotEmpty() -> fromExternal
+            fromPrefs.isNotEmpty() -> fromPrefs
+            else -> emptyList()
+        }
+        if (resolved.isNotEmpty()) {
+            val needsHeal = fromPrefs.isEmpty() || !internalFile.exists() || (externalFile != null && !externalFile.exists())
+            if (needsHeal) {
+                persistSosContactsLocked(appCtx, prefs, resolved)
+            }
+            return resolved
+        }
+
+        // Migrate any legacy single guardian contact cleanly into permanent phone storage
         val legacyPhone = prefs.getString(KEY_GUARDIAN_PHONE, "").orEmpty().trim()
         val legacyName = prefs.getString(KEY_GUARDIAN_NAME, "").orEmpty().trim()
         if (legacyPhone.isNotBlank()) {
             val migrated = listOf(SosContact(name = legacyName.ifBlank { "Guardian" }, phone = legacyPhone))
-            persistSosContactsLocked(prefs, migrated)
+            persistSosContactsLocked(appCtx, prefs, migrated)
             return migrated
         }
         return emptyList()
     }
 
-    private fun persistSosContactsLocked(prefs: android.content.SharedPreferences, contacts: List<SosContact>) {
+    private fun persistSosContactsLocked(
+        appCtx: Context,
+        prefs: android.content.SharedPreferences,
+        contacts: List<SosContact>
+    ) {
+        val serialized = serializeSosContacts(contacts)
         val first = contacts.firstOrNull()
-        prefs.edit()
-            .putString(KEY_SOS_CONTACTS_JSON, jsonParser.encodeToString(contacts))
-            .putString(KEY_GUARDIAN_NAME, first?.name.orEmpty())
-            .putString(KEY_GUARDIAN_PHONE, first?.phone.orEmpty())
-            .apply()
+        // 1. Synchronous disk flush to SharedPreferences (never lost on force-stop/reboot)
+        runCatching {
+            prefs.edit()
+                .putString(KEY_SOS_CONTACTS_JSON, serialized)
+                .putString(KEY_GUARDIAN_NAME, first?.name.orEmpty())
+                .putString(KEY_GUARDIAN_PHONE, first?.phone.orEmpty())
+                .commit()
+        }
+        // 2. Permanent internal phone storage file
+        writeTextAtomically(internalSosStorageFile(appCtx), serialized)
+        // 3. Permanent external phone Documents storage mirror (zero storage permission required)
+        externalSosStorageFile(appCtx)?.let { writeTextAtomically(it, serialized) }
     }
 
     internal fun saveSosContactInMemory(
@@ -226,11 +322,12 @@ object TapMindUtilityEngine {
     }
 
     fun saveSosContact(context: Context, name: String, phone: String): SosSaveOutcome {
-        val existing = getSosContacts(context)
+        val appCtx = context.applicationContext
+        val existing = getSosContacts(appCtx)
         val outcome = saveSosContactInMemory(existing, name, phone)
         if (outcome.status == SosSaveStatus.SAVED) {
-            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            persistSosContactsLocked(prefs, outcome.contacts)
+            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            persistSosContactsLocked(appCtx, prefs, outcome.contacts)
         }
         return outcome
     }
@@ -245,16 +342,18 @@ object TapMindUtilityEngine {
     }
 
     fun setPrimarySosContact(context: Context, phone: String): List<SosContact> {
-        val updated = promotePrimarySosContactInMemory(getSosContacts(context), phone)
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        persistSosContactsLocked(prefs, updated)
+        val appCtx = context.applicationContext
+        val updated = promotePrimarySosContactInMemory(getSosContacts(appCtx), phone)
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        persistSosContactsLocked(appCtx, prefs, updated)
         return updated
     }
 
     fun removeSosContact(context: Context, phone: String): List<SosContact> {
-        val updated = removeSosContactInMemory(getSosContacts(context), phone)
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        persistSosContactsLocked(prefs, updated)
+        val appCtx = context.applicationContext
+        val updated = removeSosContactInMemory(getSosContacts(appCtx), phone)
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        persistSosContactsLocked(appCtx, prefs, updated)
         return updated
     }
 
