@@ -764,30 +764,36 @@ object AppLauncherHelper {
     }
 
     /**
-     * Real SMS Tool supporting single OR multiple comma/semicolon-separated phone numbers.
+     * Real SMS Tool: uses clean single-recipient `smsto:<number>` URI (no invalid semicolon/address
+     * multi-recipient extras) so Google Messages & OEM SMS apps always open ready to tap Send.
      */
     fun openSmsComposer(context: Context, rawRecipients: String, messageBody: String): String {
-        val numbers = rawRecipients
+        val firstNumber = rawRecipients
             .split(',', ';', '\n')
-            .map { part -> part.trim().filter { it.isDigit() || it == '+' } }
-            .filter { it.isNotBlank() }
-            .distinct()
-        val uri = if (numbers.isNotEmpty()) {
-            Uri.parse("smsto:${numbers.joinToString(";")}")
-        } else {
-            Uri.parse("smsto:")
-        }
+            .map { part ->
+                val trimmed = part.trim()
+                val hasPlus = trimmed.startsWith("+")
+                val digits = trimmed.filter { it.isDigit() }
+                if (digits.isBlank()) "" else if (hasPlus) "+$digits" else digits
+            }
+            .firstOrNull { it.isNotBlank() }
+            .orEmpty()
+        val uri = Uri.fromParts("smsto", firstNumber, null)
         val smsIntent = Intent(Intent.ACTION_SENDTO, uri).apply {
             if (messageBody.isNotBlank()) {
                 putExtra("sms_body", messageBody)
-                putExtra(Intent.EXTRA_TEXT, messageBody)
-            }
-            if (numbers.size > 1) {
-                putExtra("address", numbers.joinToString(","))
             }
         }
-        return if (startActivitySafely(context, smsIntent)) {
-            val targetDesc = if (numbers.isEmpty()) "SMS composer" else numbers.joinToString(", ")
+        val launched = startActivitySafely(context, smsIntent) || startActivitySafely(
+            context,
+            Intent(Intent.ACTION_VIEW, Uri.fromParts("sms", firstNumber, null)).apply {
+                if (messageBody.isNotBlank()) {
+                    putExtra("sms_body", messageBody)
+                }
+            }
+        )
+        return if (launched) {
+            val targetDesc = firstNumber.ifBlank { "SMS composer" }
             "Opened SMS composer for [$targetDesc] with prefilled message"
         } else {
             "Failed to open SMS app"

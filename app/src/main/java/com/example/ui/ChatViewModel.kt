@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -120,6 +121,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _sosSaveStatus = MutableStateFlow<SosSaveStatus?>(null)
     val sosSaveStatus: StateFlow<SosSaveStatus?> = _sosSaveStatus.asStateFlow()
+
+    private val _isDispatchingSos = MutableStateFlow(false)
+    val isDispatchingSos: StateFlow<Boolean> = _isDispatchingSos.asStateFlow()
 
     private val _guardianName = MutableStateFlow(TapMindUtilityEngine.getGuardianName(application))
     val guardianName: StateFlow<String> = _guardianName.asStateFlow()
@@ -400,12 +404,63 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setPrimarySosContact(phone: String) {
+        val updated = TapMindUtilityEngine.setPrimarySosContact(getApplication(), phone)
+        _sosContacts.value = updated
+        val primary = updated.firstOrNull()
+        _guardianName.value = primary?.name.orEmpty()
+        _guardianPhone.value = primary?.phone.orEmpty()
+        if (primary != null) {
+            AgentRuntimeState.update {
+                it.copy(
+                    lastBandHubFeedback = "⭐ Primary SOS Contact सेट हुआ: ${primary.name} (${primary.phone}) — अब 1-tap SOS सीधा इसी नंबर पर जाएगा।"
+                )
+            }
+        }
+    }
+
     fun resetSosSaveStatus() {
         _sosSaveStatus.value = null
     }
 
-    fun triggerEmergencySos() {
-        TapMindAgentService.triggerEmergencySosAction(getApplication())
+    fun triggerEmergencySos(
+        activityContext: Context = getApplication(),
+        targetPhone: String? = null
+    ) {
+        if (_isDispatchingSos.value) return
+        viewModelScope.launch {
+            _isDispatchingSos.value = true
+            try {
+                AgentRuntimeState.update {
+                    it.copy(
+                        liveStatusLine = "📍 Live Exact GPS लोकेशन लॉक हो रही है...",
+                        activeActionBadge = "SOS GPS 📡",
+                        lastBandHubFeedback = "📡 Live Exact GPS लोकेशन लॉक की जा रही है — अभी 1 नंबर पर SMS खुलेगा..."
+                    )
+                }
+                val result = TapMindUtilityEngine.dispatchEmergencySosSuspend(
+                    context = activityContext,
+                    targetPhoneOverride = targetPhone
+                )
+                withContext(Dispatchers.IO) {
+                    repository.addSystemMessage(text = result.displaySummary, badge = "EMERGENCY SOS 🚨")
+                }
+                AgentRuntimeState.update {
+                    it.copy(
+                        liveStatusLine = result.spokenHindi,
+                        activeActionBadge = "SOS 🚨",
+                        lastBandHubFeedback = result.displaySummary
+                    )
+                }
+                TapMindAgentService.speakStrictlyOnBand(
+                    context = getApplication(),
+                    text = result.spokenHindi,
+                    languageTag = "hi-IN"
+                )
+            } finally {
+                _isDispatchingSos.value = false
+            }
+        }
     }
 
     // Strictly separated Chat Sessions (Task vs Normal)

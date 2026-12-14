@@ -130,7 +130,10 @@ class TapMindAgentService : Service() {
                         "Ringing alarm stopped"
                     }
                     "trigger_sos" -> {
-                        val res = TapMindUtilityEngine.dispatchEmergencySos(applicationContext)
+                        val res = TapMindUtilityEngine.dispatchEmergencySosSuspend(applicationContext)
+                        if (res.guardianPhone.isNotBlank()) {
+                            postEmergencySosActionNotification(res)
+                        }
                         chatRepository.addSystemMessage(text = res.displaySummary, badge = "EMERGENCY SOS 🚨")
                         AgentRuntimeState.update {
                             it.copy(
@@ -1769,7 +1772,16 @@ class TapMindAgentService : Service() {
 
     private fun triggerEmergencySosInService() {
         serviceScope.launch {
-            val result = TapMindUtilityEngine.dispatchEmergencySos(applicationContext)
+            AgentRuntimeState.update {
+                it.copy(
+                    liveStatusLine = "📍 Live Exact GPS लोकेशन लॉक हो रही है...",
+                    activeActionBadge = "SOS GPS 📡"
+                )
+            }
+            val result = TapMindUtilityEngine.dispatchEmergencySosSuspend(applicationContext)
+            if (result.guardianPhone.isNotBlank()) {
+                postEmergencySosActionNotification(result)
+            }
             chatRepository.addSystemMessage(text = result.displaySummary, badge = "EMERGENCY SOS 🚨")
             AgentRuntimeState.update {
                 it.copy(
@@ -5586,6 +5598,36 @@ class TapMindAgentService : Service() {
         }
     }
 
+    private fun postEmergencySosActionNotification(result: com.example.band.SosDispatchResult) {
+        if (result.guardianPhone.isBlank()) return
+        val smsIntent = TapMindUtilityEngine.buildSingleRecipientSmsIntent(
+            rawPhone = result.guardianPhone,
+            sosBody = result.smsBody,
+            addNewTaskFlag = true
+        )
+        val smsPendingIntent = PendingIntent.getActivity(
+            this,
+            205,
+            smsIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val recipientTitle = result.guardianName.ifBlank { result.guardianPhone }
+        val sosNotification = NotificationCompat.Builder(this, TASK_COMPLETE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_tapmind)
+            .setContentTitle("🚨 Emergency SOS Ready → $recipientTitle")
+            .setContentText("Tap to open SMS (${result.guardianPhone}) with live exact GPS & press Send")
+            .setStyle(NotificationCompat.BigTextStyle().bigText(result.displaySummary))
+            .setContentIntent(smsPendingIntent)
+            .addAction(android.R.drawable.ic_menu_send, "Send SOS SMS", smsPendingIntent)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .build()
+        runCatching {
+            notificationManager.notify(SOS_NOTIFICATION_ID, sosNotification)
+        }
+    }
+
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -5667,6 +5709,7 @@ class TapMindAgentService : Service() {
         const val TASK_COMPLETE_NOTIFICATION_ID = 4042
         const val ALARM_NOTIFICATION_ID = 4043
         private const val ALARM_BACKUP_REQUEST_CODE = 4044
+        const val SOS_NOTIFICATION_ID = 4045
         const val USE_EVENT_DRIVEN_STEP_VERIFICATION = true
 
         @Volatile

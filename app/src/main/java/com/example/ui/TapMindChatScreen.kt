@@ -188,6 +188,7 @@ fun TapMindChatScreen(
     val guardianPhone by viewModel.guardianPhone.collectAsStateWithLifecycle()
     val sosContacts by viewModel.sosContacts.collectAsStateWithLifecycle()
     val sosSaveStatus by viewModel.sosSaveStatus.collectAsStateWithLifecycle()
+    val isDispatchingSos by viewModel.isDispatchingSos.collectAsStateWithLifecycle()
 
     var showProviderSheet by remember { mutableStateOf(false) }
     var showChatSessionsSheet by remember { mutableStateOf(false) }
@@ -493,6 +494,7 @@ fun TapMindChatScreen(
                         guardianPhone = guardianPhone,
                         sosContacts = sosContacts,
                         sosSaveStatus = sosSaveStatus,
+                        isDispatchingSos = isDispatchingSos,
                         onRequestBluetoothPermission = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                                 bluetoothPermissionLauncher.launch(
@@ -532,8 +534,9 @@ fun TapMindChatScreen(
                         onDeleteDocumentFromVault = { key -> viewModel.removeDocumentFromVault(key) },
                         onSaveGuardian = { n, p -> viewModel.saveGuardianContact(n, p) },
                         onRemoveSosContact = { p -> viewModel.removeSosContact(p) },
+                        onSetPrimarySosContact = { p -> viewModel.setPrimarySosContact(p) },
                         onResetSosSaveStatus = { viewModel.resetSosSaveStatus() },
-                        onTriggerSos = { viewModel.triggerEmergencySos() },
+                        onTriggerSos = { targetPhone -> viewModel.triggerEmergencySos(context, targetPhone) },
                         onClearFeedback = { viewModel.clearBandHubFeedback() }
                     )
                 }

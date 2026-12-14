@@ -1446,15 +1446,24 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun multiContactSosHelpers_deduplicateAndFormatMultiRecipientUri() {
+    fun singleRecipientSosHelpers_sanitizeSingleNumberFormatExactLocationAndPromotePrimary() {
         assertEquals(
             com.example.band.TapMindUtilityEngine.normalizePhoneKey("+91 98765-43210"),
             com.example.band.TapMindUtilityEngine.normalizePhoneKey("9876543210")
         )
-        val uriString = com.example.band.TapMindUtilityEngine.buildMultiRecipientSmsUriString(
-            listOf("+91 98765 43210", "9123456789", "9876543210")
+        // Strictly 1 recipient number only (strips spaces, dashes, and any accidental secondary numbers after ; or ,)
+        assertEquals(
+            "+919876543210",
+            com.example.band.TapMindUtilityEngine.sanitizeSinglePhoneNumber("+91 98765-43210; 9123456789")
         )
-        assertEquals("smsto:+919876543210;9123456789", uriString)
+        assertEquals(
+            "smsto:+919876543210",
+            com.example.band.TapMindUtilityEngine.buildSingleRecipientSmsUriString("+91 98765 43210")
+        )
+        assertEquals(
+            "https://maps.google.com/?q=28.613939,77.209021",
+            com.example.band.TapMindUtilityEngine.formatExactLocationMapsLink(28.6139391, 77.2090212)
+        )
 
         val invalid = com.example.band.TapMindUtilityEngine.saveSosContactInMemory(emptyList(), "Test", "12")
         assertEquals(com.example.band.SosSaveStatus.INVALID, invalid.status)
@@ -1471,7 +1480,11 @@ class ExampleUnitTest {
         assertEquals(com.example.band.SosSaveStatus.SAVED, secondSave.status)
         assertEquals(2, secondSave.contacts.size)
 
-        val afterRemove = com.example.band.TapMindUtilityEngine.removeSosContactInMemory(secondSave.contacts, "+919876543210")
+        val promoted = com.example.band.TapMindUtilityEngine.promotePrimarySosContactInMemory(secondSave.contacts, "9123456789")
+        assertEquals("Mummy", promoted.first().name)
+        assertEquals("Papa", promoted[1].name)
+
+        val afterRemove = com.example.band.TapMindUtilityEngine.removeSosContactInMemory(promoted, "+919876543210")
         assertEquals(1, afterRemove.size)
         assertEquals("Mummy", afterRemove.first().name)
     }

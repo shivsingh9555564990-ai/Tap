@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
@@ -48,6 +49,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -99,6 +101,7 @@ fun SmartBandHubScreen(
     guardianPhone: String,
     sosContacts: List<SosContact>,
     sosSaveStatus: SosSaveStatus?,
+    isDispatchingSos: Boolean = false,
     onRequestBluetoothPermission: () -> Unit,
     onRequestLocationPermission: () -> Unit,
     onRequestMicPermission: () -> Unit,
@@ -120,8 +123,9 @@ fun SmartBandHubScreen(
     onDeleteDocumentFromVault: (key: String) -> Unit,
     onSaveGuardian: (name: String, phone: String) -> Unit,
     onRemoveSosContact: (phone: String) -> Unit,
+    onSetPrimarySosContact: (phone: String) -> Unit = {},
     onResetSosSaveStatus: () -> Unit,
-    onTriggerSos: () -> Unit,
+    onTriggerSos: (targetPhone: String?) -> Unit,
     onClearFeedback: () -> Unit
 ) {
     var memoryKey by remember { mutableStateOf("") }
@@ -992,7 +996,7 @@ fun SmartBandHubScreen(
                         )
                     }
                     Text(
-                        text = "Add multiple emergency numbers. Say \"Emergency SOS\" or tap below to send your live GPS alert to all saved contacts at once.",
+                        text = "Sends live exact GPS location to 1 contact at a time (zero SMS errors). Tap any saved contact to set as Primary, or tap the Send icon beside a contact to open SMS immediately.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1083,29 +1087,76 @@ fun SmartBandHubScreen(
                     if (sosContacts.isNotEmpty()) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             sosContacts.forEachIndexed { idx, contact ->
+                                val isPrimary = idx == 0
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                                    border = BorderStroke(1.dp, TapMindErrorRose.copy(alpha = 0.25f)),
-                                    modifier = Modifier.fillMaxWidth()
+                                    color = if (isPrimary) {
+                                        TapMindSuccessGreen.copy(alpha = 0.10f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                    },
+                                    border = BorderStroke(
+                                        width = if (isPrimary) 1.3.dp else 1.dp,
+                                        color = if (isPrimary) {
+                                            TapMindSuccessGreen.copy(alpha = 0.65f)
+                                        } else {
+                                            TapMindErrorRose.copy(alpha = 0.25f)
+                                        }
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onSetPrimarySosContact(contact.phone) }
+                                        .testTag("sos_contact_row_$idx")
                                 ) {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "${idx + 1}. ${contact.name}",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = "${idx + 1}. ${contact.name}",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (isPrimary) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = TapMindSuccessGreen.copy(alpha = 0.22f)
+                                                    ) {
+                                                        Text(
+                                                            text = "PRIMARY",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = TapMindSuccessGreen,
+                                                            fontWeight = FontWeight.Bold,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             Text(
                                                 text = contact.phone,
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onTriggerSos(contact.phone) },
+                                            enabled = !isDispatchingSos,
+                                            modifier = Modifier.testTag("send_sos_contact_$idx")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                                contentDescription = "Send SOS to ${contact.name}",
+                                                tint = TapMindErrorRose
                                             )
                                         }
                                         IconButton(
@@ -1115,7 +1166,7 @@ fun SmartBandHubScreen(
                                             Icon(
                                                 imageVector = Icons.Default.DeleteOutline,
                                                 contentDescription = "Remove SOS contact",
-                                                tint = TapMindErrorRose
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                         }
                                     }
@@ -1124,21 +1175,43 @@ fun SmartBandHubScreen(
                         }
                     }
 
+                    val primaryContact = sosContacts.firstOrNull()
                     Button(
-                        onClick = onTriggerSos,
+                        onClick = { onTriggerSos(null) },
+                        enabled = !isDispatchingSos,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("trigger_sos_button"),
                         colors = ButtonDefaults.buttonColors(containerColor = TapMindErrorRose)
                     ) {
-                        Icon(Icons.Default.Emergency, contentDescription = null, tint = Color.White)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        val sosBtnText = if (sosContacts.size > 1) {
-                            "Send Emergency SOS (${sosContacts.size} Contacts)"
+                        if (isDispatchingSos) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Locking Live Exact GPS...",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold
+                            )
                         } else {
-                            "Trigger Emergency SOS Now"
+                            Icon(Icons.Default.Emergency, contentDescription = null, tint = Color.White)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            val sosBtnText = if (primaryContact != null) {
+                                "Send Live SOS → ${primaryContact.name}"
+                            } else {
+                                "Trigger Emergency SOS Now"
+                            }
+                            Text(
+                                text = sosBtnText,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        Text(sosBtnText, color = Color.White, fontWeight = FontWeight.Bold)
                     }
                 }
             }

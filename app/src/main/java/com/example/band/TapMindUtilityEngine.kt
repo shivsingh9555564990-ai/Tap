@@ -2,24 +2,42 @@ package com.example.band
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.location.Geocoder
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.example.agent.TranslatorDirection
+import com.google.android.gms.location.CurrentLocationRequest
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 @Serializable
 data class SosContact(
@@ -58,7 +76,11 @@ sealed class LocalUtilityMatch {
 data class SosDispatchResult(
     val launchedSmsComposer: Boolean,
     val guardianPhone: String,
+    val guardianName: String = "",
     val locationLink: String?,
+    val isLiveFreshLocation: Boolean = false,
+    val accuracyMeters: Int? = null,
+    val smsBody: String = "",
     val displaySummary: String,
     val spokenHindi: String
 )
@@ -86,12 +108,61 @@ object TapMindUtilityEngine {
         }
     }
 
-    internal fun buildMultiRecipientSmsUriString(phones: List<String>): String {
-        val clean = phones
-            .map { raw -> raw.trim().filter { it.isDigit() || it == '+' } }
-            .filter { it.isNotBlank() }
-            .distinctBy { normalizePhoneKey(it) }
-        return if (clean.isEmpty()) "smsto:" else "smsto:${clean.joinToString(";")}"
+    /**
+     * Sanitizes a single phone number strictly for Android `smsto:` URI (leading `+` + digits only).
+     * Never returns semicolons, commas, spaces, or multiple numbers so SMS apps never show recipient errors.
+     */
+    internal fun sanitizeSinglePhoneNumber(rawPhone: String): String {
+        val trimmed = rawPhone.trim()
+        if (trimmed.isBlank()) return ""
+        val firstPart = trimmed.split(',', ';', '\n').firstOrNull().orEmpty().trim()
+        val hasLeadingPlus = firstPart.startsWith("+")
+        val digitsOnly = firstPart.filter { it.isDigit() }
+        if (digitsOnly.isBlank()) return ""
+        return if (hasLeadingPlus) "+$digitsOnly" else digitsOnly
+    }
+
+    /**
+     * Builds a strict single-recipient `smsto:<number>` URI string (1 contact per SOS dispatch)
+     * so Google Messages and all Android OEM SMS apps open cleanly with zero recipient errors.
+     */
+    internal fun buildSingleRecipientSmsUriString(rawPhone: String): String {
+        val clean = sanitizeSinglePhoneNumber(rawPhone)
+        return if (clean.isBlank()) "smsto:" else "smsto:$clean"
+    }
+
+    internal fun formatExactLocationMapsLink(latitude: Double, longitude: Double): String {
+        val latStr = String.format(Locale.US, "%.6f", latitude)
+        val lngStr = String.format(Locale.US, "%.6f", longitude)
+        return "https://maps.google.com/?q=$latStr,$lngStr"
+    }
+
+    internal fun buildSosMessageBody(
+        location: Location?,
+        addressLine: String?,
+        batteryPct: Int
+    ): String {
+        return buildString {
+            append("🚨 EMERGENCY SOS! I need help immediately.")
+            if (location != null) {
+                val latStr = String.format(Locale.US, "%.6f", location.latitude)
+                val lngStr = String.format(Locale.US, "%.6f", location.longitude)
+                val mapsLink = formatExactLocationMapsLink(location.latitude, location.longitude)
+                append("\n📍 Live Exact Location: $mapsLink")
+                val acc = if (location.hasAccuracy() && location.accuracy > 0f) {
+                    " (±${location.accuracy.toInt()}m)"
+                } else {
+                    ""
+                }
+                append("\n🧭 GPS: $latStr, $lngStr$acc")
+                if (!addressLine.isNullOrBlank()) {
+                    append("\n📌 Area: ${addressLine.take(120)}")
+                }
+            } else {
+                append("\n📍 GPS Location unavailable (enable Location/GPS on phone).")
+            }
+            append("\n🔋 Battery: $batteryPct%")
+        }
     }
 
     fun getSosContacts(context: Context): List<SosContact> {
@@ -162,6 +233,22 @@ object TapMindUtilityEngine {
             persistSosContactsLocked(prefs, outcome.contacts)
         }
         return outcome
+    }
+
+    internal fun promotePrimarySosContactInMemory(
+        existing: List<SosContact>,
+        phone: String
+    ): List<SosContact> {
+        val targetKey = normalizePhoneKey(phone)
+        val match = existing.firstOrNull { normalizePhoneKey(it.phone) == targetKey } ?: return existing
+        return listOf(match) + existing.filterNot { normalizePhoneKey(it.phone) == targetKey }
+    }
+
+    fun setPrimarySosContact(context: Context, phone: String): List<SosContact> {
+        val updated = promotePrimarySosContactInMemory(getSosContacts(context), phone)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        persistSosContactsLocked(prefs, updated)
+        return updated
     }
 
     fun removeSosContact(context: Context, phone: String): List<SosContact> {
@@ -379,73 +466,396 @@ object TapMindUtilityEngine {
     }
 
     /**
-     * Play-policy compliant Emergency SOS:
-     * Fetches real GPS/Network last known location (when location permission is granted),
-     * constructs an SOS alert message with Google Maps link, and opens the SMS composer
-     * (`ACTION_SENDTO` `smsto:`) without requiring restricted `SEND_SMS`.
+     * Creates a strictly single-recipient Android SMS composer Intent (`ACTION_SENDTO` `smsto:<singleNumber>`).
+     * Never packs multiple numbers or non-standard `address` extras so Google Messages & OEM SMS apps
+     * open directly to that 1 recipient thread with the live GPS message prefilled, ready to tap Send.
+     */
+    fun buildSingleRecipientSmsIntent(
+        rawPhone: String,
+        sosBody: String,
+        addNewTaskFlag: Boolean
+    ): Intent {
+        val cleanPhone = sanitizeSinglePhoneNumber(rawPhone)
+        val smsUri = Uri.fromParts("smsto", cleanPhone, null)
+        return Intent(Intent.ACTION_SENDTO, smsUri).apply {
+            putExtra("sms_body", sosBody)
+            if (addNewTaskFlag) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+        }
+    }
+
+    private fun launchSingleRecipientSmsComposer(
+        context: Context,
+        cleanPhone: String,
+        sosBody: String
+    ): Boolean {
+        val addNewTask = context !is Activity
+        val primaryIntent = buildSingleRecipientSmsIntent(
+            rawPhone = cleanPhone,
+            sosBody = sosBody,
+            addNewTaskFlag = addNewTask
+        )
+        val launchedPrimary = runCatching {
+            context.startActivity(primaryIntent)
+            true
+        }.getOrDefault(false)
+        if (launchedPrimary) return true
+
+        // Fallback 1: Standard `sms:` VIEW intent for older OEM SMS apps
+        val viewSmsIntent = Intent(Intent.ACTION_VIEW, Uri.fromParts("sms", cleanPhone, null)).apply {
+            putExtra("sms_body", sosBody)
+            if (addNewTask) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+        }
+        val launchedView = runCatching {
+            context.startActivity(viewSmsIntent)
+            true
+        }.getOrDefault(false)
+        if (launchedView) return true
+
+        // Fallback 2: Plain text share sheet if no SMS app exists on device (e.g. Wi-Fi tablet)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, "To: $cleanPhone\n$sosBody")
+            if (addNewTask) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        return runCatching {
+            context.startActivity(shareIntent)
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Play-policy compliant Single-Recipient Emergency SOS with Live Exact Location:
+     * 1. Locks a fresh real-time high-accuracy GPS/Fused location fix right now (with fast fallback).
+     * 2. Formats exact 6-decimal Google Maps pin + accuracy + optional area name + battery %.
+     * 3. Opens the SMS app strictly for ONE contact (`smsto:<number>`) with zero multi-recipient error
+     *    so pressing Send dispatches immediately.
      */
     @SuppressLint("MissingPermission")
-    fun dispatchEmergencySos(context: Context): SosDispatchResult {
-        val contacts = getSosContacts(context)
-        val phones = contacts.map { it.phone.trim() }.filter { it.isNotBlank() }
-        val namesLabel = contacts.joinToString(", ") { "${it.name} (${it.phone})" }
-        val location = getBestLastKnownLocation(context)
-        val mapsLink = location?.let {
-            "https://maps.google.com/?q=${it.latitude},${it.longitude}"
-        }
-        val (batteryPct, _) = readBatteryInfo(context)
-
-        val sosBody = buildString {
-            append("🚨 EMERGENCY SOS from TapMind Smart Band! I need help immediately.")
-            if (mapsLink != null) {
-                append("\n📍 Live Location: $mapsLink")
-            } else {
-                append("\n📍 Location unavailable (grant Location permission for GPS link).")
-            }
-            append("\n🔋 Phone Battery: $batteryPct%")
+    suspend fun dispatchEmergencySosSuspend(
+        context: Context,
+        targetPhoneOverride: String? = null
+    ): SosDispatchResult {
+        val appCtx = context.applicationContext
+        val contacts = getSosContacts(appCtx)
+        val chosenContact = if (!targetPhoneOverride.isNullOrBlank()) {
+            val targetKey = normalizePhoneKey(targetPhoneOverride)
+            contacts.firstOrNull { normalizePhoneKey(it.phone) == targetKey }
+                ?: SosContact(name = "Emergency Contact", phone = targetPhoneOverride.trim())
+        } else {
+            contacts.firstOrNull()
         }
 
-        if (phones.isEmpty()) {
+        val (location, isFreshFix) = getFreshExactLocationSuspend(appCtx, timeoutMs = 4200L)
+        val addressLine = if (location != null) {
+            resolveShortAddressLineSuspend(appCtx, location.latitude, location.longitude)
+        } else {
+            null
+        }
+        val mapsLink = location?.let { formatExactLocationMapsLink(it.latitude, it.longitude) }
+        val accuracyMeters = location?.takeIf { it.hasAccuracy() && it.accuracy > 0f }?.accuracy?.toInt()
+        val (batteryPct, _) = readBatteryInfo(appCtx)
+        val sosBody = buildSosMessageBody(location = location, addressLine = addressLine, batteryPct = batteryPct)
+
+        val cleanPhone = chosenContact?.let { sanitizeSinglePhoneNumber(it.phone) }.orEmpty()
+        if (chosenContact == null || cleanPhone.isBlank()) {
             return SosDispatchResult(
                 launchedSmsComposer = false,
                 guardianPhone = "",
+                guardianName = "",
                 locationLink = mapsLink,
-                displaySummary = "⚠️ Emergency SOS: पहले Band Hub में कम से कम 1 SOS कॉन्टैक्ट नंबर सेव करें।\n$sosBody",
-                spokenHindi = "इमरजेंसी एसओएस के लिए पहले बैंड हब में कम से कम एक कॉन्टैक्ट नंबर सेव करें।"
+                isLiveFreshLocation = isFreshFix,
+                accuracyMeters = accuracyMeters,
+                smsBody = sosBody,
+                displaySummary = "⚠️ Emergency SOS: पहले Band Hub में 1 SOS कॉन्टैक्ट नंबर सेव करें।\n$sosBody",
+                spokenHindi = "इमरजेंसी एसओएस के लिए पहले बैंड हब में एक कॉन्टैक्ट नंबर सेव करें।"
             )
         }
 
-        val multiSmsUri = buildMultiRecipientSmsUriString(phones)
-        val smsIntent = Intent(Intent.ACTION_SENDTO).apply {
-            data = Uri.parse(multiSmsUri)
-            putExtra("sms_body", sosBody)
-            putExtra(Intent.EXTRA_TEXT, sosBody)
-            if (phones.size > 1) {
-                putExtra("address", phones.joinToString(","))
-            }
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val launched = withContext(Dispatchers.Main) {
+            launchSingleRecipientSmsComposer(
+                context = context,
+                cleanPhone = cleanPhone,
+                sosBody = sosBody
+            )
         }
-        val launched = runCatching {
-            context.applicationContext.startActivity(smsIntent)
-            true
-        }.getOrDefault(false)
+
+        val locTag = when {
+            location == null -> "Location permission/GPS बंद है"
+            isFreshFix -> "Live Exact GPS${accuracyMeters?.let { " (±${it}m)" }.orEmpty()}"
+            else -> "Last Known GPS${accuracyMeters?.let { " (±${it}m)" }.orEmpty()}"
+        }
 
         val spoken = if (launched) {
-            if (contacts.size == 1) {
-                "इमरजेंसी एसओएस तैयार है। ${contacts.first().name} के लिए लोकेशन के साथ मैसेज खोल दिया गया है।"
-            } else {
-                "इमरजेंसी एसओएस तैयार है। एक साथ ${contacts.size} लोगों के लिए लोकेशन के साथ मैसेज खोल दिया गया है।"
-            }
+            "इमरजेंसी एसओएस तैयार है। ${chosenContact.name} के नंबर पर आपकी लाइव लोकेशन के साथ मैसेज खुल गया है, बस सेंड दबाएँ।"
+        } else {
+            "इमरजेंसी एसओएस लोकेशन तैयार है, लेकिन इस फ़ोन में मैसेज ऐप नहीं खुल सका।"
+        }
+
+        return SosDispatchResult(
+            launchedSmsComposer = launched,
+            guardianPhone = cleanPhone,
+            guardianName = chosenContact.name,
+            locationLink = mapsLink,
+            isLiveFreshLocation = isFreshFix,
+            accuracyMeters = accuracyMeters,
+            smsBody = sosBody,
+            displaySummary = "🚨 Emergency SOS → ${chosenContact.name} ($cleanPhone) • $locTag\n$sosBody",
+            spokenHindi = spoken
+        )
+    }
+
+    /**
+     * Synchronous wrapper (uses best last known location immediately without blocking main thread).
+     * Prefer [dispatchEmergencySosSuspend] whenever called inside a coroutine for live exact GPS.
+     */
+    @SuppressLint("MissingPermission")
+    fun dispatchEmergencySos(
+        context: Context,
+        targetPhoneOverride: String? = null
+    ): SosDispatchResult {
+        val appCtx = context.applicationContext
+        val contacts = getSosContacts(appCtx)
+        val chosenContact = if (!targetPhoneOverride.isNullOrBlank()) {
+            val targetKey = normalizePhoneKey(targetPhoneOverride)
+            contacts.firstOrNull { normalizePhoneKey(it.phone) == targetKey }
+                ?: SosContact(name = "Emergency Contact", phone = targetPhoneOverride.trim())
+        } else {
+            contacts.firstOrNull()
+        }
+
+        val location = getBestLastKnownLocation(appCtx)
+        val mapsLink = location?.let { formatExactLocationMapsLink(it.latitude, it.longitude) }
+        val accuracyMeters = location?.takeIf { it.hasAccuracy() && it.accuracy > 0f }?.accuracy?.toInt()
+        val (batteryPct, _) = readBatteryInfo(appCtx)
+        val sosBody = buildSosMessageBody(location = location, addressLine = null, batteryPct = batteryPct)
+
+        val cleanPhone = chosenContact?.let { sanitizeSinglePhoneNumber(it.phone) }.orEmpty()
+        if (chosenContact == null || cleanPhone.isBlank()) {
+            return SosDispatchResult(
+                launchedSmsComposer = false,
+                guardianPhone = "",
+                guardianName = "",
+                locationLink = mapsLink,
+                isLiveFreshLocation = false,
+                accuracyMeters = accuracyMeters,
+                smsBody = sosBody,
+                displaySummary = "⚠️ Emergency SOS: पहले Band Hub में 1 SOS कॉन्टैक्ट नंबर सेव करें।\n$sosBody",
+                spokenHindi = "इमरजेंसी एसओएस के लिए पहले बैंड हब में एक कॉन्टैक्ट नंबर सेव करें।"
+            )
+        }
+
+        val launched = launchSingleRecipientSmsComposer(
+            context = context,
+            cleanPhone = cleanPhone,
+            sosBody = sosBody
+        )
+        val spoken = if (launched) {
+            "इमरजेंसी एसओएस तैयार है। ${chosenContact.name} के लिए लोकेशन के साथ मैसेज खोल दिया गया है।"
         } else {
             "इमरजेंसी एसओएस लोकेशन तैयार है, लेकिन मैसेज ऐप नहीं खुल सका।"
         }
         return SosDispatchResult(
             launchedSmsComposer = launched,
-            guardianPhone = phones.joinToString(", "),
+            guardianPhone = cleanPhone,
+            guardianName = chosenContact.name,
             locationLink = mapsLink,
-            displaySummary = "🚨 Emergency SOS (${contacts.size} contact${if (contacts.size > 1) "s" else ""}) → $namesLabel\n$sosBody",
+            isLiveFreshLocation = false,
+            accuracyMeters = accuracyMeters,
+            smsBody = sosBody,
+            displaySummary = "🚨 Emergency SOS → ${chosenContact.name} ($cleanPhone)\n$sosBody",
             spokenHindi = spoken
         )
+    }
+
+    /**
+     * Fetches a LIVE, high-accuracy location fix using FusedLocationProviderClient AND Android native
+     * GPS/Network LocationManager in parallel, falling back cleanly to the freshest cached fix if indoors.
+     */
+    @SuppressLint("MissingPermission")
+    private suspend fun getFreshExactLocationSuspend(
+        context: Context,
+        timeoutMs: Long = 4200L
+    ): Pair<Location?, Boolean> {
+        val hasFine = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return null to false
+
+        val freshFix = withTimeoutOrNull(timeoutMs) {
+            coroutineScope {
+                val fusedDeferred = async(Dispatchers.IO) {
+                    requestFusedCurrentLocation(context, hasFine)
+                }
+                val nativeDeferred = async(Dispatchers.IO) {
+                    requestNativeCurrentLocation(context, hasFine)
+                }
+
+                // Prefer Fused high-accuracy fix first (fast Wi-Fi + Cell + GPS pinpoint)
+                val fused = withTimeoutOrNull(2800L) { fusedDeferred.await() }
+                if (fused != null && (!fused.hasAccuracy() || fused.accuracy <= 65f)) {
+                    nativeDeferred.cancel()
+                    return@coroutineScope fused
+                }
+                val native = withTimeoutOrNull(1400L) { nativeDeferred.await() }
+                pickMoreAccurateRecentLocation(fused, native)
+            }
+        }
+
+        if (freshFix != null) {
+            return freshFix to true
+        }
+
+        // Fallback: freshest last-known fix from Fused + LocationManager
+        val fusedLast = withTimeoutOrNull(700L) { requestFusedLastKnownLocation(context) }
+        val nativeLast = getBestLastKnownLocation(context)
+        val bestFallback = pickMoreAccurateRecentLocation(fusedLast, nativeLast)
+        return bestFallback to false
+    }
+
+    private fun pickMoreAccurateRecentLocation(a: Location?, b: Location?): Location? {
+        if (a == null) return b
+        if (b == null) return a
+        val timeDeltaMs = a.time - b.time
+        if (timeDeltaMs > 45_000L) return a
+        if (timeDeltaMs < -45_000L) return b
+        val accA = if (a.hasAccuracy()) a.accuracy else Float.MAX_VALUE
+        val accB = if (b.hasAccuracy()) b.accuracy else Float.MAX_VALUE
+        return if (accA <= accB) a else b
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun requestFusedCurrentLocation(context: Context, hasFine: Boolean): Location? {
+        val result = CompletableDeferred<Location?>()
+        val cts = CancellationTokenSource()
+        try {
+            val client = LocationServices.getFusedLocationProviderClient(context)
+            val request = CurrentLocationRequest.Builder()
+                .setPriority(
+                    if (hasFine) Priority.PRIORITY_HIGH_ACCURACY
+                    else Priority.PRIORITY_BALANCED_POWER_ACCURACY
+                )
+                .setDurationMillis(3200L)
+                .setMaxUpdateAgeMillis(15_000L)
+                .build()
+            client.getCurrentLocation(request, cts.token)
+                .addOnSuccessListener { loc -> if (!result.isCompleted) result.complete(loc) }
+                .addOnFailureListener { if (!result.isCompleted) result.complete(null) }
+                .addOnCanceledListener { if (!result.isCompleted) result.complete(null) }
+            return withTimeoutOrNull(3400L) { result.await() }
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            runCatching { cts.cancel() }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun requestFusedLastKnownLocation(context: Context): Location? {
+        val result = CompletableDeferred<Location?>()
+        return try {
+            val client = LocationServices.getFusedLocationProviderClient(context)
+            client.lastLocation
+                .addOnSuccessListener { loc -> if (!result.isCompleted) result.complete(loc) }
+                .addOnFailureListener { if (!result.isCompleted) result.complete(null) }
+            withTimeoutOrNull(650L) { result.await() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun requestNativeCurrentLocation(context: Context, hasFine: Boolean): Location? {
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        val provider = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false) ->
+                LocationManager.FUSED_PROVIDER
+            hasFine && runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false) ->
+                LocationManager.GPS_PROVIDER
+            runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false) ->
+                LocationManager.NETWORK_PROVIDER
+            else -> return null
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val deferred = CompletableDeferred<Location?>()
+            val cancelSignal = CancellationSignal()
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                lm.getCurrentLocation(provider, cancelSignal, executor) { loc ->
+                    if (!deferred.isCompleted) deferred.complete(loc)
+                }
+                return withTimeoutOrNull(3200L) { deferred.await() }
+            } catch (_: Throwable) {
+                return null
+            } finally {
+                runCatching { cancelSignal.cancel() }
+                runCatching { executor.shutdownNow() }
+            }
+        } else {
+            val deferred = CompletableDeferred<Location?>()
+            val listener = object : LocationListener {
+                override fun onLocationChanged(location: Location) {
+                    if (!deferred.isCompleted) deferred.complete(location)
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+                override fun onProviderEnabled(provider: String) = Unit
+                override fun onProviderDisabled(provider: String) = Unit
+            }
+            return try {
+                withContext(Dispatchers.Main) {
+                    @Suppress("DEPRECATION")
+                    lm.requestSingleUpdate(provider, listener, Looper.getMainLooper())
+                }
+                withTimeoutOrNull(3000L) { deferred.await() }
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { lm.removeUpdates(listener) }
+            }
+        }
+    }
+
+    private suspend fun resolveShortAddressLineSuspend(
+        context: Context,
+        latitude: Double,
+        longitude: Double
+    ): String? {
+        if (!Geocoder.isPresent()) return null
+        return withTimeoutOrNull(850L) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val geocoder = Geocoder(context, Locale.getDefault())
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val deferred = CompletableDeferred<String?>()
+                        geocoder.getFromLocation(latitude, longitude, 1) { addresses ->
+                            val line = addresses.firstOrNull()?.getAddressLine(0)?.trim()
+                            if (!deferred.isCompleted) deferred.complete(line)
+                        }
+                        deferred.await()
+                    } else {
+                        @Suppress("DEPRECATION")
+                        geocoder.getFromLocation(latitude, longitude, 1)
+                            ?.firstOrNull()
+                            ?.getAddressLine(0)
+                            ?.trim()
+                    }
+                }.getOrNull()
+            }
+        }?.takeIf { it.isNotBlank() }
     }
 
     @SuppressLint("MissingPermission")
@@ -463,6 +873,7 @@ object TapMindUtilityEngine {
         val lm = context.applicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
             ?: return null
         val providers = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
             if (hasFine) add(LocationManager.GPS_PROVIDER)
             add(LocationManager.NETWORK_PROVIDER)
             add(LocationManager.PASSIVE_PROVIDER)
@@ -470,9 +881,7 @@ object TapMindUtilityEngine {
         var best: Location? = null
         for (p in providers) {
             val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
-            if (best == null || loc.time > best.time) {
-                best = loc
-            }
+            best = pickMoreAccurateRecentLocation(best, loc)
         }
         return best
     }
