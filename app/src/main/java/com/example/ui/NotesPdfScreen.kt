@@ -58,11 +58,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.agent.AgentLiveState
 import com.example.agent.LectureMicSource
+import com.example.agent.PermissionStatusReport
 import com.example.data.LectureNoteEntity
 import com.example.notes.NotesPdfGenerator
 import com.example.ui.theme.TapMindCyan
 import com.example.ui.theme.TapMindErrorRose
 import com.example.ui.theme.TapMindSuccessGreen
+import com.example.ui.theme.TapMindWarningAmber
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -71,6 +73,8 @@ import java.util.Locale
 fun NotesPdfScreen(
     liveState: AgentLiveState,
     lectureNotes: List<LectureNoteEntity>,
+    permissionStatus: PermissionStatusReport,
+    onRequestRecordingPermissions: () -> Unit,
     onSelectMicSource: (LectureMicSource) -> Unit,
     onStartRecording: () -> Unit,
     onStopRecording: () -> Unit,
@@ -232,6 +236,50 @@ fun NotesPdfScreen(
                                 color = TapMindErrorRose,
                                 modifier = Modifier.padding(12.dp)
                             )
+                        }
+                    }
+
+                    val missingRecordingPermLabels = buildList {
+                        if (!permissionStatus.isMicrophoneEnabled) add("Microphone")
+                        if (!permissionStatus.isNotificationEnabled) add("Notifications")
+                        if (liveState.lectureMicSource == LectureMicSource.BAND_MIC &&
+                            !permissionStatus.isBluetoothEnabled
+                        ) {
+                            add("Bluetooth")
+                        }
+                    }
+                    if (!isRecording && !liveState.isProcessingLecturePdf && missingRecordingPermLabels.isNotEmpty()) {
+                        Surface(
+                            color = TapMindWarningAmber.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, TapMindWarningAmber.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("notes_missing_permissions_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "🎙️ Recording शुरू करने से पहले Allow करें: ${missingRecordingPermLabels.joinToString(", ")}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TapMindWarningAmber,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedButton(
+                                    onClick = onRequestRecordingPermissions,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    border = BorderStroke(1.dp, TapMindWarningAmber),
+                                    modifier = Modifier.testTag("notes_allow_permissions_button")
+                                ) {
+                                    Text("Allow", color = TapMindWarningAmber, fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
 

@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.agent.AgentLiveState
@@ -22,6 +23,7 @@ import com.example.ai.GeminiMaleVoiceTtsEngine
 import com.example.ai.MaleVoicePlaybackState
 import com.example.ai.SuperAvonAiClient
 import com.example.band.BluetoothBandState
+import com.example.band.SosChannel
 import com.example.band.SosContact
 import com.example.band.SosSaveStatus
 import com.example.band.TapMindBluetoothBandManager
@@ -435,32 +437,37 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun triggerEmergencySos(
         activityContext: Context = getApplication(),
-        targetPhone: String? = null
+        targetPhone: String? = null,
+        channel: SosChannel = SosChannel.SMS
     ) {
         if (_isDispatchingSos.value) return
         viewModelScope.launch {
             _isDispatchingSos.value = true
             try {
+                val channelLabel = if (channel == SosChannel.WHATSAPP) "WhatsApp" else "Messages"
                 AgentRuntimeState.update {
                     it.copy(
                         liveStatusLine = "📍 Live Exact GPS लोकेशन लॉक हो रही है...",
                         activeActionBadge = "SOS GPS 📡",
-                        lastBandHubFeedback = "📡 Live Exact GPS लोकेशन लॉक की जा रही है — अभी 1 नंबर पर SMS खुलेगा..."
+                        lastBandHubFeedback = "📡 Live Exact GPS लोकेशन फेच हो रही है — अभी $channelLabel खुल रहा है..."
                     )
                 }
                 val result = TapMindUtilityEngine.dispatchEmergencySosSuspend(
                     context = activityContext,
-                    targetPhoneOverride = targetPhone
+                    targetPhoneOverride = targetPhone,
+                    channel = channel
                 )
-                withContext(Dispatchers.IO) {
-                    repository.addSystemMessage(text = result.displaySummary, badge = "EMERGENCY SOS 🚨")
-                }
                 AgentRuntimeState.update {
                     it.copy(
                         liveStatusLine = result.spokenHindi,
                         activeActionBadge = "SOS 🚨",
                         lastBandHubFeedback = result.displaySummary
                     )
+                }
+                if (result.guardianPhone.isBlank() || !result.launchedSmsComposer) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(activityContext, result.displaySummary, Toast.LENGTH_LONG).show()
+                    }
                 }
                 TapMindAgentService.speakStrictlyOnBand(
                     context = getApplication(),

@@ -1512,5 +1512,16 @@ class ExampleUnitTest {
         assertEquals(1, deserializedDocs.size)
         assertEquals(docRecord.localFilePath, deserializedDocs["aadhaar"]?.localFilePath)
         assertEquals(docRecord.backupFilePath, deserializedDocs["aadhaar"]?.backupFilePath)
+
+        // WhatsApp SOS single-recipient formatting (auto +91 for 10-digit Indian numbers, preserves explicit country codes)
+        assertEquals("919876543210", com.example.band.TapMindUtilityEngine.formatWhatsAppDigits("9876543210"))
+        assertEquals("919876543210", com.example.band.TapMindUtilityEngine.formatWhatsAppDigits("+91 98765-43210"))
+        assertEquals("14155550199", com.example.band.TapMindUtilityEngine.formatWhatsAppDigits("+1 415-555-0199"))
+        val waUrl = com.example.band.TapMindUtilityEngine.buildWhatsAppSosUrl(
+            "9876543210",
+            "EMERGENCY SOS https://maps.google.com/?q=28.613939,77.209021"
+        )
+        assertTrue(waUrl.startsWith("https://wa.me/919876543210?text="))
+        assertTrue(waUrl.contains("maps.google.com"))
     }
 }

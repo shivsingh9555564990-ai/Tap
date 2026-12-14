@@ -261,6 +261,27 @@ fun TapMindChatScreen(
     var pendingConnectLiveModeAfterMicGrant by remember { mutableStateOf<TapMindNavTab?>(null) }
     var showPermissionsPanelExpanded by remember { mutableStateOf(false) }
 
+    val lectureRecordingPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshPermissions()
+        viewModel.refreshBandState()
+        val shouldStart = pendingStartLectureRecordingAfterMicGrant
+        pendingStartLectureRecordingAfterMicGrant = false
+        if (shouldStart) {
+            if (PermissionUtils.isMicrophonePermissionGranted(context)) {
+                viewModel.startLectureRecording()
+            } else {
+                android.widget.Toast.makeText(
+                    context,
+                    "Recording के लिए Microphone permission Allow करना ज़रूरी है।",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+                PermissionUtils.openAppDetailsSettings(context)
+            }
+        }
+    }
+
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -536,7 +557,7 @@ fun TapMindChatScreen(
                         onRemoveSosContact = { p -> viewModel.removeSosContact(p) },
                         onSetPrimarySosContact = { p -> viewModel.setPrimarySosContact(p) },
                         onResetSosSaveStatus = { viewModel.resetSosSaveStatus() },
-                        onTriggerSos = { targetPhone -> viewModel.triggerEmergencySos(context, targetPhone) },
+                        onTriggerSos = { targetPhone, channel -> viewModel.triggerEmergencySos(context, targetPhone, channel) },
                         onClearFeedback = { viewModel.clearBandHubFeedback() }
                     )
                 }
@@ -545,11 +566,26 @@ fun TapMindChatScreen(
                     NotesPdfScreen(
                         liveState = liveState,
                         lectureNotes = lectureNotes,
+                        permissionStatus = permissionStatus,
+                        onRequestRecordingPermissions = {
+                            val missing = PermissionUtils.getMissingLectureRecordingPermissions(
+                                context = context,
+                                micSource = liveState.lectureMicSource
+                            )
+                            if (missing.isNotEmpty()) {
+                                pendingStartLectureRecordingAfterMicGrant = false
+                                lectureRecordingPermissionsLauncher.launch(missing.toTypedArray())
+                            }
+                        },
                         onSelectMicSource = { viewModel.selectLectureMicSource(it) },
                         onStartRecording = {
-                            if (!permissionStatus.isMicrophoneEnabled) {
+                            val missing = PermissionUtils.getMissingLectureRecordingPermissions(
+                                context = context,
+                                micSource = liveState.lectureMicSource
+                            )
+                            if (missing.isNotEmpty()) {
                                 pendingStartLectureRecordingAfterMicGrant = true
-                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                lectureRecordingPermissionsLauncher.launch(missing.toTypedArray())
                             } else {
                                 viewModel.startLectureRecording()
                             }

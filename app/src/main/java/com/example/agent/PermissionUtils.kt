@@ -246,6 +246,28 @@ object PermissionUtils {
         }
     }
 
+    fun getMissingLectureRecordingPermissions(
+        context: Context,
+        micSource: LectureMicSource
+    ): List<String> {
+        val missing = mutableListOf<String>()
+        if (!isMicrophonePermissionGranted(context)) {
+            missing.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !isNotificationPermissionGranted(context)
+        ) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            micSource == LectureMicSource.BAND_MIC &&
+            !isBluetoothPermissionGranted(context)
+        ) {
+            missing.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        return missing
+    }
+
     fun openAppDetailsSettings(context: Context) {
         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", context.packageName, null)

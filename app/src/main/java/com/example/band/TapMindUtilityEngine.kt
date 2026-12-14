@@ -38,10 +38,16 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import java.io.File
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+
+enum class SosChannel {
+    SMS,
+    WHATSAPP
+}
 
 data class SosContact(
     val name: String,
@@ -80,6 +86,7 @@ data class SosDispatchResult(
     val launchedSmsComposer: Boolean,
     val guardianPhone: String,
     val guardianName: String = "",
+    val channel: SosChannel = SosChannel.SMS,
     val locationLink: String?,
     val isLiveFreshLocation: Boolean = false,
     val accuracyMeters: Int? = null,
@@ -132,6 +139,32 @@ object TapMindUtilityEngine {
     internal fun buildSingleRecipientSmsUriString(rawPhone: String): String {
         val clean = sanitizeSinglePhoneNumber(rawPhone)
         return if (clean.isBlank()) "smsto:" else "smsto:$clean"
+    }
+
+    /**
+     * Converts a single saved phone number into pure international digits for WhatsApp `wa.me/<digits>`.
+     * Automatically prepends India country code `91` when a standard 10-digit local mobile number is saved
+     * without `+91`, while preserving any explicit country code (e.g. `+91`, `+1`, `+44`).
+     */
+    internal fun formatWhatsAppDigits(rawPhone: String): String {
+        val clean = sanitizeSinglePhoneNumber(rawPhone)
+        if (clean.isBlank()) return ""
+        val hadPlus = clean.startsWith("+")
+        val digitsOnly = clean.filter { it.isDigit() }
+        if (digitsOnly.isBlank()) return ""
+        if (hadPlus) return digitsOnly
+        val withoutLeadingZeros = digitsOnly.trimStart('0')
+        return when {
+            withoutLeadingZeros.length == 10 -> "91$withoutLeadingZeros"
+            withoutLeadingZeros.isNotBlank() -> withoutLeadingZeros
+            else -> digitsOnly
+        }
+    }
+
+    internal fun buildWhatsAppSosUrl(rawPhone: String, sosBody: String): String {
+        val waDigits = formatWhatsAppDigits(rawPhone)
+        val encodedText = URLEncoder.encode(sosBody, "UTF-8").replace("+", "%20")
+        return "https://wa.me/$waDigits?text=$encodedText"
     }
 
     internal fun formatExactLocationMapsLink(latitude: Double, longitude: Double): String {
@@ -584,6 +617,71 @@ object TapMindUtilityEngine {
         }
     }
 
+    fun buildWhatsAppSosIntent(
+        rawPhone: String,
+        sosBody: String,
+        addNewTaskFlag: Boolean,
+        packageName: String? = null
+    ): Intent {
+        val waUrl = buildWhatsAppSosUrl(rawPhone, sosBody)
+        return Intent(Intent.ACTION_VIEW, Uri.parse(waUrl)).apply {
+            if (!packageName.isNullOrBlank()) {
+                setPackage(packageName)
+            }
+            if (addNewTaskFlag) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+        }
+    }
+
+    private fun launchSingleRecipientWhatsAppComposer(
+        context: Context,
+        cleanPhone: String,
+        sosBody: String
+    ): Boolean {
+        val addNewTask = context !is Activity
+        // 1. Direct WhatsApp Messenger to that exact saved number with prefilled live GPS message
+        val launchedMainWa = runCatching {
+            context.startActivity(
+                buildWhatsAppSosIntent(
+                    rawPhone = cleanPhone,
+                    sosBody = sosBody,
+                    addNewTaskFlag = addNewTask,
+                    packageName = "com.whatsapp"
+                )
+            )
+            true
+        }.getOrDefault(false)
+        if (launchedMainWa) return true
+
+        // 2. Direct WhatsApp Business to that exact saved number
+        val launchedBizWa = runCatching {
+            context.startActivity(
+                buildWhatsAppSosIntent(
+                    rawPhone = cleanPhone,
+                    sosBody = sosBody,
+                    addNewTaskFlag = addNewTask,
+                    packageName = "com.whatsapp.w4b"
+                )
+            )
+            true
+        }.getOrDefault(false)
+        if (launchedBizWa) return true
+
+        // 3. Generic wa.me App Link / Browser handler for that exact saved number
+        return runCatching {
+            context.startActivity(
+                buildWhatsAppSosIntent(
+                    rawPhone = cleanPhone,
+                    sosBody = sosBody,
+                    addNewTaskFlag = addNewTask,
+                    packageName = null
+                )
+            )
+            true
+        }.getOrDefault(false)
+    }
+
     private fun launchSingleRecipientSmsComposer(
         context: Context,
         cleanPhone: String,
@@ -630,15 +728,17 @@ object TapMindUtilityEngine {
 
     /**
      * Play-policy compliant Single-Recipient Emergency SOS with Live Exact Location:
-     * 1. Locks a fresh real-time high-accuracy GPS/Fused location fix right now (with fast fallback).
-     * 2. Formats exact 6-decimal Google Maps pin + accuracy + optional area name + battery %.
-     * 3. Opens the SMS app strictly for ONE contact (`smsto:<number>`) with zero multi-recipient error
-     *    so pressing Send dispatches immediately.
+     * 1. Validates that the saved recipient number exists immediately.
+     * 2. Locks a fresh real-time high-accuracy GPS/Fused location fix right now (with fast fallback).
+     * 3. Formats exact 6-decimal Google Maps pin + accuracy + optional area name + battery %.
+     * 4. Opens either the SMS app (`smsto:<number>`) or WhatsApp (`wa.me/<digits>?text=...`)
+     *    strictly for that ONE saved contact with the full message pre-typed so pressing Send dispatches immediately.
      */
     @SuppressLint("MissingPermission")
     suspend fun dispatchEmergencySosSuspend(
         context: Context,
-        targetPhoneOverride: String? = null
+        targetPhoneOverride: String? = null,
+        channel: SosChannel = SosChannel.SMS
     ): SosDispatchResult {
         val appCtx = context.applicationContext
         val contacts = getSosContacts(appCtx)
@@ -648,6 +748,22 @@ object TapMindUtilityEngine {
                 ?: SosContact(name = "Emergency Contact", phone = targetPhoneOverride.trim())
         } else {
             contacts.firstOrNull()
+        }
+
+        val cleanPhone = chosenContact?.let { sanitizeSinglePhoneNumber(it.phone) }.orEmpty()
+        if (chosenContact == null || cleanPhone.isBlank()) {
+            return SosDispatchResult(
+                launchedSmsComposer = false,
+                guardianPhone = "",
+                guardianName = "",
+                channel = channel,
+                locationLink = null,
+                isLiveFreshLocation = false,
+                accuracyMeters = null,
+                smsBody = "",
+                displaySummary = "⚠️ Emergency SOS: पहले Band Hub में 1 SOS कॉन्टैक्ट नंबर सेव करें।",
+                spokenHindi = "इमरजेंसी एसओएस के लिए पहले बैंड हब में एक कॉन्टैक्ट नंबर सेव करें।"
+            )
         }
 
         val (location, isFreshFix) = getFreshExactLocationSuspend(appCtx, timeoutMs = 4200L)
@@ -661,27 +777,19 @@ object TapMindUtilityEngine {
         val (batteryPct, _) = readBatteryInfo(appCtx)
         val sosBody = buildSosMessageBody(location = location, addressLine = addressLine, batteryPct = batteryPct)
 
-        val cleanPhone = chosenContact?.let { sanitizeSinglePhoneNumber(it.phone) }.orEmpty()
-        if (chosenContact == null || cleanPhone.isBlank()) {
-            return SosDispatchResult(
-                launchedSmsComposer = false,
-                guardianPhone = "",
-                guardianName = "",
-                locationLink = mapsLink,
-                isLiveFreshLocation = isFreshFix,
-                accuracyMeters = accuracyMeters,
-                smsBody = sosBody,
-                displaySummary = "⚠️ Emergency SOS: पहले Band Hub में 1 SOS कॉन्टैक्ट नंबर सेव करें।\n$sosBody",
-                spokenHindi = "इमरजेंसी एसओएस के लिए पहले बैंड हब में एक कॉन्टैक्ट नंबर सेव करें।"
-            )
-        }
-
         val launched = withContext(Dispatchers.Main) {
-            launchSingleRecipientSmsComposer(
-                context = context,
-                cleanPhone = cleanPhone,
-                sosBody = sosBody
-            )
+            when (channel) {
+                SosChannel.SMS -> launchSingleRecipientSmsComposer(
+                    context = context,
+                    cleanPhone = cleanPhone,
+                    sosBody = sosBody
+                )
+                SosChannel.WHATSAPP -> launchSingleRecipientWhatsAppComposer(
+                    context = context,
+                    cleanPhone = cleanPhone,
+                    sosBody = sosBody
+                )
+            }
         }
 
         val locTag = when {
@@ -689,22 +797,28 @@ object TapMindUtilityEngine {
             isFreshFix -> "Live Exact GPS${accuracyMeters?.let { " (±${it}m)" }.orEmpty()}"
             else -> "Last Known GPS${accuracyMeters?.let { " (±${it}m)" }.orEmpty()}"
         }
+        val channelLabel = if (channel == SosChannel.WHATSAPP) "WhatsApp" else "SMS"
 
         val spoken = if (launched) {
-            "इमरजेंसी एसओएस तैयार है। ${chosenContact.name} के नंबर पर आपकी लाइव लोकेशन के साथ मैसेज खुल गया है, बस सेंड दबाएँ।"
+            if (channel == SosChannel.WHATSAPP) {
+                "इमरजेंसी एसओएस तैयार है। व्हाट्सएप पर ${chosenContact.name} के नंबर पर आपकी लाइव लोकेशन के साथ मैसेज खुल गया है, बस सेंड दबाएँ।"
+            } else {
+                "इमरजेंसी एसओएस तैयार है। ${chosenContact.name} के नंबर पर आपकी लाइव लोकेशन के साथ मैसेज खुल गया है, बस सेंड दबाएँ।"
+            }
         } else {
-            "इमरजेंसी एसओएस लोकेशन तैयार है, लेकिन इस फ़ोन में मैसेज ऐप नहीं खुल सका।"
+            "इमरजेंसी एसओएस लोकेशन तैयार है, लेकिन इस फ़ोन में $channelLabel ऐप नहीं खुल सका।"
         }
 
         return SosDispatchResult(
             launchedSmsComposer = launched,
             guardianPhone = cleanPhone,
             guardianName = chosenContact.name,
+            channel = channel,
             locationLink = mapsLink,
             isLiveFreshLocation = isFreshFix,
             accuracyMeters = accuracyMeters,
             smsBody = sosBody,
-            displaySummary = "🚨 Emergency SOS → ${chosenContact.name} ($cleanPhone) • $locTag\n$sosBody",
+            displaySummary = "🚨 $channelLabel SOS → ${chosenContact.name} ($cleanPhone) • $locTag",
             spokenHindi = spoken
         )
     }

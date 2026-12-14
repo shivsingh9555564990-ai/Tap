@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -81,6 +82,7 @@ import com.example.agent.PermissionStatusReport
 import com.example.agent.SavedDocumentRecord
 import com.example.agent.TranslatorDirection
 import com.example.band.BluetoothBandState
+import com.example.band.SosChannel
 import com.example.band.SosContact
 import com.example.band.SosSaveStatus
 import com.example.data.NormalMemoryEntity
@@ -125,7 +127,7 @@ fun SmartBandHubScreen(
     onRemoveSosContact: (phone: String) -> Unit,
     onSetPrimarySosContact: (phone: String) -> Unit = {},
     onResetSosSaveStatus: () -> Unit,
-    onTriggerSos: (targetPhone: String?) -> Unit,
+    onTriggerSos: (targetPhone: String?, channel: SosChannel) -> Unit,
     onClearFeedback: () -> Unit
 ) {
     var memoryKey by remember { mutableStateOf("") }
@@ -1002,7 +1004,7 @@ fun SmartBandHubScreen(
                         )
                     }
                     Text(
-                        text = "Sends live exact GPS location to 1 contact at a time (zero SMS errors). Tap any saved contact to set as Primary, or tap the Send icon beside a contact to open SMS immediately.",
+                        text = "Fetches live exact Google Maps GPS and opens SMS or WhatsApp directly for 1 saved contact with the full message pre-typed — just tap Send.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1074,7 +1076,7 @@ fun SmartBandHubScreen(
 
                     if (sosSaveStatus == SosSaveStatus.SAVED) {
                         Text(
-                            text = "✅ Saved! यह नंबर SOS लिस्ट में जुड़ गया है।",
+                            text = "✅ Saved Permanently! यह नंबर फ़ोन स्टोरेज में सेव हो गया है।",
                             style = MaterialTheme.typography.labelMedium,
                             color = TapMindSuccessGreen,
                             fontWeight = FontWeight.SemiBold,
@@ -1117,7 +1119,7 @@ fun SmartBandHubScreen(
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                            .padding(start = 12.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
@@ -1155,14 +1157,25 @@ fun SmartBandHubScreen(
                                             )
                                         }
                                         IconButton(
-                                            onClick = { onTriggerSos(contact.phone) },
+                                            onClick = { onTriggerSos(contact.phone, SosChannel.SMS) },
                                             enabled = !isDispatchingSos,
                                             modifier = Modifier.testTag("send_sos_contact_$idx")
                                         ) {
                                             Icon(
                                                 imageVector = Icons.AutoMirrored.Filled.Send,
-                                                contentDescription = "Send SOS to ${contact.name}",
+                                                contentDescription = "Send SMS SOS to ${contact.name}",
                                                 tint = TapMindErrorRose
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onTriggerSos(contact.phone, SosChannel.WHATSAPP) },
+                                            enabled = !isDispatchingSos,
+                                            modifier = Modifier.testTag("send_sos_whatsapp_contact_$idx")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.Chat,
+                                                contentDescription = "Send WhatsApp SOS to ${contact.name}",
+                                                tint = TapMindSuccessGreen
                                             )
                                         }
                                         IconButton(
@@ -1182,15 +1195,15 @@ fun SmartBandHubScreen(
                     }
 
                     val primaryContact = sosContacts.firstOrNull()
-                    Button(
-                        onClick = { onTriggerSos(null) },
-                        enabled = !isDispatchingSos,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("trigger_sos_button"),
-                        colors = ButtonDefaults.buttonColors(containerColor = TapMindErrorRose)
-                    ) {
-                        if (isDispatchingSos) {
+                    if (isDispatchingSos) {
+                        Button(
+                            onClick = {},
+                            enabled = false,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("trigger_sos_button"),
+                            colors = ButtonDefaults.buttonColors(containerColor = TapMindErrorRose)
+                        ) {
                             CircularProgressIndicator(
                                 color = Color.White,
                                 strokeWidth = 2.dp,
@@ -1202,21 +1215,58 @@ fun SmartBandHubScreen(
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold
                             )
-                        } else {
-                            Icon(Icons.Default.Emergency, contentDescription = null, tint = Color.White)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            val sosBtnText = if (primaryContact != null) {
-                                "Send Live SOS → ${primaryContact.name}"
-                            } else {
-                                "Trigger Emergency SOS Now"
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = { onTriggerSos(null, SosChannel.SMS) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("trigger_sos_button"),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TapMindErrorRose)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = "Send SMS SOS",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (primaryContact != null) "SMS • ${primaryContact.name}" else "SMS SOS",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
-                            Text(
-                                text = sosBtnText,
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Button(
+                                onClick = { onTriggerSos(null, SosChannel.WHATSAPP) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("trigger_sos_whatsapp_button"),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TapMindSuccessGreen)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Chat,
+                                    contentDescription = "Send WhatsApp SOS",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (primaryContact != null) "WhatsApp • ${primaryContact.name}" else "WhatsApp SOS",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }

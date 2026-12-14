@@ -134,7 +134,6 @@ class TapMindAgentService : Service() {
                         if (res.guardianPhone.isNotBlank()) {
                             postEmergencySosActionNotification(res)
                         }
-                        chatRepository.addSystemMessage(text = res.displaySummary, badge = "EMERGENCY SOS 🚨")
                         AgentRuntimeState.update {
                             it.copy(
                                 liveStatusLine = res.spokenHindi,
@@ -1782,7 +1781,6 @@ class TapMindAgentService : Service() {
             if (result.guardianPhone.isNotBlank()) {
                 postEmergencySosActionNotification(result)
             }
-            chatRepository.addSystemMessage(text = result.displaySummary, badge = "EMERGENCY SOS 🚨")
             AgentRuntimeState.update {
                 it.copy(
                     liveStatusLine = result.spokenHindi,
@@ -5611,14 +5609,26 @@ class TapMindAgentService : Service() {
             smsIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val waIntent = TapMindUtilityEngine.buildWhatsAppSosIntent(
+            rawPhone = result.guardianPhone,
+            sosBody = result.smsBody,
+            addNewTaskFlag = true
+        )
+        val waPendingIntent = PendingIntent.getActivity(
+            this,
+            206,
+            waIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val recipientTitle = result.guardianName.ifBlank { result.guardianPhone }
         val sosNotification = NotificationCompat.Builder(this, TASK_COMPLETE_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_tapmind)
             .setContentTitle("🚨 Emergency SOS Ready → $recipientTitle")
-            .setContentText("Tap to open SMS (${result.guardianPhone}) with live exact GPS & press Send")
-            .setStyle(NotificationCompat.BigTextStyle().bigText(result.displaySummary))
+            .setContentText("Tap to send live exact GPS via SMS or WhatsApp (${result.guardianPhone})")
+            .setStyle(NotificationCompat.BigTextStyle().bigText("${result.displaySummary}\n${result.smsBody}"))
             .setContentIntent(smsPendingIntent)
-            .addAction(android.R.drawable.ic_menu_send, "Send SOS SMS", smsPendingIntent)
+            .addAction(android.R.drawable.ic_menu_send, "Send SMS", smsPendingIntent)
+            .addAction(android.R.drawable.ic_menu_share, "WhatsApp SOS", waPendingIntent)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
