@@ -19,48 +19,89 @@ import org.junit.Test
 
 class ExampleUnitTest {
     @Test
-    fun rankModels_prioritizesGemini37FlashFirstWhenAvailable() {
+    fun rankModels_returnsOnlyLiveChatModelsWithZeroHardcodedFallback() {
+        // Zero hardcoded fallback when live list is empty
+        assertTrue(SuperAvonAiClient.rankModels(emptyList()).isEmpty())
+
         val ranked = SuperAvonAiClient.rankModels(
             listOf(
-                "gemini-2.5-flash",
-                "gpt-4o",
-                "gemini-3.7-flash",
-                "gemini-3.5-flash"
+                "whisper-large-v3-turbo",
+                "llama-3.1-8b-instant",
+                "llama-3.3-70b-versatile",
+                "meta-llama/llama-4-scout-17b-16e-instruct",
+                "playai-tts"
             )
         )
-        assertTrue(ranked.isNotEmpty())
-        assertEquals("gemini-3.7-flash", ranked.first())
+        assertEquals(3, ranked.size)
+        assertFalse(ranked.any { it.contains("whisper") || it.contains("tts") })
+        assertEquals(
+            listOf(
+                "llama-3.1-8b-instant",
+                "llama-3.3-70b-versatile",
+                "meta-llama/llama-4-scout-17b-16e-instruct"
+            ),
+            ranked
+        )
     }
 
     @Test
-    fun rankModels_prioritizesGemini37FlashThinkingOrLatestVariantsFirst() {
+    fun rankModels_keepsAllUserSelectableGroqChatModels() {
         val ranked = SuperAvonAiClient.rankModels(
             listOf(
-                "gemini-2.5-pro",
-                "gemini-3.7-flash-preview",
-                "claude-3.7-sonnet"
+                "qwen/qwen3-32b",
+                "openai/gpt-oss-120b",
+                "llama-3.3-70b-versatile"
             )
         )
-        assertEquals("gemini-3.7-flash-preview", ranked.first())
+        assertEquals(3, ranked.size)
+        assertTrue(ranked.contains("qwen/qwen3-32b"))
+        assertTrue(ranked.contains("openai/gpt-oss-120b"))
     }
 
     @Test
-    fun aiProviderConfigStore_locksToGemini4LiveWebSocketAndResolvesDirectKeys() {
+    fun aiProviderConfigStore_resolvesSeparateGroqAndGemini4LiveTaskRouting() {
         val cfg = AiProviderConfig(
-            mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
-            geminiProfile = com.example.ai.ProviderProfileConfig(
-                apiKeys = listOf("AQ.test_key_1", "AIza_backup_key_2"),
-                selectedModel = AiProviderConfig.LIVE_MODEL_ID
+            mode = AiProviderMode.GROQ_API,
+            groqProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("gsk_test_key_1", "gsk_backup_key_2"),
+                selectedModel = "qwen/qwen3-32b"
+            ),
+            geminiTaskProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("AQ.test_gemini_key_1", "AIzaTestBackup2")
             )
         )
-        val resolved = AiProviderConfigStore.resolveEndpoint(cfg)
-        assertFalse(resolved.useFirebaseFreeTier)
-        assertTrue(resolved.useGeminiDirectApiKey)
-        assertTrue(resolved.useGeminiLiveWebSocket)
-        assertFalse(resolved.useGroqLivePipe)
-        assertEquals(AiProviderConfig.GEMINI_GL_BASE_URL, resolved.baseUrl)
-        assertEquals("AQ.test_key_1", resolved.apiKey)
-        assertEquals("gemini-4-live", resolved.selectedModel)
+        // Normal AI & PDF route strictly to Groq with user-selected dynamic model
+        val groqResolved = AiProviderConfigStore.resolveEndpoint(cfg)
+        assertTrue(groqResolved.useGroqApi)
+        assertEquals(AiProviderConfig.GROQ_BASE_URL, groqResolved.baseUrl)
+        assertEquals("gsk_test_key_1", groqResolved.apiKey)
+        assertEquals("qwen/qwen3-32b", groqResolved.selectedModel)
+
+        // Task Mode routes strictly to hardcoded Gemini 4 Live WebSocket with dedicated Gemini key vault
+        val taskResolved = AiProviderConfigStore.resolveTaskGeminiEndpoint(cfg)
+        assertFalse(taskResolved.useGroqApi)
+        assertEquals(AiProviderMode.GEMINI_TASK_LIVE, taskResolved.mode)
+        assertEquals("gemini-4-live", taskResolved.selectedModel)
+        assertEquals("AQ.test_gemini_key_1", taskResolved.apiKey)
+        assertEquals(2, taskResolved.apiKeys.size)
+
+        // Serialization round-trip preserves both vaults cleanly
+        val json = AiProviderConfigStore.serializeConfig(cfg)
+        val restored = AiProviderConfigStore.deserializeConfig(json)
+        assertEquals("gsk_test_key_1", restored?.groqProfile?.primaryApiKey())
+        assertEquals("AQ.test_gemini_key_1", restored?.geminiTaskProfile?.primaryApiKey())
+        assertEquals("gemini-4-live", restored?.geminiTaskProfile?.selectedModel)
+
+        // Silent Tool-Only Gemini 4 Live engine declares 12 task tools (no chat_reply!) + parallel skills
+        val geminiTools = com.example.ai.GeminiTaskLiveWebSocketEngine.GEMINI_TASK_TOOL_NAMES
+        assertEquals(12, geminiTools.size)
+        assertFalse(geminiTools.contains("chat_reply"))
+        assertTrue(geminiTools.contains("execute_actions"))
+        assertTrue(geminiTools.contains("finish_task"))
+        assertTrue(geminiTools.contains("check_installed_apps"))
+        assertTrue(geminiTools.contains("inspect_screen_vision"))
+        assertTrue(geminiTools.contains("web_search_live"))
+        assertTrue(com.example.ai.GeminiTaskLiveWebSocketEngine.SILENT_TOOL_ONLY_HEADER.contains("ZERO SPEECH"))
     }
 
     @Test
@@ -295,29 +336,26 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun aiProviderConfigStore_exposesExclusiveGemini4LiveWebSocketRoot() {
+    fun aiProviderConfigStore_exposesExclusiveGroqApiRootWithNoHardcodedModel() {
         assertEquals(
-            listOf(AiProviderMode.GEMINI_LIVE_WEBSOCKET),
+            listOf(AiProviderMode.GROQ_API, AiProviderMode.GEMINI_TASK_LIVE),
             AiProviderMode.entries
         )
 
-        val geminiLiveKeyEp = AiProviderConfigStore.resolveEndpoint(
+        val groqEp = AiProviderConfigStore.resolveEndpoint(
             AiProviderConfig(
-                mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
-                geminiProfile = com.example.ai.ProviderProfileConfig(
-                    apiKeys = listOf("AQ.test_express_key", "AIza_backup_key"),
+                mode = AiProviderMode.GROQ_API,
+                groqProfile = com.example.ai.ProviderProfileConfig(
+                    apiKeys = listOf("gsk_primary_key", "gsk_backup_key"),
                     selectedKeyIndex = 0,
-                    selectedModel = "gemini-2.5-flash"
+                    selectedModel = "openai/gpt-oss-120b"
                 )
             )
         )
-        assertTrue(geminiLiveKeyEp.useGeminiDirectApiKey)
-        assertTrue(geminiLiveKeyEp.useGeminiLiveWebSocket)
-        assertFalse(geminiLiveKeyEp.useFirebaseFreeTier)
-        assertFalse(geminiLiveKeyEp.useGroqLivePipe)
-        assertEquals("AQ.test_express_key", geminiLiveKeyEp.apiKey)
-        assertEquals(AiProviderConfig.GEMINI_GL_BASE_URL, geminiLiveKeyEp.baseUrl)
-        assertEquals(AiProviderConfig.LIVE_MODEL_ID, geminiLiveKeyEp.selectedModel)
+        assertTrue(groqEp.useGroqApi)
+        assertEquals("gsk_primary_key", groqEp.apiKey)
+        assertEquals(AiProviderConfig.GROQ_BASE_URL, groqEp.baseUrl)
+        assertEquals("openai/gpt-oss-120b", groqEp.selectedModel)
     }
 
     @Test
@@ -414,17 +452,18 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun geminiLiveWebSocket_resolvesModeAndParsesToolBatches() {
+    fun groqTaskEngine_resolvesModeAndParsesToolBatches() {
         val liveEp = AiProviderConfigStore.resolveEndpoint(
             AiProviderConfig(
-                mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
-                geminiProfile = com.example.ai.ProviderProfileConfig(apiKeys = listOf("AQ.test_key"))
+                mode = AiProviderMode.GROQ_API,
+                groqProfile = com.example.ai.ProviderProfileConfig(
+                    apiKeys = listOf("gsk_test_key"),
+                    selectedModel = "meta-llama/llama-4-scout-17b-16e-instruct"
+                )
             )
         )
-        assertTrue(liveEp.useGeminiLiveWebSocket)
-        assertTrue(liveEp.useGeminiDirectApiKey)
-        assertFalse(liveEp.useFirebaseFreeTier)
-        assertEquals("gemini-4-live", liveEp.selectedModel)
+        assertTrue(liveEp.useGroqApi)
+        assertEquals("meta-llama/llama-4-scout-17b-16e-instruct", liveEp.selectedModel)
 
         val batchArray = kotlinx.serialization.json.JsonArray(
             listOf(
@@ -484,12 +523,19 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun livePipeProtocol_compactsHistoricalScreenTextAndParsesRetryDelay() {
-        val waitMs = com.example.ai.GeminiDirectKeyLiveEngine.parseRetryAfterMs(
-            "Rate limit reached... Please try again in 15.33s. Need more tokens?",
-            null
+    fun livePipeProtocol_compactsHistoricalScreenTextAndParsesGroqModels() {
+        val parsedGroqModels = com.example.ai.TapMindDirectAiFallback.parseGroqModelsResponse(
+            """{"data":[
+                {"id":"whisper-large-v3-turbo","active":true},
+                {"id":"llama-3.3-70b-versatile","active":true},
+                {"id":"qwen/qwen3-32b","active":true},
+                {"id":"disabled-model","active":false}
+            ]}"""
         )
-        assertTrue(waitMs in 15_000L..16_500L)
+        assertTrue(parsedGroqModels.contains("llama-3.3-70b-versatile"))
+        assertTrue(parsedGroqModels.contains("qwen/qwen3-32b"))
+        assertFalse(parsedGroqModels.contains("whisper-large-v3-turbo"))
+        assertFalse(parsedGroqModels.contains("disabled-model"))
 
         val compacted = com.example.ai.LivePipeProtocol.compactHistoricalScreenText(
             "STEP #3 | APP: com.android.chrome | OK: true\nRESULT: Clicked Search\nLIVE_SCREEN_UI:\n[1] Huge dump..."
@@ -661,73 +707,63 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun directGeminiProviderProfile_persistsMultiKeysFailoverOrderAndMigratesLegacyJson() {
+    fun directGroqProviderProfile_persistsMultiKeysFailoverOrderAndUserSelectedModel() {
         val original = AiProviderConfig(
-            mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
-            geminiProfile = com.example.ai.ProviderProfileConfig(
-                apiKeys = listOf("AQ.gemini_primary", "AIza_gemini_backup1", "AIza_gemini_backup2"),
+            mode = AiProviderMode.GROQ_API,
+            groqProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("gsk_primary_1", "gsk_backup_2", "gsk_backup_3"),
                 selectedKeyIndex = 1,
-                selectedModel = AiProviderConfig.LIVE_MODEL_ID,
-                cachedFetchedModels = listOf(AiProviderConfig.LIVE_MODEL_ID)
+                selectedModel = "moonshotai/kimi-k2-instruct",
+                cachedFetchedModels = listOf(
+                    "llama-3.3-70b-versatile",
+                    "moonshotai/kimi-k2-instruct",
+                    "meta-llama/llama-4-scout-17b-16e-instruct"
+                )
             )
         )
 
         // Primary selected index comes first, followed by backup keys for automatic fallback
         assertEquals(
-            listOf("AIza_gemini_backup1", "AQ.gemini_primary", "AIza_gemini_backup2"),
-            original.geminiProfile.orderedKeysForFailover()
+            listOf("gsk_backup_2", "gsk_primary_1", "gsk_backup_3"),
+            original.groqProfile.orderedKeysForFailover()
         )
 
-        // JSON round-trip preserves keys & locks model cleanly to gemini-4-live
+        // JSON round-trip preserves keys, cached models & user's chosen model (NO hardcoded lock!)
         val json = AiProviderConfigStore.serializeConfig(original)
         val restored = AiProviderConfigStore.deserializeConfig(json)!!
-        assertEquals(AiProviderMode.GEMINI_LIVE_WEBSOCKET, restored.mode)
-        assertEquals(AiProviderConfig.LIVE_MODEL_ID, restored.geminiProfile.selectedModel)
-        assertEquals(1, restored.geminiProfile.selectedKeyIndex)
-        assertEquals(listOf(AiProviderConfig.LIVE_MODEL_ID), restored.geminiProfile.cachedFetchedModels)
+        assertEquals(AiProviderMode.GROQ_API, restored.mode)
+        assertEquals("moonshotai/kimi-k2-instruct", restored.groqProfile.selectedModel)
+        assertEquals(1, restored.groqProfile.selectedKeyIndex)
+        assertEquals(3, restored.groqProfile.cachedFetchedModels.size)
 
         // BuildConfig demo key never leaks placeholder
         val seededDefaults = AiProviderConfigStore.createDefaultInitialConfig()
-        assertFalse(seededDefaults.geminiProfile.apiKeys.any { it.contains("YOUR_GEMINI_API_KEY") })
-        val geminiBuildKey = AiProviderConfigStore.configuredBuildGeminiApiKey()
-        if (geminiBuildKey.isNotBlank()) {
-            assertTrue(seededDefaults.geminiProfile.apiKeys.contains(geminiBuildKey))
-            assertEquals(geminiBuildKey, seededDefaults.geminiProfile.primaryApiKey())
+        assertFalse(seededDefaults.groqProfile.apiKeys.any { it.contains("YOUR_GROQ_API_KEY") })
+        val groqBuildKey = AiProviderConfigStore.configuredBuildGroqApiKey()
+        if (groqBuildKey.isNotBlank()) {
+            assertTrue(seededDefaults.groqProfile.apiKeys.contains(groqBuildKey))
+            assertEquals(groqBuildKey, seededDefaults.groqProfile.primaryApiKey())
         }
 
-        // Direct Bidi WebSocket URL builder includes both v1beta and v1alpha for AQ./AIza keys
-        val aqUrls = com.example.ai.TapMindDirectAiFallback.buildBidiWebSocketUrls("AQ.Ab8Test123")
-        assertTrue(aqUrls.any { it.contains("v1beta") })
-        assertTrue(aqUrls.any { it.contains("v1alpha") })
-        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.supportsGenerativeLanguageBidi("AQ.Ab8Test123"))
-
-        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel("gemini-4-live"))
-        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel("gemini-4-live"))
-
-        val vertexPublisherParsed = mutableListOf<String>()
-        com.example.ai.GeminiDirectKeyLiveEngine.parseGeminiModelsJson(
-            """{"publisherModels":[
-                {"name":"publishers/google/models/gemini-4-live"},
-                {"name":"publishers/google/models/gemini-2.5-flash"}
-            ]}""",
-            vertexPublisherParsed
-        )
-        assertEquals(
-            listOf("gemini-4-live", "gemini-2.5-flash"),
-            vertexPublisherParsed
-        )
+        // Groq REST URLs & reasoning tag stripper work cleanly
+        assertEquals("https://api.groq.com/openai/v1/chat/completions", com.example.ai.TapMindDirectAiFallback.buildChatCompletionsUrl())
+        assertEquals("https://api.groq.com/openai/v1/models", com.example.ai.TapMindDirectAiFallback.buildModelsUrl())
+        assertEquals("https://api.groq.com/openai/v1/audio/transcriptions", com.example.ai.TapMindDirectAiFallback.buildAudioTranscriptionsUrl())
+        assertEquals("Final clean answer", com.example.ai.TapMindDirectAiFallback.stripReasoningThinkTags("<think>internal reasoning</think>\nFinal clean answer"))
     }
 
     @Test
-    fun liveVideoStreamingAndZeroSkipScrollRule_enabledOnGemini4LiveEngine() {
-        val directLiveEngine = com.example.ai.GeminiDirectKeyLiveEngine(
-            apiKeys = listOf("AQ.test_key"),
+    fun taskAgentGroqEngine_disables1FpsVideoAndDetectsVisionModels() {
+        val taskEngine = com.example.ai.TaskAgentGroqEngine(
+            apiKeys = listOf("gsk_test_key"),
             selectedKeyIndex = 0,
-            preferredModel = "gemini-4-live"
+            preferredModel = "meta-llama/llama-4-scout-17b-16e-instruct"
         )
-        // Before connect(), live WebSocket is not open yet so supportsLiveVideoStream stays false cleanly
-        assertFalse(directLiveEngine.supportsLiveVideoStream)
-        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isBidiOnlyModel("gemini-4-live"))
+        assertFalse(taskEngine.supportsLiveVideoStream)
+        assertEquals("meta-llama/llama-4-scout-17b-16e-instruct", taskEngine.connectedModel)
+        assertTrue(com.example.ai.TaskAgentGroqEngine.isVisionCapableGroqModel("meta-llama/llama-4-scout-17b-16e-instruct"))
+        assertTrue(com.example.ai.TaskAgentGroqEngine.isVisionCapableGroqModel("meta-llama/llama-4-maverick-17b-128e-instruct"))
+        assertFalse(com.example.ai.TaskAgentGroqEngine.isVisionCapableGroqModel("llama-3.3-70b-versatile"))
         assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("ZERO-SKIP SCROLL RULE"))
     }
 
@@ -1012,9 +1048,38 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun normalLiveWsEngineAndSeparatedHistories_areConfiguredProperly() {
-        val candidates = com.example.ai.NormalLiveWebSocketEngine.LIVE_CANDIDATE_MODELS
-        assertEquals(listOf("gemini-4-live"), candidates)
+    fun normalGroqEngineAndSeparatedHistories_areConfiguredProperly() {
+        assertEquals("https://api.groq.com/openai/v1", com.example.ai.AiProviderConfig.GROQ_BASE_URL)
+        // Zero hardcoded default model — live models are always fetched from /models
+        assertEquals("", com.example.ai.AiProviderConfigStore.createDefaultInitialConfig().selectedModel)
+        assertEquals("Fetch Live Model", com.example.ai.AiProviderConfig.shortModelDisplayName(""))
+
+        // Live /models JSON parser discovers both chat and Whisper audio models dynamically
+        val sampleModelsJson = """
+            {"data":[
+              {"id":"custom-live-chat-model","active":true},
+              {"id":"whisper-live-v3","active":true},
+              {"id":"inactive-model","active":false}
+            ]}
+        """.trimIndent()
+        val allLiveIds = com.example.ai.TapMindDirectAiFallback.parseAllActiveGroqModelIds(sampleModelsJson)
+        assertEquals(listOf("custom-live-chat-model", "whisper-live-v3"), allLiveIds)
+        val chatOnlyIds = com.example.ai.TapMindDirectAiFallback.parseGroqModelsResponse(sampleModelsJson)
+        assertEquals(listOf("custom-live-chat-model"), chatOnlyIds)
+
+        // HTTP 404 model-not-found detection triggers automatic live-model recovery
+        val err404 = com.example.ai.TapMindDirectAiFallback.GroqHttpException(
+            statusCode = 404,
+            rawBody = """{"error":{"message":"The model `llama-3.3-70b-versatile` does not exist or you do not have access to it.","code":"model_not_found"}}""",
+            message = "HTTP 404: The model `llama-3.3-70b-versatile` does not exist or you do not have access to it."
+        )
+        assertTrue(com.example.ai.TapMindDirectAiFallback.isModelUnavailableError(err404))
+        val err429 = com.example.ai.TapMindDirectAiFallback.GroqHttpException(
+            statusCode = 429,
+            rawBody = """{"error":{"message":"Rate limit reached"}}""",
+            message = "HTTP 429: Rate limit reached"
+        )
+        assertFalse(com.example.ai.TapMindDirectAiFallback.isModelUnavailableError(err429))
 
         val taskSession = com.example.data.ChatSessionEntity(
             title = "Open YouTube",
@@ -1036,28 +1101,28 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun persistentTaskLiveWsAndLiveGoogleSearch_wiredInBothModes() {
-        // 1. Live Web Search uses non-reserved `web_search_live` tool name (avoiding Gemini reserved `google_search` conflict)
+    fun taskModeGroqEngineAndLiveGoogleSearch_wiredInBothModes() {
+        // 1. Live Web Search uses `web_search_live` tool name
         assertEquals("web_search_live", com.example.ai.TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH)
         val searchTool = com.example.ai.TapMindLiveGoogleSearchEngine.buildWebSearchToolDeclaration()
         assertTrue(searchTool.toString().isNotBlank())
 
-        // 2. Task Mode Gemini 4 Live WebSocket uses gemini-4-live primary model and registers 10 tools
-        assertEquals("gemini-4-live", com.example.ai.GeminiDirectKeyLiveEngine.PRIMARY_LIVE_MODEL)
-        assertTrue(com.example.ai.GeminiDirectKeyLiveEngine.isFreeTierGeminiModel(com.example.ai.GeminiDirectKeyLiveEngine.PRIMARY_LIVE_MODEL))
-        val taskTools = com.example.ai.GeminiDirectKeyLiveEngine.GEMINI_TOOLS_SCHEMA
-        val decls = (taskTools.firstOrNull() as? kotlinx.serialization.json.JsonObject)
-            ?.get("functionDeclarations") as? kotlinx.serialization.json.JsonArray
-        assertEquals(10, decls?.size ?: 0)
-        val declNames = decls?.mapNotNull {
-            (it as? kotlinx.serialization.json.JsonObject)?.get("name")?.toString()?.trim('"')
-        }.orEmpty()
-        assertTrue(declNames.contains("place_call"))
-        assertTrue(declNames.contains("send_sms_message"))
-        assertTrue(declNames.contains("device_clipboard"))
+        // 2. Task Mode Groq Engine registers all 13 OpenAI tools (including on-demand skills)
+        val toolNames = com.example.ai.TaskAgentGroqEngine.TASK_TOOL_NAMES
+        assertEquals(13, toolNames.size)
+        assertTrue(toolNames.contains("execute_actions"))
+        assertTrue(toolNames.contains("place_call"))
+        assertTrue(toolNames.contains("send_sms_message"))
+        assertTrue(toolNames.contains("device_clipboard"))
+        assertTrue(toolNames.contains("web_search_live"))
+        assertTrue(toolNames.contains("inspect_screen_vision"))
+        assertTrue(toolNames.contains("check_installed_apps"))
+        assertTrue(toolNames.contains("inspect_app"))
 
-        // 3. Task Mode system prompt explicitly instructs using web_search_live when live web info is needed
+        // 3. Task Mode system prompt explicitly documents web_search_live and on-demand skills
         assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("web_search_live"))
+        assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("inspect_screen_vision"))
+        assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("check_installed_apps"))
 
         // 4. Tier-2 Direct Live Web parsers (Google News RSS & DuckDuckGo HTML) and AI Rescue JSON parser work accurately
         val rssXml = """
@@ -1307,9 +1372,9 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun unrestrictedToolsAndNoHardcodedCaps_inLivePipeProtocolAndSingleModelLockIntact() {
-        // Single Model Lock remains strictly gemini-4-live
-        assertEquals("gemini-4-live", com.example.ai.AiProviderConfig.LIVE_MODEL_ID)
+    fun unrestrictedToolsAndNoHardcodedCaps_inLivePipeProtocolAndDynamicGroqConfigIntact() {
+        // Default fallback is Groq only when blank — never locks user-selected model
+        assertEquals("https://api.groq.com/openai/v1", com.example.ai.AiProviderConfig.GROQ_BASE_URL)
 
         // Direct call tool
         val callTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(

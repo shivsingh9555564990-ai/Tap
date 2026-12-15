@@ -24,7 +24,7 @@ import com.example.ai.AgentPlanResult
 import com.example.ai.AiProviderConfigStore
 import com.example.ai.ChainedSubAction
 import com.example.ai.ErrorSolutionProposal
-import com.example.ai.GeminiDirectKeyLiveEngine
+import com.example.ai.TaskAgentGroqEngine
 import com.example.ai.LiveAgentPipe
 import com.example.ai.LiveTurnDecision
 import com.example.ai.SuperAvonAiClient
@@ -193,23 +193,24 @@ class TapMindAgentService : Service() {
 
     private fun extractConnectedModelFromPipe(
         pipe: LiveAgentPipe?,
-        fallback: String = com.example.ai.AiProviderConfig.LIVE_MODEL_ID
+        fallback: String = com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL
     ): String {
         return when (pipe) {
-            is com.example.ai.GeminiDirectKeyLiveEngine -> pipe.connectedModel.ifBlank { fallback }
+            is com.example.ai.GeminiTaskLiveWebSocketEngine -> pipe.connectedModel.ifBlank { fallback }
+            is com.example.ai.TaskAgentGroqEngine -> pipe.connectedModel.ifBlank { fallback }
             else -> fallback
         }
     }
 
     private fun computeTaskPipeFingerprint(endpoint: com.example.ai.ResolvedProviderEndpoint): String {
-        return "${endpoint.mode.name}|${endpoint.primaryApiKey.takeLast(8)}|${endpoint.selectedKeyIndex}|${com.example.ai.AiProviderConfig.LIVE_MODEL_ID}"
+        return "${endpoint.mode.name}|${endpoint.primaryApiKey.takeLast(8)}|${endpoint.selectedKeyIndex}|${endpoint.selectedModel}"
     }
 
     /**
-     * DEDICATED PERSISTENT TASK TUNNEL (`gemini-4-live` over Bidirectional WebSocket ONLY):
-     * - Independent from Normal Mode's `normalLiveWsEngine` tunnel.
-     * - Opens immediately on Connect button tap OR auto-pairs on first Task message.
-     * - Stays permanently connected across completed tasks and idle periods until explicit Disconnect/Stop.
+     * DEDICATED PERSISTENT TASK ENGINE (Hardcoded Gemini 4 Live WebSocket ONLY in Task Mode):
+     * - Independent routing using ONLY the Gemini Task API Key Vault (`AiProviderConfig.geminiTaskProfile`).
+     * - Strictly silent tool-only execution (zero speech, zero typed chat replies, parallel skills supported).
+     * - Normal AI Mode & Smart Notes PDF remain 100% on Groq API.
      */
     private suspend fun acquireOrReusePersistentTaskPipe(
         endpoint: com.example.ai.ResolvedProviderEndpoint,
@@ -242,21 +243,41 @@ class TapMindAgentService : Service() {
             persistentTaskPipeForcedLiveWs = false
         }
 
-        val newPipe: LiveAgentPipe = com.example.ai.GeminiDirectKeyLiveEngine(
+        val newPipe: LiveAgentPipe = com.example.ai.GeminiTaskLiveWebSocketEngine(
             apiKeys = validKeys,
             selectedKeyIndex = endpoint.selectedKeyIndex,
-            preferredModel = com.example.ai.AiProviderConfig.LIVE_MODEL_ID,
-            preferLiveWebSocket = true,
             onActiveKeyRotated = { rotatedIdx ->
                 com.example.ai.AiProviderConfigStore.updateProfileCacheAndSave(
                     context = applicationContext,
-                    targetMode = com.example.ai.AiProviderMode.GEMINI_LIVE_WEBSOCKET,
+                    targetMode = com.example.ai.AiProviderMode.GEMINI_TASK_LIVE,
                     selectedKeyIndex = rotatedIdx
                 )
             }
         ).apply {
             onLiveSearchStatus = { status ->
                 AgentRuntimeState.update { it.copy(liveGoogleSearchStatus = status) }
+            }
+            onCheckInstalledApps = { query ->
+                AppLauncherHelper.queryInstalledApps(applicationContext, query)
+            }
+            onInspectAppDeepXRay = { appNameOrPkg ->
+                AppLauncherHelper.getDeepAppXRayInfo(applicationContext, listOf(appNameOrPkg))
+            }
+            onInspectScreenVision = { reason ->
+                val a11y = TapMindAccessibilityService.instance.value
+                if (a11y == null) {
+                    null to "Accessibility service unavailable."
+                } else {
+                    val snap = runCatching { a11y.captureScreenSnapshot() }.getOrNull()
+                    val banner = if (reason.isNotBlank()) "VISION: ${reason.take(36)}" else "ON-DEMAND VISION"
+                    val bmp = captureAnnotatedTurnScreenshot(
+                        a11y = a11y,
+                        snapshot = snap,
+                        banner = banner
+                    )
+                    val summary = snap?.toFormattedPrompt().orEmpty().ifBlank { "Live screenshot captured." }
+                    bmp to summary
+                }
             }
         }
         persistentTaskPipe = newPipe
@@ -867,10 +888,13 @@ class TapMindAgentService : Service() {
         }
 
         val canUseMic = startVoiceLoop && PermissionUtils.isMicrophonePermissionGranted(applicationContext)
+        val chosenModelShort = com.example.ai.AiProviderConfig.shortModelDisplayName(
+            AiProviderConfigStore.resolveEndpoint().selectedModel
+        )
         promoteToForeground(
-            title = "TapMind Live AI ⚡",
-            body = if (canUseMic) "Gemini Live WebSocket कनेक्ट हो रहा है (Voice-First)..." else "Gemini Live WebSocket कनेक्ट हो रहा है...",
-            badge = "CONNECTING ⚡",
+            title = "TapMind Normal AI ⚡",
+            body = if (canUseMic) "Groq ($chosenModelShort) तैयार हो रहा है (Voice-First)..." else "Groq ($chosenModelShort) तैयार हो रहा है...",
+            badge = "GROQ ⚡",
             isPaused = false,
             isRunning = true,
             showHud = false,
@@ -881,36 +905,37 @@ class TapMindAgentService : Service() {
             AgentRuntimeState.update {
                 it.copy(
                     isNormalLiveWsConnecting = true,
-                    liveStatusLine = "⚡ Live Voice सेशन कनेक्ट हो रहा है...",
-                    activeActionBadge = "LIVE WS ⚡"
+                    liveStatusLine = "⚡ Groq ($chosenModelShort) शुरू हो रहा है...",
+                    activeActionBadge = "GROQ ⚡"
                 )
             }
-            val info = normalLiveWsEngine.connect(forceReconnect = false, forceLiveWebSocket = true)
+            val info = normalLiveWsEngine.connect(forceReconnect = false, forceLiveWebSocket = false)
+            val modelShort = com.example.ai.AiProviderConfig.shortModelDisplayName(info.modelName)
             val searchTag = if (info.googleSearchEnabled) " • Live Search" else ""
             AgentRuntimeState.update {
                 it.copy(
                     isNormalLiveWsConnecting = false,
-                    isNormalLiveWsConnected = true,
+                    isNormalLiveWsConnected = info.connected,
                     normalLiveWsModel = info.modelName,
                     normalLiveWsLatencyMs = info.latencyMs,
-                    activeModel = "${info.modelName}$searchTag",
+                    activeModel = "Groq ⚡ $modelShort$searchTag",
                     liveStatusLine = if (canUseMic) {
-                        "🎙️ Live Voice ON (${info.modelName}) • सीधे बोलिए (2.5s silence auto-send)"
+                        "🎙️ Voice Ready (Groq $modelShort) • सीधे बोलिए"
                     } else {
-                        "⚡ Live Connected (${info.modelName}) • टाइप या बोलकर बात करें"
+                        "⚡ Ready (Groq $modelShort) • एक बार में पूरा जवाब"
                     },
-                    activeActionBadge = "LIVE VOICE 🎙️"
+                    activeActionBadge = "GROQ ⚡"
                 )
             }
             chatRepository.addNormalSystemMessage(
                 text = if (info.connected) {
-                    "⚡ Live WebSocket + Hands-Free Voice चालू (${info.modelName}, ${info.latencyMs}ms)$searchTag। AI के बोलने के बाद माइक अपने आप ऑन होगा — बस सीधे बोलते रहिए!"
+                    "⚡ Normal AI तैयार (Groq • $modelShort)$searchTag। एक बार में पूरा जवाब मिलेगा!"
                 } else {
-                    "🎙️ Hands-Free Live Voice सेशन चालू (${info.modelName}$searchTag)। AI के जवाब के बाद माइक ऑटो-ऑन होगा और 2-3 सेकंड चुप रहने पर ऑटो-सेंड हो जाएगा!"
+                    info.fallbackNote.ifBlank { com.example.ai.TapMindDirectAiFallback.missingSetupGuidanceHindi() }
                 },
-                badge = if (info.connected) "LIVE WS ⚡" else "LIVE VOICE 🎙️"
+                badge = if (info.connected) "GROQ ⚡" else "KEY NEEDED 🔑"
             )
-            if (canUseMic) {
+            if (info.connected && canUseMic) {
                 startNormalLiveVoiceLoop()
             }
         }
@@ -973,12 +998,12 @@ class TapMindAgentService : Service() {
                 )
             }
             chatRepository.addNormalSystemMessage(
-                text = "🔴 Live Voice / WebSocket सेशन डिस्कनेक्ट कर दिया गया है।",
+                text = "🔴 Normal AI Voice सेशन बंद कर दिया गया है।",
                 badge = "DISCONNECTED"
             )
             updateLiveNotificationAndHud(
                 title = "TapMind Ready",
-                body = "Live Session Disconnected",
+                body = "Session Disconnected",
                 badge = "IDLE",
                 isPaused = false,
                 isRunning = false,
@@ -989,15 +1014,14 @@ class TapMindAgentService : Service() {
     }
 
     /**
-     * Connects ONE unified persistent Task Mode tunnel (using the active Settings root:
-     * Firebase Free / My Gemini Key / My Groq Key) — reused in 0ms by every Task command!
+     * Connects ONE unified Task Mode Gemini 4 Live WebSocket session (Silent Tool-Only).
      */
     private fun connectTaskLiveWsSession(startVoiceLoop: Boolean) {
         val canUseMic = startVoiceLoop && PermissionUtils.isMicrophonePermissionGranted(applicationContext)
         promoteToForeground(
-            title = "TapMind Task Live ⚡",
-            body = if (canUseMic) "Task Live Tunnel कनेक्ट हो रहा है (Voice-First)..." else "Task Live Tunnel कनेक्ट हो रहा है...",
-            badge = "CONNECTING ⚡",
+            title = "TapMind Task • Gemini 4 Live ⚡",
+            body = if (canUseMic) "Gemini 4 Live WebSocket कनेक्ट हो रहा है..." else "Gemini 4 Live WebSocket कनेक्ट हो रहा है...",
+            badge = "WS CONNECTING ⚡",
             isPaused = false,
             isRunning = true,
             showHud = false,
@@ -1008,18 +1032,18 @@ class TapMindAgentService : Service() {
             AgentRuntimeState.update {
                 it.copy(
                     isTaskLiveWsConnecting = true,
-                    liveStatusLine = "⚡ Task Mode Live Tunnel से जुड़ रहा है...",
-                    activeActionBadge = "TASK LIVE ⚡"
+                    liveStatusLine = "⚡ Gemini 4 Live WebSocket कनेक्ट हो रहा है...",
+                    activeActionBadge = "GEMINI 4 LIVE ⚡"
                 )
             }
             try {
-                val endpoint = AiProviderConfigStore.resolveEndpoint()
+                val endpoint = AiProviderConfigStore.resolveTaskGeminiEndpoint()
                 val pipe = acquireOrReusePersistentTaskPipe(endpoint, forceLiveWebSocket = true)
-                    ?: throw IllegalStateException("Gemini API Key missing — कृपया Settings (⚙️) में अपनी Gemini Key डालें।")
+                    ?: throw IllegalStateException(com.example.ai.GeminiTaskLiveWebSocketEngine.missingGeminiTaskKeyGuidanceHindi())
                 val latencyMs = pipe.connect()
                 val modelUsed = extractConnectedModelFromPipe(
                     pipe,
-                    fallback = com.example.ai.AiProviderConfig.LIVE_MODEL_ID
+                    fallback = com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL
                 )
                 AgentRuntimeState.update {
                     it.copy(
@@ -1027,18 +1051,14 @@ class TapMindAgentService : Service() {
                         isTaskLiveWsConnected = true,
                         taskLiveWsModel = modelUsed,
                         taskLiveWsLatencyMs = latencyMs,
-                        activeModel = "Gemini 4 Live ⚡ WS",
-                        liveStatusLine = if (canUseMic) {
-                            "⚡ Task Live Connected ($modelUsed) • सीधे टास्क बोलिए"
-                        } else {
-                            "⚡ Task Live Connected ($modelUsed) • टास्क बोलें या लिखें"
-                        },
-                        activeActionBadge = "TASK LIVE ⚡"
+                        activeModel = "Gemini 4 Live ⚡",
+                        liveStatusLine = "⚡ Gemini 4 Live (WS • ${latencyMs}ms) Ready — Silent Task Mode",
+                        activeActionBadge = "GEMINI 4 LIVE ⚡"
                     )
                 }
                 chatRepository.addSystemMessage(
-                    text = "⚡ Task Mode Single Tunnel कनेक्ट हो गया ($modelUsed, ${latencyMs}ms)। अब इसी एक तेज़ कनेक्शन पर लगातार सारे टास्क चलेंगे (कोई डुप्लीकेट WebSocket नहीं)!",
-                    badge = "TASK LIVE ⚡"
+                    text = "⚡ Task Mode Gemini 4 Live WebSocket कनेक्ट हो गया (${latencyMs}ms • Silent Tool-Only).",
+                    badge = "GEMINI 4 LIVE ⚡"
                 )
                 if (canUseMic) {
                     startTaskLiveVoiceLoop()
@@ -1276,22 +1296,30 @@ class TapMindAgentService : Service() {
                         normalLivePartialTranscript = "",
                         activeModel = result.modelUsed,
                         liveStatusLine = result.displayText.take(120),
-                        activeActionBadge = if (normalLiveWsEngine.isConnected) "LIVE WS ⚡" else "NORMAL AI ⚡"
+                        activeActionBadge = "3.5 FLASH ⚡"
                     )
                 }
                 updateLiveNotificationAndHud(
-                    title = "TapMind Live AI ⚡",
+                    title = "TapMind AI ⚡",
                     body = result.displayText.take(140),
-                    badge = "LIVE AI ⚡",
+                    badge = "3.5 FLASH ⚡",
                     isPaused = false,
                     isRunning = AgentRuntimeState.state.value.isNormalLiveVoiceLoopActive,
                     showHud = showHudOverlay
                 )
-                voiceController.speakDevanagariAndWait(
-                    devanagariText = result.spokenText,
-                    flushQueue = true,
-                    languageTag = result.spokenLanguageTag
-                )
+                if (fromVoice && AgentRuntimeState.state.value.isNormalLiveVoiceLoopActive) {
+                    voiceController.speakDevanagariAndWait(
+                        devanagariText = result.spokenText,
+                        flushQueue = true,
+                        languageTag = result.spokenLanguageTag
+                    )
+                } else {
+                    voiceController.speakSmartBandTextNonBlocking(
+                        text = result.spokenText,
+                        languageTag = result.spokenLanguageTag,
+                        flushQueue = true
+                    )
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -1306,7 +1334,7 @@ class TapMindAgentService : Service() {
                         activeActionBadge = "RETRY"
                     )
                 }
-                voiceController.speakDevanagariAndWait(errHindi, flushQueue = true)
+                voiceController.speakDevanagariNonBlocking(errHindi, flushQueue = true)
             } finally {
                 AgentRuntimeState.update {
                     it.copy(
@@ -2319,8 +2347,8 @@ class TapMindAgentService : Service() {
         AgentRuntimeState.ensureVaultLoaded(applicationContext)
 
         // WebSocket-Exclusive Architecture: Task Mode ALWAYS runs via its own persistent `gemini-4-live` WebSocket tunnel!
-        // If not connected yet, sending a Task message automatically pairs & keeps the tunnel open across tasks.
-        val resolvedEndpoint = AiProviderConfigStore.resolveEndpoint()
+        // Separate routing using ONLY the dedicated Gemini Task API Key Vault.
+        val resolvedEndpoint = AiProviderConfigStore.resolveTaskGeminiEndpoint()
         return initializeUnifiedLivePipeSession(
             initialUserCommand = initialUserCommand,
             endpoint = resolvedEndpoint
@@ -2328,9 +2356,9 @@ class TapMindAgentService : Service() {
     }
 
     /**
-     * Unified Ultra-Fast Persistent Task Mode Live WebSocket Startup (`gemini-4-live`):
-     * - Auto-pairs Task Mode's dedicated persistent WebSocket tunnel on first message (or reuses already-open tunnel in 0ms).
-     * - Stays permanently connected across tasks and turns until explicit user Stop/Disconnect.
+     * Unified Ultra-Fast Persistent Task Mode Live WebSocket Startup (`gemini-4-live` Silent Tool-Only):
+     * - Auto-pairs Task Mode's dedicated persistent Gemini 4 Live WebSocket on first message (or reuses open tunnel in 0ms).
+     * - Strictly inspects live screen & executes task tool calls only (zero speech, zero chat typing).
      * - Auto-fetches saved User Vault fields + live phone notifications/OTPs before Turn 0.
      */
     private suspend fun initializeUnifiedLivePipeSession(
@@ -2338,45 +2366,35 @@ class TapMindAgentService : Service() {
         endpoint: com.example.ai.ResolvedProviderEndpoint
     ): AgentLoopSessionState? {
         if (SuperAvonAiClient.isExplicitSelfCloseTapMindCommand(initialUserCommand)) {
-            val closeHindi = "ठीक है दोस्त, मैं बंद हो रहा हूँ।"
-            voiceController.speakDevanagariAndWait(closeHindi)
             executeEmergencyHardKill()
             return null
         }
 
-        val isLikelyChatOnly = LivePipeProtocol.isLikelyPureConversationalGoal(initialUserCommand)
-        val accessibilityService = if (isLikelyChatOnly) {
-            TapMindAccessibilityService.instance.value
-        } else {
-            waitForAccessibilityServiceReady(maxWaitMs = 2000L)
-        }
-        val initialSnap = if (isLikelyChatOnly) null else accessibilityService?.captureScreenSnapshot()
+        // Strict screen-task-only mode: always inspect live Accessibility UI elements right away
+        val accessibilityService = waitForAccessibilityServiceReady(maxWaitMs = 2000L)
+        val initialSnap = accessibilityService?.captureScreenSnapshot()
         val currentForegroundPkg = initialSnap?.packageName
             ?.takeIf { it.isNotBlank() }
             ?: accessibilityService?.getCurrentForegroundPackage()?.takeIf { it.isNotBlank() }
             .orEmpty()
         val initialCompactUi = initialSnap?.toFormattedPrompt().orEmpty()
-        val livePhoneNotifAndOtps = if (isLikelyChatOnly) "" else accessibilityService?.getLivePhoneDataAndOtpSummary().orEmpty()
-        val savedUserFieldsSummary = if (isLikelyChatOnly) "" else AgentRuntimeState.getSavedUserFieldsFormatted()
-        val appsSummary = if (isLikelyChatOnly) {
-            ""
-        } else {
-            AppLauncherHelper.getInstalledAppsSummary(applicationContext, forceRefresh = false)
-        }
-        val isPlayStoreOnPhone = if (isLikelyChatOnly) true else AppLauncherHelper.isPlayStoreInstalled(applicationContext)
-        val currentSessionChatContext = chatRepository.getRecentSessionConversationForAi(limit = 4)
+        val livePhoneNotifAndOtps = accessibilityService?.getLivePhoneDataAndOtpSummary().orEmpty()
+        val savedUserFieldsSummary = AgentRuntimeState.getSavedUserFieldsFormatted()
+        // Do NOT auto-dump installed apps on Turn 1 — AI calls `check_installed_apps(query)` on demand (or in parallel)!
+        val appsSummary = ""
+        val isPlayStoreOnPhone = AppLauncherHelper.isPlayStoreInstalled(applicationContext)
+        val currentSessionChatContext = ""
 
-        // CRITICAL DEDICATED TUNNEL RULE FOR TASK MODE:
-        // Acquire or reuse Task Mode's dedicated persistent `gemini-4-live` WebSocket tunnel!
+        // Acquire or reuse Task Mode's dedicated Gemini 4 Live WebSocket Engine!
         val livePipe: LiveAgentPipe = acquireOrReusePersistentTaskPipe(
             endpoint = endpoint,
             forceLiveWebSocket = true
         ) ?: run {
-            val missingKeyMsg = "Gemini API Key सेट नहीं है — कृपया ऊपर ⚙️ Settings में अपनी Gemini API Key (`AIza...` या `AQ....`) डालकर सेव करें।"
+            val missingKeyMsg = com.example.ai.GeminiTaskLiveWebSocketEngine.missingGeminiTaskKeyGuidanceHindi()
             chatRepository.addErrorMessage(missingKeyMsg)
             AgentRuntimeState.resetToIdle(missingKeyMsg)
             updateLiveNotificationAndHud(
-                title = "TapMind • API Key Needed",
+                title = "TapMind • Gemini Key Needed",
                 body = missingKeyMsg,
                 badge = "KEY NEEDED 🔑",
                 isPaused = false,
@@ -2387,29 +2405,21 @@ class TapMindAgentService : Service() {
         }
         val pipeName = livePipe.pipeLabel
         val alreadyOpenPersistent = livePipe.isConnected
-        val activePipeModel = extractConnectedModelFromPipe(
-            livePipe,
-            fallback = com.example.ai.AiProviderConfig.LIVE_MODEL_ID
-        )
 
         AgentRuntimeState.update {
             it.copy(
                 status = AgentRunStatus.PLANNING,
                 activeGoal = initialUserCommand,
                 currentStep = 0,
-                liveStatusLine = if (alreadyOpenPersistent) {
-                    "⚡ Running on Open Task Tunnel ($activePipeModel)..."
-                } else {
-                    "⚡ Auto-Pairing $pipeName..."
-                },
-                activeActionBadge = if (alreadyOpenPersistent) "LIVE TUNNEL ⚡" else "PAIRING ⚡",
+                liveStatusLine = "⚡ Gemini 4 Live (WS)...",
+                activeActionBadge = "GEMINI 4 LIVE ⚡",
                 pendingUpfrontInputs = null
             )
         }
         updateLiveNotificationAndHud(
-            title = if (alreadyOpenPersistent) "TapMind • Running Task ⚡" else "TapMind • Connecting $pipeName",
-            body = if (alreadyOpenPersistent) initialUserCommand else "$pipeName से जुड़ रहा हूँ...",
-            badge = if (alreadyOpenPersistent) "LIVE ⚡" else "PAIRING ⚡",
+            title = "TapMind • Gemini 4 Live ⚡",
+            body = initialUserCommand,
+            badge = "GEMINI 4 LIVE ⚡",
             isPaused = false,
             isRunning = true
         )
@@ -2418,7 +2428,7 @@ class TapMindAgentService : Service() {
             val ms = if (alreadyOpenPersistent) livePipe.connectLatencyMs else livePipe.connect()
             val connectedModelNow = extractConnectedModelFromPipe(
                 livePipe,
-                fallback = com.example.ai.AiProviderConfig.LIVE_MODEL_ID
+                fallback = com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL
             )
             AgentRuntimeState.update {
                 it.copy(
@@ -2426,7 +2436,7 @@ class TapMindAgentService : Service() {
                     isTaskLiveWsConnecting = false,
                     taskLiveWsModel = connectedModelNow,
                     taskLiveWsLatencyMs = if (ms > 0L) ms else it.taskLiveWsLatencyMs,
-                    activeModel = "Gemini 4 Live ⚡ WS"
+                    activeModel = "Gemini 4 Live ⚡"
                 )
             }
             ms
@@ -2440,7 +2450,7 @@ class TapMindAgentService : Service() {
             chatRepository.addErrorMessage(errMsg)
             AgentRuntimeState.resetToIdle(errMsg)
             updateLiveNotificationAndHud(
-                title = "TapMind • Live WS Error",
+                title = "TapMind • Gemini 4 Live Error",
                 body = errMsg,
                 badge = "WS ERROR",
                 isPaused = false,
@@ -2452,15 +2462,8 @@ class TapMindAgentService : Service() {
 
         var turn1: LiveTurnDecision? = null
         var turn1Err: Throwable? = null
-        val turn1Screenshot = if (isLikelyChatOnly) {
-            null
-        } else {
-            captureAnnotatedTurnScreenshot(
-                a11y = accessibilityService,
-                snapshot = initialSnap,
-                banner = "TURN 1 VIEWPORT"
-            )
-        }
+        // Zero auto-screenshot on Turn 1 — send FULL UI elements text; AI calls `inspect_screen_vision` only when needed!
+        val turn1Screenshot: Bitmap? = null
         try {
             for (turn1Attempt in 1..2) {
                 try {
@@ -2483,7 +2486,7 @@ class TapMindAgentService : Service() {
                     Log.w(TAG, "$pipeName Turn 1 attempt $turn1Attempt failed: ${err.message}")
                     if (turn1Attempt < 2) {
                         runCatching { livePipe.close() }
-                        delay(450L)
+                        delay(300L)
                         runCatching { livePipe.connect() }
                     }
                 }
@@ -2496,14 +2499,14 @@ class TapMindAgentService : Service() {
         }
 
         if (turn1 == null) {
-            val errMsg = "$pipeName Turn 1 WebSocket failed: ${turn1Err?.message ?: "Please check Gemini API key & internet"}"
+            val errMsg = "$pipeName Turn 1 failed: ${turn1Err?.message ?: "Please check Gemini API key & internet"}"
             Log.e(TAG, errMsg, turn1Err)
             chatRepository.addErrorMessage(errMsg)
             AgentRuntimeState.resetToIdle(errMsg)
             updateLiveNotificationAndHud(
-                title = "TapMind • Live WS Retry Needed",
+                title = "TapMind • Gemini 4 Live Retry Needed",
                 body = errMsg,
-                badge = "WS RETRY",
+                badge = "RETRY",
                 isPaused = false,
                 isRunning = false,
                 showHud = true
@@ -2603,31 +2606,22 @@ class TapMindAgentService : Service() {
                 if (v.isNotBlank()) upfrontProvidedNotes.add("$k=$v")
             }
 
-            // Immediately push the collected/saved info over the EXACT SAME OPEN LIVE PIPE!
+            // Immediately push the collected/saved info over the EXACT SAME OPEN LIVE PIPE (text-only; Vision on demand)!
             val freshSnap = accessibilityService?.captureScreenSnapshot()
-            val freshShot = captureAnnotatedTurnScreenshot(
-                a11y = accessibilityService,
-                snapshot = freshSnap,
-                banner = "TURN 1 VIEWPORT"
+            activeTurn1 = livePipe.sendStepOutcomeAndAwaitNextAction(
+                goal = initialUserCommand,
+                stepNumber = 1,
+                lastActionOutcome = "USER PROVIDED ALL REQUIRED UPFRONT INPUTS: ${upfrontProvidedNotes.joinToString(", ")}. Now execute the full task end-to-end autonomously using `execute_actions`!",
+                lastStepSucceeded = true,
+                currentPackage = freshSnap?.packageName ?: currentForegroundPkg,
+                screenUiCompact = freshSnap?.toFormattedPrompt() ?: initialCompactUi,
+                checklistProgress = "",
+                failedElementsBlacklist = emptySet(),
+                loopWarning = "",
+                liveOtpsAndNotifs = accessibilityService?.getLivePhoneDataAndOtpSummary().orEmpty(),
+                installedAppsSummaryIfNeeded = "",
+                screenshotBitmap = null
             )
-            activeTurn1 = try {
-                livePipe.sendStepOutcomeAndAwaitNextAction(
-                    goal = initialUserCommand,
-                    stepNumber = 1,
-                    lastActionOutcome = "USER PROVIDED ALL REQUIRED UPFRONT INPUTS: ${upfrontProvidedNotes.joinToString(", ")}. Now execute the full task end-to-end autonomously using `execute_actions`!",
-                    lastStepSucceeded = true,
-                    currentPackage = freshSnap?.packageName ?: currentForegroundPkg,
-                    screenUiCompact = freshSnap?.toFormattedPrompt() ?: initialCompactUi,
-                    checklistProgress = "",
-                    failedElementsBlacklist = emptySet(),
-                    loopWarning = "",
-                    liveOtpsAndNotifs = accessibilityService?.getLivePhoneDataAndOtpSummary().orEmpty(),
-                    installedAppsSummaryIfNeeded = appsSummary,
-                    screenshotBitmap = freshShot
-                )
-            } finally {
-                runCatching { freshShot?.recycle() }
-            }
         }
 
         if (accessibilityService == null) {
@@ -2641,7 +2635,7 @@ class TapMindAgentService : Service() {
                     activeActionBadge = "PERMISSION NEEDED"
                 )
             }
-            voiceController.speakDevanagariAndWait(warnHindi)
+            voiceController.speakDevanagariNonBlocking(warnHindi, flushQueue = true)
             return null
         }
 
@@ -2660,29 +2654,20 @@ class TapMindAgentService : Service() {
         if (activeTurn1.milestones.isEmpty() && !isInstantSingleStepTool) {
             runCatching {
                 val freshSnapForPlan = accessibilityService.captureScreenSnapshot()
-                val planShot = captureAnnotatedTurnScreenshot(
-                    a11y = accessibilityService,
-                    snapshot = freshSnapForPlan,
-                    banner = "TURN 1 PLAN VIEWPORT"
+                val planEnforcedTurn = livePipe.sendStepOutcomeAndAwaitNextAction(
+                    goal = initialUserCommand,
+                    stepNumber = 1,
+                    lastActionOutcome = "UPFRONT PLAN REQUIRED BEFORE STEP 1: You did not provide a step-by-step `milestones` list yet! First break ORIGINAL_USER_GOAL='$initialUserCommand' into an ordered concrete `milestones` list (2 to 10 clear steps from start to verified finish) AND exact `successCriteria` (exact visible on-screen proof), AND pass your Step 1 `actions` in `execute_actions` now!",
+                    lastStepSucceeded = true,
+                    currentPackage = freshSnapForPlan.packageName.ifBlank { currentForegroundPkg },
+                    screenUiCompact = freshSnapForPlan.toFormattedPrompt().ifBlank { initialCompactUi },
+                    checklistProgress = "",
+                    failedElementsBlacklist = emptySet(),
+                    loopWarning = "",
+                    liveOtpsAndNotifs = accessibilityService.getLivePhoneDataAndOtpSummary(),
+                    installedAppsSummaryIfNeeded = "",
+                    screenshotBitmap = null
                 )
-                val planEnforcedTurn = try {
-                    livePipe.sendStepOutcomeAndAwaitNextAction(
-                        goal = initialUserCommand,
-                        stepNumber = 1,
-                        lastActionOutcome = "UPFRONT PLAN REQUIRED BEFORE STEP 1: You did not provide a step-by-step `milestones` list yet! First break ORIGINAL_USER_GOAL='$initialUserCommand' into an ordered concrete `milestones` list (2 to 10 clear steps from start to verified finish) AND exact `successCriteria` (exact visible on-screen proof), AND pass your Step 1 `actions` in `execute_actions` now!",
-                        lastStepSucceeded = true,
-                        currentPackage = freshSnapForPlan.packageName.ifBlank { currentForegroundPkg },
-                        screenUiCompact = freshSnapForPlan.toFormattedPrompt().ifBlank { initialCompactUi },
-                        checklistProgress = "",
-                        failedElementsBlacklist = emptySet(),
-                        loopWarning = "",
-                        liveOtpsAndNotifs = accessibilityService.getLivePhoneDataAndOtpSummary(),
-                        installedAppsSummaryIfNeeded = appsSummary,
-                        screenshotBitmap = planShot
-                    )
-                } finally {
-                    runCatching { planShot?.recycle() }
-                }
                 if (planEnforcedTurn.milestones.isNotEmpty() || !planEnforcedTurn.updatedMilestones.isNullOrEmpty()) {
                     activeTurn1 = planEnforcedTurn.copy(
                         milestones = planEnforcedTurn.milestones.ifEmpty {
@@ -2789,7 +2774,7 @@ class TapMindAgentService : Service() {
             session.livePipe = null
             return null
         }
-        startLiveVideoStreamer(session, accessibilityService)
+        // Background 1 FPS video streaming removed — Vision is strictly ON-DEMAND via `inspect_screen_vision`!
         return session
     }
 
@@ -2802,7 +2787,7 @@ class TapMindAgentService : Service() {
             return null
         }
         val rawBmp = a11y.captureScreenBitmap(
-            maxDimPx = 1440,
+            maxDimPx = 960,
             hideHudDuringCapture = true,
             waitForCooldownIfNeeded = true
         ) ?: return null
@@ -2818,82 +2803,15 @@ class TapMindAgentService : Service() {
     }
 
     /**
-     * Streams live annotated screen frames at ~1 FPS (`realtimeInput.video`) over open Gemini Live WebSockets
-     * without delaying turn-by-turn actions, while pausing during active turn responses so turn screenshots
-     * stay crystal clear and are never overwritten.
+     * Disabled: 1 FPS background video streaming caused mobile 4G/5G uplink saturation and screenshot
+     * cooldown collisions. Vision is now strictly on-demand via the `inspect_screen_vision` skill.
      */
     private fun startLiveVideoStreamer(
-        session: AgentLoopSessionState,
-        a11y: TapMindAccessibilityService
+        @Suppress("UNUSED_PARAMETER") session: AgentLoopSessionState,
+        @Suppress("UNUSED_PARAMETER") a11y: TapMindAccessibilityService
     ) {
-        val pipe = session.livePipe ?: return
-        if (!pipe.supportsLiveVideoStream) return
         session.liveVideoStreamJob?.cancel()
-        session.liveVideoStreamJob = serviceScope.launch(Dispatchers.Default) {
-            var lastFingerprint = 0L
-            var lastSentAtMs = 0L
-            delay(1050L)
-            while (isActive && session.livePipe === pipe) {
-                val status = AgentRuntimeState.state.value.status
-                if (status == AgentRunStatus.IDLE) break
-                if (status != AgentRunStatus.RUNNING || session.awaitingAiTurnResponse) {
-                    delay(350L)
-                    continue
-                }
-                val liveService = TapMindAccessibilityService.instance.value ?: a11y
-                val fgPkg = runCatching { liveService.getCurrentForegroundPackage() }.getOrDefault("")
-                if (fgPkg.isNotBlank() && fgPkg == applicationContext.packageName) {
-                    delay(1050L)
-                    continue
-                }
-
-                var rawBmp: Bitmap? = null
-                var frameBmp: Bitmap? = null
-                try {
-                    rawBmp = liveService.captureScreenBitmap(
-                        maxDimPx = 1024,
-                        hideHudDuringCapture = true,
-                        waitForCooldownIfNeeded = false
-                    )
-                    if (rawBmp != null && !rawBmp.isRecycled && !session.awaitingAiTurnResponse) {
-                        val snap = runCatching { liveService.captureScreenSnapshot() }.getOrNull()
-                        frameBmp = if (snap != null && !snap.isOwnTapMindAppScreen) {
-                            liveService.createAnnotatedElementsBitmap(
-                                rawScreenshot = rawBmp,
-                                snapshot = snap,
-                                sliceBannerText = "LIVE 1FPS STREAM"
-                            ) ?: rawBmp
-                        } else {
-                            rawBmp
-                        }
-                        val fp = computeBitmapSampleFingerprint(rawBmp)
-                        val now = System.currentTimeMillis()
-                        val shouldSend = fp != lastFingerprint || (now - lastSentAtMs) >= 6000L
-                        if (shouldSend && !session.awaitingAiTurnResponse) {
-                            val jpegBytes = java.io.ByteArrayOutputStream().use { baos ->
-                                frameBmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-                                baos.toByteArray()
-                            }
-                            if (jpegBytes.isNotEmpty() && session.livePipe === pipe && !session.awaitingAiTurnResponse) {
-                                pipe.pushLiveVideoFrame(jpegBytes)
-                                lastFingerprint = fp
-                                lastSentAtMs = now
-                            }
-                        }
-                    }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    Log.w(TAG, "1 FPS live video frame skipped: ${t.message}")
-                } finally {
-                    if (frameBmp != null && frameBmp !== rawBmp) {
-                        runCatching { frameBmp.recycle() }
-                    }
-                    runCatching { rawBmp?.recycle() }
-                }
-                delay(1050L)
-            }
-        }
+        session.liveVideoStreamJob = null
     }
 
     private fun computeBitmapSampleFingerprint(bmp: Bitmap): Long {
@@ -3154,14 +3072,12 @@ class TapMindAgentService : Service() {
 
         val forceVisualNow = session.forceVisualAuditNextTurn
         session.forceVisualAuditNextTurn = false
-        val attachVisionScreenshot = forceVisualNow || snapshot.needsVisionScreenshot(
-            lastStepFailed = !session.lastStepConfirmedSuccess,
-            identicalScreenCount = session.identicalScreenCount,
-            stepNum = session.stepNum
-        )
+        // Strictly ON-DEMAND Vision: only auto-capture if explicitly forced OR screen has 0 readable UI elements;
+        // otherwise send FULL Accessibility UI elements text (AI calls `inspect_screen_vision` whenever it needs eyes)!
+        val attachVisionScreenshot = forceVisualNow || snapshot.elements.isEmpty()
         val fullPageSliceScreenshots: List<Pair<String, Bitmap>> = if (attachVisionScreenshot) {
             val rawBmp = liveA11y.captureScreenBitmap(
-                maxDimPx = 1440,
+                maxDimPx = 960,
                 hideHudDuringCapture = true,
                 waitForCooldownIfNeeded = true
             )
@@ -3215,45 +3131,22 @@ class TapMindAgentService : Service() {
             progressTotal = totalSteps
         )
 
-        val isOnOwnOrLauncherScreen = snapshot.isOwnTapMindAppScreen ||
-            snapshot.packageName.contains("launcher", ignoreCase = true) ||
-            snapshot.packageName.isBlank()
-        val liveAppsSummary = if (session.stepNum <= 1 || isOnOwnOrLauncherScreen || !session.lastStepConfirmedSuccess) {
-            AppLauncherHelper.getInstalledAppsSummary(applicationContext)
-        } else {
-            ""
-        }
+        // Zero auto installed-apps dump and zero auto X-Ray manifest scan — both are now ON-DEMAND skills!
+        val liveAppsSummary = ""
         val livePhoneNotifAndOtps = liveA11y.getLivePhoneDataAndOtpSummary()
-        val savedUserFieldsSummary = AgentRuntimeState.getSavedUserFieldsFormatted()
-
-        val fgPkgKey = snapshot.packageName.trim().lowercase()
-        if (fgPkgKey.isNotBlank() &&
-            !snapshot.isOwnTapMindAppScreen &&
-            fgPkgKey != applicationContext.packageName.lowercase() &&
-            !fgPkgKey.contains("launcher") &&
-            !fgPkgKey.contains("systemui") &&
-            !session.requestedDeepAppXRayMap.containsKey(fgPkgKey)
-        ) {
-            val autoFgXRay = AppLauncherHelper.getDeepAppXRayInfo(applicationContext, listOf(snapshot.packageName))
-            if (autoFgXRay.isNotBlank()) {
-                session.requestedDeepAppXRayMap[fgPkgKey] = autoFgXRay
-            }
-        }
-
-        val combinedDeepAppXRay = session.requestedDeepAppXRayMap[fgPkgKey].orEmpty()
         val formattedElementsWithDiff = snapshot.toFormattedPrompt(session.previousElementLabels)
         session.previousElementLabels = snapshot.elements.map { it.label.lowercase().trim() }.toSet()
 
         val activePipe = session.livePipe ?: acquireOrReusePersistentTaskPipe(
-            endpoint = AiProviderConfigStore.resolveEndpoint(),
+            endpoint = AiProviderConfigStore.resolveTaskGeminiEndpoint(),
             forceLiveWebSocket = true
         )?.also { session.livePipe = it }
-            ?: throw IllegalStateException("Gemini API Key missing — कृपया Settings (⚙️) में Gemini Key डालें।")
+            ?: throw IllegalStateException(com.example.ai.GeminiTaskLiveWebSocketEngine.missingGeminiTaskKeyGuidanceHindi())
 
         val rawDecision = try {
             var liveTurn: LiveTurnDecision? = null
             var lastPipeErr: Throwable? = null
-            for (attempt in 1..3) {
+            for (attempt in 1..2) {
                 if (AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING) return false
                 try {
                     session.awaitingAiTurnResponse = true
@@ -3282,9 +3175,9 @@ class TapMindAgentService : Service() {
                 } catch (t: Throwable) {
                     lastPipeErr = t
                     Log.w(TAG, "${activePipe.pipeLabel} attempt $attempt failed on Step ${session.stepNum}: ${t.message}")
-                    if (attempt < 3) {
+                    if (attempt < 2) {
                         runCatching { activePipe.close() }
-                        delay(450L * attempt)
+                        delay(300L)
                         runCatching {
                             activePipe.connect()
                             AgentRuntimeState.update {
@@ -3316,17 +3209,16 @@ class TapMindAgentService : Service() {
         } catch (ce: CancellationException) {
             throw ce
         } catch (liveErr: Throwable) {
-            // Re-pair the persistent Gemini 4 Live WebSocket tunnel and continue smoothly without switching to REST!
-            Log.w(TAG, "${activePipe.pipeLabel} transient error on Step ${session.stepNum} (${liveErr.message}); re-pairing WebSocket tunnel cleanly")
+            Log.w(TAG, "${activePipe.pipeLabel} transient error on Step ${session.stepNum} (${liveErr.message}); retrying cleanly")
             runCatching { activePipe.close() }
-            delay(900L)
+            delay(500L)
             runCatching {
                 activePipe.connect()
                 AgentRuntimeState.update {
                     it.copy(
                         isTaskLiveWsConnected = true,
                         taskLiveWsModel = extractConnectedModelFromPipe(activePipe),
-                        liveStatusLine = "🔄 Gemini 4 Live WS re-paired — continuing Step ${session.stepNum}..."
+                        liveStatusLine = "🔄 ${activePipe.pipeLabel} reconnected — continuing Step ${session.stepNum}..."
                     )
                 }
             }
@@ -3620,13 +3512,13 @@ class TapMindAgentService : Service() {
             return true
         }
 
-        // Trust AI's pause decision freely without hardcoded override loops
+        // Trust AI's pause decision freely without hardcoded override loops (strictly silent)
         if (decision.action == AgentActionType.PAUSE_FOR_USER) {
             val pauseReason = decision.pauseReasonHindi?.takeIf { it.isNotBlank() }
-                ?: decision.spokenHindi.ifBlank { decision.thought.ifBlank { "AI ने आपके इनपुट या चेक के लिए टास्क पॉज़ किया है — तैयार होने पर ▶ दबाएँ।" } }
+                ?: decision.thought.ifBlank { "Task paused — tap ▶ to resume." }
             pauseExecution(
                 reason = pauseReason,
-                speakAloud = true,
+                speakAloud = false,
                 customSuggestions = decision.suggestedNextTasks
             )
             session.actionHistory.add("Step $stepNum [PAUSE_FOR_USER]: Paused by AI ($pauseReason)")
@@ -3635,10 +3527,10 @@ class TapMindAgentService : Service() {
         }
 
         if (decision.action == AgentActionType.ASK_USER) {
-            val questionHindi = decision.spokenHindi.ifBlank { decision.thought.ifBlank { "दोस्त, आगे बढ़ने के लिए कृपया नोटिफिकेशन बार से एक सुझाव चुनें या जवाब दें।" } }
+            val questionHindi = decision.thought.ifBlank { "Task paused for user input." }
             pauseExecution(
-                reason = "🎙️ $questionHindi",
-                speakAloud = true,
+                reason = questionHindi,
+                speakAloud = false,
                 customSuggestions = decision.suggestedNextTasks
             )
             session.actionHistory.add("Step $stepNum [ASK_USER_PAUSED]: Asked user ($questionHindi)")
@@ -3667,9 +3559,7 @@ class TapMindAgentService : Service() {
             return false
         }
 
-        if (decision.spokenHindi.isNotBlank()) {
-            voiceController.speakDevanagariNonBlocking(decision.spokenHindi)
-        }
+        // Strict Silent Task Mode: zero voice announcements on step execution!
 
         var forcePhysicalTouchOnThisClick = false
         if (decision.action == AgentActionType.CLICK && decision.elementId != null) {
@@ -3894,12 +3784,7 @@ class TapMindAgentService : Service() {
                     isRunning = true
                 )
 
-                if (sub.spokenHindiNote.isNotBlank() &&
-                    session.alreadySpokenHindiHistory.none { it.equals(sub.spokenHindiNote, ignoreCase = true) }
-                ) {
-                    session.alreadySpokenHindiHistory.add(sub.spokenHindiNote)
-                    voiceController.speakDevanagariNonBlocking(sub.spokenHindiNote)
-                }
+                // Strict Silent Task Mode: never speak sub-action notes aloud
 
                 // Safety Guard: If an unexpected Android permission popup appeared mid-batch, pause batch immediately
                 // so the AI sees and handles the permission dialog cleanly on the very next cycle!
@@ -4360,12 +4245,12 @@ class TapMindAgentService : Service() {
         val finalChecklist = formatChecklistProgressSummary(session)
         val (_, totalDoneSteps) = currentStepProgress(session)
 
-        // 1. AUTO-PAUSE IMMEDIATELY ON VERIFIED COMPLETION (never leaves agent running or silent!)
+        // 1. AUTO-PAUSE IMMEDIATELY ON VERIFIED COMPLETION (strictly silent — zero voice announcement!)
         AgentRuntimeState.update {
             it.copy(
                 status = AgentRunStatus.PAUSED,
                 isTaskCompletedPaused = true,
-                liveStatusLine = "✅ पूरा होकर ऑटो-पॉज़ ⏸️ • $doneHindi",
+                liveStatusLine = "✅ Paused ⏸️ • Task Complete",
                 activeActionBadge = "DONE • PAUSED ⏸️",
                 isListeningVoice = false,
                 pendingUpfrontInputs = null
@@ -4375,7 +4260,7 @@ class TapMindAgentService : Service() {
         // 2. Show Auto-Paused + Completed state on HUD and Live Notification with next task suggestions
         updateLiveNotificationAndHud(
             title = "✅ TapMind • Task Complete (Paused ⏸️)",
-            body = doneHindi,
+            body = decision.verificationEvidence.ifBlank { session.activeUserCommand },
             badge = "DONE • PAUSED ⏸️",
             isPaused = true,
             isRunning = false,
@@ -4391,7 +4276,10 @@ class TapMindAgentService : Service() {
         )
 
         val summaryText = buildString {
-            append("✅ Task Complete & Auto-Paused ⏸️ (Step $totalDoneSteps/$totalDoneSteps)\n🔊 $doneHindi")
+            append("✅ Task Complete & Auto-Paused ⏸️ (Step $totalDoneSteps/$totalDoneSteps)")
+            if (decision.verificationEvidence.isNotBlank()) {
+                append("\n${decision.verificationEvidence}")
+            }
             if (finalChecklist.isNotBlank()) {
                 append("\n📋 Completed Checklist:\n$finalChecklist")
             }
@@ -4409,15 +4297,13 @@ class TapMindAgentService : Service() {
         chatRepository.markActiveSessionTaskCompleted()
         chatRepository.resetTaskExecutionMemory()
 
-        // Keep persistent Task Mode Gemini Live WebSocket OPEN across finished tasks until explicit Disconnect!
+        // Keep persistent Task Mode Gemini 4 Live WebSocket OPEN across finished tasks until explicit Disconnect!
         session.liveVideoStreamJob?.cancel()
         closePipeIfEphemeral(session.livePipe)
         activeLoopSession = null
         releaseLongTaskWakeLock()
 
-        // 3. ALWAYS SPEAK COMPLETION ANNOUNCEMENT ALOUD (strictly on Bluetooth Band) & WAIT BEFORE RESUMING WAKE WORD!
-        voiceController.speakDevanagariAndWait(doneHindi, flushQueue = true)
-
+        // Strictly Silent Task Completion: auto-pause cleanly without speaking any completion announcement!
         restoreWakeWordStandbyIfEnabled(delayMs = 550L)
     }
 
@@ -5101,13 +4987,13 @@ class TapMindAgentService : Service() {
                         isNormalLiveVoiceLoopActive = false,
                         normalLivePartialTranscript = "",
                         liveGoogleSearchStatus = "",
-                        liveStatusLine = "🛑 AI बंद कर दिया गया और Normal Live WebSocket डिस्कनेक्ट हो गया।",
+                        liveStatusLine = "🛑 AI बंद कर दिया गया और Normal Groq सेशन डिस्कनेक्ट हो गया।",
                         activeActionBadge = "STOPPED ✖"
                     )
                 }
                 runCatching {
                     chatRepository.addNormalSystemMessage(
-                        text = "🛑 AI रोक दिया गया और Normal Live WebSocket सेशन डिस्कनेक्ट कर दिया गया।",
+                        text = "🛑 AI रोक दिया गया और Normal Groq सेशन डिस्कनेक्ट कर दिया गया।",
                         badge = "STOPPED ✖"
                     )
                 }
@@ -5115,7 +5001,7 @@ class TapMindAgentService : Service() {
         }
 
         if (stopTask) {
-            stopExecution("🛑 Stopped by user — Task AI बंद और WebSocket डिस्कनेक्ट हो गया।")
+            stopExecution("🛑 Stopped by user — Task AI बंद हो गया।")
         } else if (stopNormal) {
             AgentRuntimeState.update {
                 it.copy(

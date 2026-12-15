@@ -84,8 +84,12 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-          # Prepare .env cleanly for Secrets Gradle Plugin (supports GEMINI_API_KEY from GitHub Secrets)
+          # Prepare .env cleanly for Secrets Gradle Plugin (supports GROQ_API_KEY + GEMINI_API_KEY from GitHub Secrets)
           rm -f .env
+          if [ -n "${GROQ_API_KEY:-}" ]; then
+            printf "GROQ_API_KEY=%s\n" "$GROQ_API_KEY" >> .env
+            echo "Injected GROQ_API_KEY from GitHub Secrets into .env"
+          fi
           if [ -n "${GEMINI_API_KEY:-}" ]; then
             printf "GEMINI_API_KEY=%s\n" "$GEMINI_API_KEY" >> .env
             echo "Injected GEMINI_API_KEY from GitHub Secrets into .env"
@@ -100,6 +104,7 @@ jobs:
             chmod +x gradlew
           fi
         env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
       - name: Clean Stale Legacy Files Left Over in Repo
@@ -107,10 +112,11 @@ jobs:
         run: |
           set -e
           # AI Studio GitHub push preserves previously deleted files in existing repos.
-          # Remove known removed legacy Firebase/Groq files that no longer exist in the active build.
+          # Remove known removed legacy Firebase/Gemini files that no longer exist in the active build.
           LEGACY_FILES=(
             "app/src/main/java/com/example/AppCheckHelper.kt"
             "app/src/main/java/com/example/ai/GeminiLiveWebSocketEngine.kt"
+            "app/src/main/java/com/example/ai/GeminiDirectKeyLiveEngine.kt"
             "app/src/main/java/com/example/ai/GroqLivePipeEngine.kt"
           )
           for f in "${LEGACY_FILES[@]}"; do
@@ -120,13 +126,13 @@ jobs:
             fi
           done
 
-          # Safety net: remove any other leftover deleted .kt file importing removed Firebase/Groq APIs
+          # Safety net: remove any other leftover deleted .kt file importing removed Firebase SDK
           while IFS= read -r stale_file; do
             if [ -n "$stale_file" ] && [ -f "$stale_file" ]; then
               echo "Removing orphaned legacy file referencing removed SDK: $stale_file"
               rm -f "$stale_file"
             fi
-          done < <(grep -rlE "import com\.google\.firebase\.|GROQ_BASE_URL" app/src/main/java app/src/test/java 2>/dev/null || true)
+          done < <(grep -rlE "import com\.google\.firebase\." app/src/main/java app/src/test/java 2>/dev/null || true)
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -181,7 +187,7 @@ jobs:
           LATEST_APK="dist-apk/TapMind-latest.apk"
           TITLE="TapMind Latest APK (Build #${GITHUB_RUN_NUMBER})"
           DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/TapMind-latest.apk"
-          NOTES="### Direct Android APK Download (No ZIP / No Extraction Tool Needed!)\n\n- **Tap to Download & Install directly on Android:** [TapMind-latest.apk](${DIRECT_URL})\n- **Engine:** Pure **Gemini 4 Live ⚡ WebSocket** via Direct Gemini API Key\n- **Emergency SOS:** Single-recipient zero-error SMS with live exact GPS Maps pin & permanent phone storage\n- **Build:** #${GITHUB_RUN_NUMBER} (\`${GITHUB_SHA::7}\` on \`${GITHUB_REF_NAME}\`)\n- Signed & verified with \`apksigner\` for one-tap installation."
+          NOTES="### Direct Android APK Download (No ZIP / No Extraction Tool Needed!)\n\n- **Tap to Download & Install directly on Android:** [TapMind-latest.apk](${DIRECT_URL})\n- **Task Mode Engine:** Hardcoded **Gemini 4 Live WebSocket** (Silent Tool-Only, zero speech/typing, dedicated Gemini Key Vault)\n- **Normal AI & Notes PDF Engine:** **Groq API ⚡** (100% live-fetched models, zero hardcoding, dedicated Groq Key Vault)\n- **Emergency SOS:** SMS & WhatsApp with live exact GPS Maps pin & permanent phone storage\n- **Build:** #${GITHUB_RUN_NUMBER} (\`${GITHUB_SHA::7}\` on \`${GITHUB_REF_NAME}\`)\n- Signed & verified with \`apksigner\` for one-tap installation."
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$LATEST_APK" "$BUILD_APK" --clobber
@@ -197,8 +203,9 @@ jobs:
             echo ""
             echo "### 👉 [Download TapMind-latest.apk (Direct .apk)](${DIRECT_URL})"
             echo ""
-            echo "- **Engine:** Pure Gemini 4 Live ⚡ Bidirectional WebSocket (Direct Gemini API Key)"
-            echo "- **Emergency SOS:** Single-recipient zero-error SMS with live exact GPS Maps pin & permanent phone storage"
+            echo "- **Task Mode:** Hardcoded Gemini 4 Live WebSocket (Silent Tool-Only)"
+            echo "- **Normal AI & Notes PDF:** Groq API ⚡ (Live-Fetched Models)"
+            echo "- **Emergency SOS:** SMS & WhatsApp with live exact GPS Maps pin & permanent phone storage"
             echo "- **Versioned APK:** [TapMind-build-${GITHUB_RUN_NUMBER}.apk](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/TapMind-build-${GITHUB_RUN_NUMBER}.apk)"
             echo "- **Releases Page:** https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
             echo "- **Commit:** \`${GITHUB_SHA::7}\` (\`${GITHUB_REF_NAME}\`)"

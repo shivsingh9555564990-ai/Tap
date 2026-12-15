@@ -193,6 +193,57 @@ object AppLauncherHelper {
     }
 
     /**
+     * Ultra-fast ON-DEMAND Installed App Lookup Skill (`check_installed_apps(query)`):
+     * Lets AI query whether a specific app (or category/keyword) is installed on the phone and retrieve
+     * its exact package name in ~1ms WITHOUT uploading 150-250 installed apps on every turn!
+     */
+    fun queryInstalledApps(context: Context, rawQuery: String): String {
+        ensurePackageChangeReceiverRegistered(context)
+        val q = rawQuery.trim()
+        val pm = context.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val resolveInfos = runCatching {
+            pm.queryIntentActivities(mainIntent, 0)
+        }.getOrDefault(emptyList())
+
+        val allApps = resolveInfos.mapNotNull { info ->
+            val pkg = info.activityInfo?.packageName?.trim().orEmpty()
+            if (pkg.isBlank() || pkg == context.packageName) return@mapNotNull null
+            val label = runCatching { info.loadLabel(pm).toString().trim() }.getOrNull().orEmpty()
+                .ifBlank { pkg.substringAfterLast('.') }
+            label to pkg
+        }.distinctBy { it.second }.sortedBy { it.first.lowercase() }
+
+        if (q.isBlank() || q.equals("all", ignoreCase = true) || q.equals("list", ignoreCase = true)) {
+            val preview = allApps.take(45).joinToString(", ") { "${it.first} (${it.second})" }
+            val extra = if (allApps.size > 45) " ... (+${allApps.size - 45} more; pass a specific app name to filter)" else ""
+            return "INSTALLED_APPS (${allApps.size} total): $preview$extra"
+        }
+
+        val qLower = q.lowercase()
+        val aliasPkg = commonAppPackages[qLower]
+        val tokens = qLower.split(Regex("[\\s,;/]+")).filter { it.length >= 2 }
+
+        val matches = allApps.filter { (label, pkg) ->
+            val l = label.lowercase()
+            val p = pkg.lowercase()
+            (aliasPkg != null && p == aliasPkg) ||
+                l.contains(qLower) ||
+                p.contains(qLower) ||
+                (tokens.isNotEmpty() && tokens.any { t -> l.contains(t) || p.contains(t) })
+        }.take(15)
+
+        return if (matches.isNotEmpty()) {
+            "INSTALLED_MATCHES for '$q': " + matches.joinToString(", ") { "${it.first} (${it.second})" }
+        } else {
+            val aliasNote = if (aliasPkg != null) " (expected package: $aliasPkg)" else ""
+            "NOT_INSTALLED: No installed app matching '$q'$aliasNote found on this phone. You can install it via Play Store or use Chrome/browser."
+        }
+    }
+
+    /**
      * ON-DEMAND DEEP APP X-RAY & ZERO-CLICK APK MENU-TREE SCANNER:
      * Triggered ONLY for the specific app name(s) or package(s) requested by the AI (`requestDeepAppInfo` or `INSPECT_APP`).
      * Without clicking a single button on screen, inspects the installed APK via `PackageManager` + `getResourcesForApplication`:

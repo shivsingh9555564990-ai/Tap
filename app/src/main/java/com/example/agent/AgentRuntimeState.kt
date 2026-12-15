@@ -33,7 +33,7 @@ enum class AgentRunStatus {
 enum class TapMindAppMode(val title: String, val subtitle: String) {
     AUTO_MODE("Auto AI", "AI Auto-Detect Task vs Normal"),
     TASK_MODE("Task Mode", "Mobile Automation Agent"),
-    NORMAL_MODE("Normal AI", "Voice-First Gemini Live WS")
+    NORMAL_MODE("Normal AI", "Voice-First Groq AI ⚡")
 }
 
 enum class BandActivationMode(val title: String, val shortHint: String) {

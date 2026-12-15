@@ -4,13 +4,11 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -20,11 +18,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
@@ -42,17 +43,18 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -62,10 +64,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ai.AiProviderConfig
+import com.example.ai.AiProviderConfigStore
 import com.example.ai.AiProviderMode
 import com.example.ai.ProviderProfileConfig
+import com.example.ai.TaskAgentGroqEngine
 import com.example.ui.theme.TapMindCyan
-import com.example.ui.theme.TapMindErrorRose
 import com.example.ui.theme.TapMindSuccessGreen
 import com.example.ui.theme.TapMindWarningAmber
 
@@ -79,72 +82,123 @@ fun AiProviderSettingsSheet(
     onFetchModels: (AiProviderConfig, AiProviderMode) -> Unit,
     onSaveAndRunDirect: (AiProviderConfig) -> Unit,
     onReloadPreloadedKey: () -> String?,
+    onReloadPreloadedGeminiKey: () -> String?,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var geminiKeys by remember {
-        mutableStateOf(currentConfig.geminiProfile.apiKeys.ifEmpty { listOf("") })
+    // Dedicated Task Mode Gemini 4 Live Key Vault state
+    val geminiTaskKeys = remember(currentConfig) {
+        mutableStateListOf<String>().apply {
+            val saved = currentConfig.geminiTaskProfile.apiKeys
+            if (saved.isEmpty()) add("") else addAll(saved)
+        }
     }
-    var geminiSelectedKeyIdx by remember {
-        mutableIntStateOf(currentConfig.geminiProfile.selectedKeyIndex)
+    var geminiSelectedKeyIdx by remember(currentConfig) {
+        mutableIntStateOf(currentConfig.geminiTaskProfile.selectedKeyIndex.coerceAtLeast(0))
     }
 
-    val revealedKeySlots = remember { mutableStateMapOf<Int, Boolean>() }
+    // Dedicated Normal AI & Notes PDF Groq Key Vault state
+    val groqKeys = remember(currentConfig) {
+        mutableStateListOf<String>().apply {
+            val saved = currentConfig.groqProfile.apiKeys
+            if (saved.isEmpty()) add("") else addAll(saved)
+        }
+    }
+    var groqSelectedKeyIdx by remember(currentConfig) {
+        mutableIntStateOf(currentConfig.groqProfile.selectedKeyIndex.coerceAtLeast(0))
+    }
+    var selectedModelId by remember(currentConfig) {
+        mutableStateOf(currentConfig.selectedModel)
+    }
+    var modelSearchQuery by remember { mutableStateOf("") }
+    var showCustomModelBox by remember { mutableStateOf(false) }
+    var customModelInput by remember { mutableStateOf("") }
+    var showKeysPlaintext by remember { mutableStateOf(false) }
+
+    val availableModels = remember(fetchedModelsByProvider, currentConfig.groqProfile.cachedFetchedModels, selectedModelId) {
+        val live = fetchedModelsByProvider[AiProviderMode.GROQ_API].orEmpty()
+        val cached = currentConfig.groqProfile.cachedFetchedModels
+        val base = live.ifEmpty { cached }
+        buildList {
+            if (selectedModelId.isNotBlank() && base.none { it == selectedModelId }) {
+                add(selectedModelId)
+            }
+            addAll(base)
+        }.distinct()
+    }
+
+    val filteredModels = remember(availableModels, modelSearchQuery) {
+        val q = modelSearchQuery.trim().lowercase()
+        if (q.isBlank()) availableModels else availableModels.filter { it.lowercase().contains(q) }
+    }
 
     fun buildDraftConfig(): AiProviderConfig {
-        val gProfile = ProviderProfileConfig(
-            apiKeys = geminiKeys,
-            selectedKeyIndex = geminiSelectedKeyIdx,
-            selectedModel = AiProviderConfig.LIVE_MODEL_ID,
-            cachedFetchedModels = fetchedModelsByProvider[AiProviderMode.GEMINI_LIVE_WEBSOCKET]
-                ?: listOf(AiProviderConfig.LIVE_MODEL_ID)
-        ).sanitizedForPersistence()
-
+        val rawGroqKeys = groqKeys.toList()
+        val safeGroqIdx = if (rawGroqKeys.isEmpty()) 0 else groqSelectedKeyIdx.coerceIn(0, rawGroqKeys.lastIndex)
+        val rawGeminiKeys = geminiTaskKeys.toList()
+        val safeGeminiIdx = if (rawGeminiKeys.isEmpty()) 0 else geminiSelectedKeyIdx.coerceIn(0, rawGeminiKeys.lastIndex)
+        val chosen = selectedModelId.trim().ifBlank {
+            availableModels.firstOrNull().orEmpty()
+        }
         return AiProviderConfig(
-            mode = AiProviderMode.GEMINI_LIVE_WEBSOCKET,
-            geminiProfile = gProfile
+            mode = AiProviderMode.GROQ_API,
+            groqProfile = ProviderProfileConfig(
+                apiKeys = rawGroqKeys,
+                selectedKeyIndex = safeGroqIdx,
+                selectedModel = chosen,
+                cachedFetchedModels = availableModels
+            ),
+            geminiTaskProfile = ProviderProfileConfig(
+                apiKeys = rawGeminiKeys,
+                selectedKeyIndex = safeGeminiIdx,
+                selectedModel = AiProviderConfig.GEMINI_TASK_LIVE_MODEL,
+                cachedFetchedModels = listOf(AiProviderConfig.GEMINI_TASK_LIVE_MODEL)
+            )
         )
     }
 
-    fun updateActiveKeys(newList: List<String>, newSelectedIdx: Int) {
-        val cleaned = newList.ifEmpty { listOf("") }
-        geminiKeys = cleaned
-        geminiSelectedKeyIdx = newSelectedIdx.coerceIn(0, cleaned.lastIndex)
+    val validKeyCount = groqKeys.count { it.isNotBlank() }
+    val validGeminiKeyCount = geminiTaskKeys.count { it.isNotBlank() }
+
+    LaunchedEffect(availableModels) {
+        if (selectedModelId.isBlank() && availableModels.isNotEmpty()) {
+            selectedModelId = availableModels.first()
+        }
     }
 
-    val validKeysCount = geminiKeys.count { it.isNotBlank() }
+    LaunchedEffect(Unit) {
+        if (validKeyCount > 0 && availableModels.isEmpty() && !isFetchingModels) {
+            onFetchModels(buildDraftConfig(), AiProviderMode.GROQ_API)
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,
-        contentColor = MaterialTheme.colorScheme.onSurface
+        modifier = Modifier.testTag("ai_provider_settings_sheet")
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // Header
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Default.Bolt,
-                    contentDescription = stringResource(R.string.ai_provider_sheet_title),
-                    tint = TapMindCyan,
-                    modifier = Modifier.size(26.dp)
-                )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = stringResource(R.string.ai_provider_sheet_title),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
                         text = stringResource(R.string.ai_provider_sheet_subtitle),
@@ -152,75 +206,330 @@ fun AiProviderSettingsSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("close_provider_sheet_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close Settings"
+                    )
+                }
             }
 
-            // Active Exclusive Route Summary Card
+            // Separate Routing Summary + Task Mode Gemini 4 Live Key Vault Card
             Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
-                border = BorderStroke(1.dp, TapMindSuccessGreen.copy(alpha = 0.55f))
+                shape = RoundedCornerShape(16.dp),
+                color = TapMindSuccessGreen.copy(alpha = 0.08f),
+                border = BorderStroke(1.4.dp, TapMindSuccessGreen.copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("gemini_task_vault_card")
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "⚡ Gemini 4 Live WebSocket Exclusive ($validKeysCount key(s))",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = TapMindSuccessGreen,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Normal AI Mode and Task Mode each maintain their own persistent BidiGenerateContent WebSocket tunnel locked to ${AiProviderConfig.LIVE_MODEL_ID}. Tunnels pair automatically on message send or button tap and stay connected until you explicitly stop them.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = TapMindCyan.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.45f)),
-                        modifier = Modifier.testTag("model_chip_gemini_4_live")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.AutoAwesome,
-                                contentDescription = null,
-                                tint = TapMindCyan,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Text(
-                                text = "Locked Model: ${AiProviderConfig.LIVE_MODEL_ID} (Bidi WS)",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = TapMindCyan
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Direct Gemini Multi-Key Vault
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Task Mode: Gemini 4 Live (WS) ($validGeminiKeyCount)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Model: gemini-4-live (Hardcoded • Silent Tool-Only • Parallel Skills)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TapMindSuccessGreen,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { showKeysPlaintext = !showKeysPlaintext },
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .testTag("toggle_gemini_key_visibility_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (showKeysPlaintext) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = "Toggle key visibility",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            TextButton(
+                                onClick = { geminiTaskKeys.add("") },
+                                modifier = Modifier.testTag("add_gemini_key_slot_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = "Add backup Gemini key",
+                                    tint = TapMindSuccessGreen,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Add Key",
+                                    color = TapMindSuccessGreen,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Dedicated routing for Task Mode WebSocket ONLY. Paste your Gemini API key (AQ.... or AIza...) or tap Preload Gemini Key.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    geminiTaskKeys.forEachIndexed { idx, keyVal ->
+                        val isPrimary = idx == geminiSelectedKeyIdx.coerceIn(0, (geminiTaskKeys.size - 1).coerceAtLeast(0))
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isPrimary) TapMindSuccessGreen.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                width = if (isPrimary) 1.2.dp else 1.dp,
+                                color = if (isPrimary) TapMindSuccessGreen.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = if (isPrimary) TapMindSuccessGreen.copy(alpha = 0.18f)
+                                            else MaterialTheme.colorScheme.surfaceVariant
+                                        ) {
+                                            Text(
+                                                text = if (isPrimary) "TASK #${idx + 1}" else "BACKUP #${idx + 1}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isPrimary) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                        if (keyVal.trim().startsWith("AQ.") || keyVal.trim().startsWith("AIza")) {
+                                            Text(
+                                                text = "Gemini Key ✓",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TapMindSuccessGreen
+                                            )
+                                        } else if (keyVal.trim().startsWith("gsk_")) {
+                                            Text(
+                                                text = "Put Groq key in Groq vault below",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                    }
+
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (!isPrimary) {
+                                            TextButton(
+                                                onClick = { geminiSelectedKeyIdx = idx },
+                                                modifier = Modifier.testTag("make_active_gemini_key_${idx}_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Check,
+                                                    contentDescription = "Set Active Gemini Key",
+                                                    tint = TapMindSuccessGreen,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(3.dp))
+                                                Text(
+                                                    text = "Use Primary",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = TapMindSuccessGreen
+                                                )
+                                            }
+                                        }
+                                        if (geminiTaskKeys.size > 1) {
+                                            IconButton(
+                                                onClick = {
+                                                    geminiTaskKeys.removeAt(idx)
+                                                    if (geminiSelectedKeyIdx >= geminiTaskKeys.size) {
+                                                        geminiSelectedKeyIdx = (geminiTaskKeys.size - 1).coerceAtLeast(0)
+                                                    } else if (idx < geminiSelectedKeyIdx) {
+                                                        geminiSelectedKeyIdx = (geminiSelectedKeyIdx - 1).coerceAtLeast(0)
+                                                    }
+                                                },
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .testTag("delete_gemini_key_${idx}_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Delete,
+                                                    contentDescription = "Delete Gemini API Key",
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = keyVal,
+                                    onValueChange = { geminiTaskKeys[idx] = it },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("gemini_task_api_key_input_$idx"),
+                                    placeholder = { Text("Paste Gemini API Key (AQ.... / AIza...)") },
+                                    singleLine = true,
+                                    visualTransformation = if (showKeysPlaintext) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = TapMindSuccessGreen,
+                                        unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    // Always-visible Preload Gemini Key button
+                    OutlinedButton(
+                        onClick = {
+                            val restoredKey = onReloadPreloadedGeminiKey()
+                            if (!restoredKey.isNullOrBlank()) {
+                                val others = geminiTaskKeys
+                                    .map { it.trim() }
+                                    .filter { it.isNotBlank() && it != restoredKey }
+                                geminiTaskKeys.clear()
+                                geminiTaskKeys.add(restoredKey)
+                                geminiTaskKeys.addAll(others)
+                                geminiSelectedKeyIdx = 0
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, TapMindSuccessGreen.copy(alpha = 0.75f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("reload_preloaded_gemini_key_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Key,
+                            contentDescription = null,
+                            tint = TapMindSuccessGreen,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.reload_preloaded_gemini_key),
+                            color = TapMindSuccessGreen,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // Active Normal AI & Notes PDF Groq Engine Banner
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = TapMindCyan.copy(alpha = 0.12f),
+                border = BorderStroke(1.5.dp, TapMindCyan.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bolt,
+                        contentDescription = null,
+                        tint = TapMindCyan,
+                        modifier = Modifier.size(26.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Normal AI & Notes PDF: Groq ⚡",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (selectedModelId.isNotBlank()) {
+                                "Active Model: $selectedModelId"
+                            } else {
+                                "Active Model: Fetch live models below"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TapMindCyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "Normal AI & Smart Notes PDF fetch available models live from Groq — zero hardcoded models.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = TapMindCyan.copy(alpha = 0.18f)
+                    ) {
+                        Text(
+                            text = "GROQ",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = TapMindCyan,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            // Groq Multi-Key Vault Card
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -228,182 +537,216 @@ fun AiProviderSettingsSheet(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Key,
-                                contentDescription = "Gemini API Keys",
-                                tint = TapMindSuccessGreen,
+                                contentDescription = null,
+                                tint = TapMindCyan,
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = "Direct Gemini API Keys (AIza / AQ.)",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold
+                                text = "Groq API Key Vault ($validKeyCount)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
                             )
                         }
-
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = TapMindSuccessGreen.copy(alpha = 0.16f)
-                        ) {
-                            Text(
-                                text = "$validKeysCount saved",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = TapMindSuccessGreen,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
-                    geminiKeys.forEachIndexed { idx, keyValue ->
-                        val isPrimary = idx == geminiSelectedKeyIdx.coerceIn(0, geminiKeys.lastIndex)
-                        val isRevealed = revealedKeySlots[idx] ?: false
-
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (isPrimary) {
-                                TapMindSuccessGreen.copy(alpha = 0.08f)
-                            } else {
-                                MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)
-                            },
-                            border = BorderStroke(
-                                width = 1.dp,
-                                color = if (isPrimary) TapMindSuccessGreen.copy(alpha = 0.7f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
-                            )
-                        ) {
-                            Column(
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { showKeysPlaintext = !showKeysPlaintext },
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    .size(36.dp)
+                                    .testTag("toggle_key_visibility_button")
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { updateActiveKeys(geminiKeys, idx) },
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        RadioButton(
-                                            selected = isPrimary,
-                                            onClick = { updateActiveKeys(geminiKeys, idx) },
-                                            colors = RadioButtonDefaults.colors(selectedColor = TapMindSuccessGreen),
-                                            modifier = Modifier.testTag("select_key_radio_GEMINI_LIVE_WEBSOCKET_$idx")
-                                        )
-                                        Text(
-                                            text = if (isPrimary) "Key #${idx + 1} • Primary (Active)" else "Key #${idx + 1} • Backup (Failover)",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = if (isPrimary) FontWeight.Bold else FontWeight.Medium,
-                                            color = if (isPrimary) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-
-                                    if (geminiKeys.size > 1 || keyValue.isNotBlank()) {
-                                        IconButton(
-                                            onClick = {
-                                                val updated = geminiKeys.toMutableList()
-                                                if (updated.size > 1) {
-                                                    updated.removeAt(idx)
-                                                    val nextPrimary = when {
-                                                        idx == geminiSelectedKeyIdx -> 0
-                                                        idx < geminiSelectedKeyIdx -> geminiSelectedKeyIdx - 1
-                                                        else -> geminiSelectedKeyIdx
-                                                    }
-                                                    updateActiveKeys(updated, nextPrimary)
-                                                } else {
-                                                    updated[0] = ""
-                                                    updateActiveKeys(updated, 0)
-                                                }
-                                            },
-                                            modifier = Modifier
-                                                .size(48.dp)
-                                                .testTag("delete_key_button_GEMINI_LIVE_WEBSOCKET_$idx")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.DeleteOutline,
-                                                contentDescription = "Remove key ${idx + 1}",
-                                                tint = TapMindErrorRose,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-                                }
-
-                                OutlinedTextField(
-                                    value = keyValue,
-                                    onValueChange = { updatedText ->
-                                        val nextList = geminiKeys.toMutableList()
-                                        nextList[idx] = updatedText
-                                        updateActiveKeys(nextList, geminiSelectedKeyIdx)
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("api_key_input_GEMINI_LIVE_WEBSOCKET_$idx"),
-                                    singleLine = true,
-                                    placeholder = {
-                                        Text(
-                                            text = "Paste Gemini API Key (AIza... or AQ....)",
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    },
-                                    visualTransformation = if (isRevealed) {
-                                        VisualTransformation.None
-                                    } else {
-                                        PasswordVisualTransformation()
-                                    },
-                                    trailingIcon = {
-                                        IconButton(
-                                            onClick = { revealedKeySlots[idx] = !isRevealed },
-                                            modifier = Modifier.size(48.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = if (isRevealed) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                                contentDescription = if (isRevealed) "Hide key" else "Show key",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    },
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedBorderColor = TapMindSuccessGreen,
-                                        unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
-                                    ),
-                                    shape = RoundedCornerShape(10.dp),
-                                    textStyle = MaterialTheme.typography.bodySmall
+                                Icon(
+                                    imageVector = if (showKeysPlaintext) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = "Toggle key visibility",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            TextButton(
+                                onClick = { groqKeys.add("") },
+                                modifier = Modifier.testTag("add_api_key_slot_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = "Add backup key",
+                                    tint = TapMindCyan,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Add Key",
+                                    color = TapMindCyan,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.labelMedium
                                 )
                             }
                         }
                     }
 
+                    Text(
+                        text = "Paste 1 or more Groq API keys (gsk_...). If one hits a rate limit (429), TapMind automatically fails over to the next backup key.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    groqKeys.forEachIndexed { idx, keyVal ->
+                        val isPrimary = idx == groqSelectedKeyIdx.coerceIn(0, (groqKeys.size - 1).coerceAtLeast(0))
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isPrimary) TapMindCyan.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                width = if (isPrimary) 1.2.dp else 1.dp,
+                                color = if (isPrimary) TapMindCyan.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = if (isPrimary) TapMindSuccessGreen.copy(alpha = 0.18f)
+                                            else MaterialTheme.colorScheme.surfaceVariant
+                                        ) {
+                                            Text(
+                                                text = if (isPrimary) "ACTIVE #${idx + 1}" else "BACKUP #${idx + 1}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isPrimary) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                        if (keyVal.trim().startsWith("gsk_")) {
+                                            Text(
+                                                text = "Groq Key ✓",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TapMindSuccessGreen
+                                            )
+                                        } else if (keyVal.trim().startsWith("AIza") || keyVal.trim().startsWith("AQ.")) {
+                                            Text(
+                                                text = "Gemini key unsupported",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                    }
+
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (!isPrimary) {
+                                            TextButton(
+                                                onClick = { groqSelectedKeyIdx = idx },
+                                                modifier = Modifier.testTag("make_active_key_${idx}_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Check,
+                                                    contentDescription = "Set Active Key",
+                                                    tint = TapMindCyan,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(3.dp))
+                                                Text(
+                                                    text = "Use Primary",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = TapMindCyan
+                                                )
+                                            }
+                                        }
+                                        if (groqKeys.size > 1) {
+                                            IconButton(
+                                                onClick = {
+                                                    groqKeys.removeAt(idx)
+                                                    if (groqSelectedKeyIdx >= groqKeys.size) {
+                                                        groqSelectedKeyIdx = (groqKeys.size - 1).coerceAtLeast(0)
+                                                    } else if (idx < groqSelectedKeyIdx) {
+                                                        groqSelectedKeyIdx = (groqSelectedKeyIdx - 1).coerceAtLeast(0)
+                                                    }
+                                                },
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .testTag("delete_api_key_${idx}_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Delete,
+                                                    contentDescription = "Delete API Key",
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = keyVal,
+                                    onValueChange = { groqKeys[idx] = it },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("provider_api_key_input_$idx"),
+                                    placeholder = { Text("Paste Groq API Key (gsk_...)") },
+                                    singleLine = true,
+                                    visualTransformation = if (showKeysPlaintext) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = TapMindCyan,
+                                        unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    // Action Row: Preload Key (Always Visible) + Fetch Live Groq Models
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         OutlinedButton(
                             onClick = {
-                                val reloadedKey = onReloadPreloadedKey()
-                                if (!reloadedKey.isNullOrBlank()) {
-                                    val filteredExisting = geminiKeys.filter { it.isNotBlank() && it != reloadedKey }
-                                    updateActiveKeys(listOf(reloadedKey) + filteredExisting, 0)
+                                val restoredKey = onReloadPreloadedKey()
+                                if (!restoredKey.isNullOrBlank()) {
+                                    val others = groqKeys
+                                        .map { it.trim() }
+                                        .filter { it.isNotBlank() && it != restoredKey }
+                                    groqKeys.clear()
+                                    groqKeys.add(restoredKey)
+                                    groqKeys.addAll(others)
+                                    groqSelectedKeyIdx = 0
                                 }
                             },
+                            enabled = !isFetchingModels,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, TapMindWarningAmber.copy(alpha = 0.7f)),
                             modifier = Modifier
                                 .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("reload_preloaded_key_button"),
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.7f)),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                                .testTag("reload_preloaded_key_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = stringResource(R.string.reload_preloaded_key),
-                                tint = TapMindCyan,
-                                modifier = Modifier.size(18.dp)
+                                imageVector = Icons.Default.Key,
+                                contentDescription = null,
+                                tint = TapMindWarningAmber,
+                                modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = stringResource(R.string.reload_preloaded_key),
-                                color = TapMindCyan,
+                                color = TapMindWarningAmber,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -411,81 +754,269 @@ fun AiProviderSettingsSheet(
                         }
 
                         OutlinedButton(
-                            onClick = {
-                                val appended = geminiKeys + ""
-                                updateActiveKeys(appended, geminiSelectedKeyIdx)
-                                revealedKeySlots[appended.lastIndex] = true
-                            },
+                            onClick = { onFetchModels(buildDraftConfig(), AiProviderMode.GROQ_API) },
+                            enabled = !isFetchingModels && validKeyCount > 0,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.75f)),
                             modifier = Modifier
                                 .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("add_another_key_button"),
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, TapMindSuccessGreen.copy(alpha = 0.7f)),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                                .testTag("fetch_models_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = "Add another Gemini key",
-                                tint = TapMindSuccessGreen,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Add Backup Key",
-                                color = TapMindSuccessGreen,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            if (isFetchingModels) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = TapMindCyan
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Fetching...", color = TapMindCyan)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = null,
+                                    tint = TapMindCyan,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.fetch_models_action),
+                                    color = TapMindCyan,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // Live WebSocket Handshake Verification Button
-            OutlinedButton(
-                onClick = { onFetchModels(buildDraftConfig(), AiProviderMode.GEMINI_LIVE_WEBSOCKET) },
-                enabled = !isFetchingModels,
+            // Dynamic Groq Model Picker Card (ZERO Hardcoded Model Lock!)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.45f)),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("fetch_models_button"),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.7f))
+                    .testTag("groq_model_picker_card")
             ) {
-                if (isFetchingModels) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = TapMindCyan
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Testing Gemini 4 Live WebSocket...", color = TapMindCyan)
-                } else {
-                    Icon(
-                        imageVector = Icons.Default.Refresh,
-                        contentDescription = "Test Gemini 4 Live WebSocket connection",
-                        tint = TapMindCyan,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = stringResource(R.string.fetch_models_action),
-                        color = TapMindCyan
-                    )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Select Groq Model (${availableModels.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Whichever model you pick here runs everywhere (Task, Normal AI & Notes PDF).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(
+                            onClick = { showCustomModelBox = !showCustomModelBox },
+                            modifier = Modifier.testTag("toggle_custom_model_button")
+                        ) {
+                            Text(
+                                text = if (showCustomModelBox) "Hide Custom" else "+ Custom ID",
+                                color = TapMindCyan,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    if (showCustomModelBox) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = customModelInput,
+                                onValueChange = { customModelInput = it },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("custom_model_id_input"),
+                                placeholder = { Text("Enter exact Groq model ID") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(10.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = TapMindCyan
+                                )
+                            )
+                            Button(
+                                onClick = {
+                                    val clean = customModelInput.trim()
+                                    if (clean.isNotBlank()) {
+                                        selectedModelId = clean
+                                        customModelInput = ""
+                                        showCustomModelBox = false
+                                    }
+                                },
+                                enabled = customModelInput.isNotBlank(),
+                                colors = ButtonDefaults.buttonColors(containerColor = TapMindCyan),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.testTag("apply_custom_model_button")
+                            ) {
+                                Text("Use", color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    if (availableModels.size >= 5) {
+                        OutlinedTextField(
+                            value = modelSearchQuery,
+                            onValueChange = { modelSearchQuery = it },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("model_search_input"),
+                            placeholder = { Text("Search live fetched Groq models...") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = "Search models",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = TapMindCyan,
+                                unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                            )
+                        )
+                    }
+
+                    // Live-fetched model selection list (ZERO hardcoded models)
+                    if (filteredModels.isEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("empty_models_notice")
+                        ) {
+                            Text(
+                                text = when {
+                                    isFetchingModels -> "Fetching live available models from Groq API..."
+                                    availableModels.isEmpty() -> "No hardcoded models. Tap \"Preload Key\" or enter your Groq API key and tap \"Fetch Live Models\" to load live available models."
+                                    else -> "No fetched models match \"$modelSearchQuery\"."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            filteredModels.forEach { modelId ->
+                            val isSelected = modelId == selectedModelId
+                            val isVision = TaskAgentGroqEngine.isVisionCapableGroqModel(modelId)
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isSelected) TapMindCyan.copy(alpha = 0.14f)
+                                else MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.4.dp else 1.dp,
+                                    color = if (isSelected) TapMindCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { selectedModelId = modelId }
+                                    .testTag("select_model_${modelId.replace('/', '_')}")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    RadioButton(
+                                        selected = isSelected,
+                                        onClick = { selectedModelId = modelId },
+                                        colors = RadioButtonDefaults.colors(selectedColor = TapMindCyan)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = modelId,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (isVision) {
+                                            Text(
+                                                text = "👁️ Native Vision + Text + Tools",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TapMindSuccessGreen
+                                            )
+                                        }
+                                    }
+                                    if (isSelected) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = TapMindSuccessGreen.copy(alpha = 0.18f)
+                                        ) {
+                                            Text(
+                                                text = "SELECTED",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = TapMindSuccessGreen,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    }
                 }
             }
 
             if (statusMessage.isNotBlank()) {
-                val isErr = statusMessage.startsWith("Could not", ignoreCase = true) ||
+                val isError = statusMessage.startsWith("Could not", ignoreCase = true) ||
                     statusMessage.contains("failed", ignoreCase = true) ||
                     statusMessage.startsWith("⚠️")
-                Text(
-                    text = statusMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isErr) TapMindWarningAmber else TapMindSuccessGreen
-                )
+                val statusAccentColor = if (isError) MaterialTheme.colorScheme.error else TapMindSuccessGreen
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = statusAccentColor.copy(alpha = 0.12f),
+                    border = BorderStroke(
+                        1.dp,
+                        statusAccentColor.copy(alpha = 0.45f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = statusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = statusAccentColor,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
             }
 
             Button(
@@ -493,24 +1024,30 @@ fun AiProviderSettingsSheet(
                     onSaveAndRunDirect(buildDraftConfig())
                     onDismiss()
                 },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .testTag("save_provider_config_button"),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = TapMindCyan,
-                    contentColor = Color(0xFF080D1A)
-                )
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .testTag("save_provider_run_direct_button")
             ) {
+                Icon(
+                    imageVector = Icons.Default.CheckCircle,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = stringResource(R.string.save_provider_run_direct),
-                    style = MaterialTheme.typography.labelLarge,
+                    style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold
                 )
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(6.dp))
         }
     }
 }

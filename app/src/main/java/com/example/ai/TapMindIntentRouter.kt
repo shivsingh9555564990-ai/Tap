@@ -18,12 +18,11 @@ enum class AutoRouteTarget {
 data class IntentRouteDecision(
     val target: AutoRouteTarget,
     val reason: String,
-    val modelUsed: String = "${AiProviderConfig.LIVE_MODEL_ID} ⚡ WS"
+    val modelUsed: String = "Groq ⚡"
 )
 
 /**
- * 100% AI-powered dynamic intent router with ZERO hardcoded keyword rules.
- * Runs exclusively over `gemini-4-live` WebSocket using the user's Gemini API key.
+ * 100% AI-powered dynamic intent router running over Groq API using the user's selected model.
  */
 object TapMindIntentRouter {
     private const val TAG = "TapMindIntentRouter"
@@ -94,14 +93,14 @@ OR
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                Log.w(TAG, "Gemini 4 Live WS intent router warning: ${t.message}")
+                Log.w(TAG, "Groq intent router warning: ${t.message}")
             }
         }
 
         IntentRouteDecision(
             target = AutoRouteTarget.NORMAL,
             reason = "Router defaulted to Normal Mode",
-            modelUsed = AiProviderConfig.LIVE_MODEL_ID
+            modelUsed = AiProviderConfigStore.resolveEndpoint().selectedModel
         )
     }
 

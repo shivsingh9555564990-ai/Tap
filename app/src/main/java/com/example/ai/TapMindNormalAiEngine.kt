@@ -11,12 +11,12 @@ data class NormalAiTurnResult(
     val spokenText: String,
     val spokenLanguageTag: String = "hi-IN",
     val savedMemories: List<Pair<String, String>> = emptyList(),
-    val modelUsed: String = "${AiProviderConfig.LIVE_MODEL_ID} ⚡ WS",
+    val modelUsed: String = "Groq ⚡",
     val usedLiveSearch: Boolean = false
 )
 
 /**
- * Helper utility + memory parser for Normal AI replies (`gemini-4-live` WebSocket only).
+ * Helper utility + memory parser for Normal AI replies (100% Groq REST with user-selected model).
  */
 class TapMindNormalAiEngine(
     @Suppress("UNUSED_PARAMETER") private val context: Context,
@@ -63,39 +63,12 @@ class TapMindNormalAiEngine(
             append(cleanInput)
         }
 
-        val (initialRawReply, initialUsedModel) = TapMindDirectAiFallback.generateTextWithUserKey(
+        val (rawReply, usedModel) = TapMindDirectAiFallback.generateTextWithUserKey(
             systemPrompt = systemInstructionText,
             userPrompt = promptBody,
             enableGoogleSearch = true,
             temperature = 0.4
         )
-
-        var rawReply = initialRawReply
-        var usedModel = initialUsedModel
-        var usedLiveSearch = false
-
-        if (rawReply.isNotBlank()) {
-            val rescue = TapMindLiveGoogleSearchEngine.evaluateIfReplyNeedsLiveWebRescue(
-                userMessage = cleanInput,
-                draftReply = rawReply,
-                recentConversation = recentConversation
-            )
-            if (rescue.needsLiveSearch) {
-                val liveRes = TapMindLiveGoogleSearchEngine.searchLiveGoogle(rescue.searchQuery.ifBlank { cleanInput })
-                if (liveRes.succeeded && liveRes.summaryText.isNotBlank()) {
-                    val rescued = TapMindLiveGoogleSearchEngine.synthesizeLiveReplyForUser(
-                        userMessage = cleanInput,
-                        searchResult = liveRes,
-                        recentConversation = recentConversation
-                    ).trim()
-                    if (rescued.isNotBlank()) {
-                        rawReply = rescued
-                        usedModel = liveRes.modelUsed.ifBlank { usedModel }
-                        usedLiveSearch = true
-                    }
-                }
-            }
-        }
 
         val (cleanedReply, extractedMemories) = extractAndStripMemoryDirectives(rawReply)
         for ((k, v) in extractedMemories) {
@@ -113,7 +86,7 @@ class TapMindNormalAiEngine(
             spokenLanguageTag = spokenLang,
             savedMemories = extractedMemories,
             modelUsed = usedModel,
-            usedLiveSearch = usedLiveSearch
+            usedLiveSearch = false
         )
     }
 

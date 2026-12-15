@@ -6,26 +6,9 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 /**
- * Lightweight coordinator & utility helper for TapMind (`gemini-4-live` WebSocket ONLY).
- * Zero Firebase, zero Groq, and zero legacy REST chat methods.
+ * Lightweight coordinator & utility helper for TapMind (100% Groq API with dynamic model selection).
  */
 object SuperAvonAiClient {
-    private val defaultModelOrder = listOf(AiProviderConfig.LIVE_MODEL_ID)
-
-    private val preferredModelKeywords = listOf(
-        "gemini-4-live",
-        "gemini-3.7-flash",
-        "3.7-flash",
-        "3.7",
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
-        "gpt-4o",
-        "llama-3.3-70b",
-        "claude-3.5",
-        "gemini",
-        "llama"
-    )
-
     private val excludedModelKeywords = listOf(
         "embed",
         "whisper",
@@ -43,30 +26,28 @@ object SuperAvonAiClient {
         "flux",
         "sdxl",
         "video",
-        "distil",
-        "1b",
-        "3b"
+        "distil-whisper"
     )
 
     fun invalidateModelCache() {
-        GeminiDirectKeyLiveEngine.invalidateCache()
+        // Dynamic selection always reads live-fetched models from AiProviderConfigStore.
     }
 
     suspend fun discoverAndSelectBestModel(@Suppress("UNUSED_PARAMETER") forceRefresh: Boolean = false): String =
-        AiProviderConfig.LIVE_MODEL_ID
+        TapMindDirectAiFallback.resolveActiveGroqModelOrFetchLive()
 
     suspend fun fetchAvailableModelsForConfig(config: AiProviderConfig): Result<List<String>> =
         withContext(Dispatchers.IO) {
-            val keys = config.geminiProfile.apiKeys
-            val res = TapMindDirectAiFallback.testGemini4LiveWebSocket(
+            val keys = config.groqProfile.apiKeys
+            val res = TapMindDirectAiFallback.fetchGroqModels(
                 apiKeys = keys,
-                selectedKeyIndex = config.geminiProfile.selectedKeyIndex
+                selectedKeyIndex = config.groqProfile.selectedKeyIndex
             )
-            res.map { listOf(AiProviderConfig.LIVE_MODEL_ID) }
+            res.map { it.models }
         }
 
     internal fun rankModels(rawModels: List<String>): List<String> {
-        val filtered = rawModels
+        return rawModels
             .map { it.trim() }
             .filter { modelId ->
                 if (modelId.isBlank()) return@filter false
@@ -74,20 +55,7 @@ object SuperAvonAiClient {
                 excludedModelKeywords.none { excluded -> lower.contains(excluded) }
             }
             .distinct()
-
-        if (filtered.isEmpty()) {
-            return defaultModelOrder
-        }
-
-        return filtered.sortedWith(
-            compareBy<String> { modelId ->
-                val lower = modelId.lowercase()
-                val idx = preferredModelKeywords.indexOfFirst { keyword ->
-                    lower == keyword || lower.contains(keyword)
-                }
-                if (idx >= 0) idx else preferredModelKeywords.size + 1
-            }.thenBy { it.length }
-        )
+            .sorted()
     }
 
     suspend fun interpretUserVoiceReplyWithAi(

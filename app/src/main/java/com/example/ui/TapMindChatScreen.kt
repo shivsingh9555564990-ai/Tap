@@ -803,7 +803,7 @@ fun TapMindChatScreen(
                                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                                             ) {
                                                 Text(
-                                                    text = "⚡ LIVE STREAMING (${liveState.normalLiveWsModel.ifBlank { "Gemini Live" }})",
+                                                    text = "⚡ GROQ AI (${liveState.normalLiveWsModel.ifBlank { providerConfig.selectedModel }})",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = TapMindCyan,
                                                     fontWeight = FontWeight.Bold
@@ -885,7 +885,8 @@ fun TapMindChatScreen(
             statusMessage = providerStatusMessage,
             onFetchModels = { draft, targetMode -> viewModel.fetchModelsForDraft(draft, targetMode) },
             onSaveAndRunDirect = { updated -> viewModel.saveProviderConfigAndRunDirect(updated) },
-            onReloadPreloadedKey = { viewModel.reloadPreloadedGeminiKey() },
+            onReloadPreloadedKey = { viewModel.reloadPreloadedGroqKey() },
+            onReloadPreloadedGeminiKey = { viewModel.reloadPreloadedGeminiKey() },
             onDismiss = { showProviderSheet = false }
         )
     }
@@ -995,7 +996,9 @@ private fun TapMindTopHeader(
                                     else -> "Ready"
                                 }
                             )
-                            val modelTag = liveState.activeModel.ifBlank { "Gemini 4 Live ⚡ WS" }
+                            val modelTag = liveState.activeModel.ifBlank {
+                                com.example.ai.AiProviderConfigStore.current().shortBadgeLabel()
+                            }
                             append(" • $modelTag")
                         },
                         style = MaterialTheme.typography.labelSmall,
@@ -1193,14 +1196,16 @@ private fun TapMindQuickControlDock(
             }
         }
 
-        // Ultra-slim status line showing dedicated per-mode Gemini 4 Live WebSocket tunnel state
+        // Ultra-slim status line showing per-mode AI engine state
         if (isLiveConnected) {
-            val activeModelName = liveModel.ifBlank { "gemini-4-live" }
+            val activeModelName = com.example.ai.AiProviderConfig.shortModelDisplayName(
+                liveModel.ifBlank { com.example.ai.AiProviderConfigStore.resolveEndpoint().selectedModel }
+            )
             Text(
                 text = if (isNormalTab) {
-                    "⚡ Normal Tunnel Connected ($activeModelName) • Always Live"
+                    "⚡ Normal AI Ready (Groq • $activeModelName)"
                 } else {
-                    "⚡ Task Tunnel Connected ($activeModelName) • Always Live"
+                    "⚡ Task Mode Ready (Groq • $activeModelName)"
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = TapMindSuccessGreen,

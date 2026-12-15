@@ -1,48 +1,69 @@
 package com.example.ai
 
 import android.content.Context
-import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
-import okio.ByteString
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
+data class GroqFetchModelsResult(
+    val models: List<String>,
+    val activeKeyIndex: Int,
+    val latencyMs: Long
+)
+
 /**
- * Unified Direct-Gemini-Key `gemini-4-live` Bidirectional WebSocket Runner.
- *
- * Strictly zero Firebase, zero Groq, and zero non-live REST chat paths.
- * Powers:
- * - Live WebSocket Connection Test (Settings)
- * - Intent Routing & Live Google Search Synthesis / Rescue
- * - Multimodal Audio Analysis (Notes PDF)
- * - Natural Male Voice Audio Synthesis (Bidi AUDIO modality)
+ * Unified 100% Groq REST Runner (Zero Gemini, Zero WebSocket!):
+ * - **Live Model Discovery**: `GET https://api.groq.com/openai/v1/models`
+ * - **Chat / Tools / Intent Routing**: `POST https://api.groq.com/openai/v1/chat/completions`
+ *   using STRICTLY the user's selected Groq model (`AiProviderConfigStore.resolveEndpoint().selectedModel`).
+ * - **Smart Notes PDF Audio Analysis**:
+ *   1) `POST https://api.groq.com/openai/v1/audio/transcriptions` (Groq Whisper `whisper-large-v3-turbo` / `whisper-large-v3`)
+ *   2) `POST https://api.groq.com/openai/v1/chat/completions` with the user's selected Groq model to craft structured Notes JSON!
  */
 object TapMindDirectAiFallback {
-    private const val TAG = "TapMindGemini4LiveWS"
+    private const val TAG = "TapMindGroqRunner"
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    private val THINK_TAG_REGEX = Regex("<think>[\\s\\S]*?</think>\\s*", RegexOption.IGNORE_CASE)
 
-    private val bidiWsClient: OkHttpClient by lazy {
+    internal val restHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
-            .pingInterval(20, TimeUnit.SECONDS)
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(28, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    private val pdfRestHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .connectionPool(ConnectionPool(3, 5, TimeUnit.MINUTES))
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(45, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -50,235 +71,131 @@ object TapMindDirectAiFallback {
     fun isFirebaseReady(@Suppress("UNUSED_PARAMETER") context: Context? = null): Boolean = false
 
     fun hasUserDirectApiKey(): Boolean =
-        AiProviderConfigStore.current().geminiProfile.orderedKeysForFailover().isNotEmpty()
+        AiProviderConfigStore.current().groqProfile.orderedKeysForFailover().isNotEmpty()
 
     fun shouldPreferDirectUserKey(@Suppress("UNUSED_PARAMETER") context: Context? = null): Boolean = true
 
     fun missingSetupGuidanceHindi(): String =
-        "🔑 Gemini API Key सेव नहीं है। Settings (⚙️) में अपनी Gemini Key (AIza... या AQ....) डालें — TapMind सिर्फ़ Gemini 4 Live ⚡ WebSocket पर तुरंत चलेगा!"
+        "🔑 Groq API Key सेव नहीं है। Settings (⚙️) में अपनी Groq Key (gsk_...) डालें — TapMind तुरंत चलेगा!"
 
-    internal fun buildBidiWebSocketUrls(apiKey: String): List<String> {
-        val clean = apiKey.trim()
-        val encoded = URLEncoder.encode(clean, "UTF-8")
-        return listOf(
-            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encoded",
-            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=$encoded"
-        )
+    internal fun buildChatCompletionsUrl(): String = "${AiProviderConfig.GROQ_BASE_URL}/chat/completions"
+
+    internal fun buildModelsUrl(): String = "${AiProviderConfig.GROQ_BASE_URL}/models"
+
+    internal fun buildAudioTranscriptionsUrl(): String = "${AiProviderConfig.GROQ_BASE_URL}/audio/transcriptions"
+
+    internal fun stripReasoningThinkTags(raw: String): String =
+        THINK_TAG_REGEX.replace(raw, "").trim()
+
+    private val pureJson = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    @Volatile
+    private var cachedLiveWhisperModels: List<String> = emptyList()
+
+    internal fun parseAllActiveGroqModelIds(rawJson: String): List<String> {
+        val root = runCatching { pureJson.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return emptyList()
+        val data = root["data"] as? JsonArray ?: return emptyList()
+        val rawIds = mutableListOf<String>()
+        for (el in data) {
+            val item = el as? JsonObject ?: continue
+            val active = (item["active"] as? JsonPrimitive)?.booleanOrNull ?: true
+            if (!active) continue
+            val id = (item["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            if (id.isNotBlank()) rawIds.add(id)
+        }
+        return rawIds.distinct()
     }
 
-    private data class BidiSessionHandle(
-        val ws: WebSocket,
-        val incoming: Channel<String>,
-        val closeErrorRef: () -> Throwable?
-    ) {
-        fun closeCleanly() {
-            runCatching { ws.close(1000, "done") }
-            runCatching { incoming.close() }
+    internal fun parseGroqModelsResponse(rawJson: String): List<String> {
+        val allIds = parseAllActiveGroqModelIds(rawJson)
+        val whisperIds = allIds.filter { it.contains("whisper", ignoreCase = true) }.sorted()
+        if (whisperIds.isNotEmpty()) {
+            cachedLiveWhisperModels = whisperIds
         }
+        return SuperAvonAiClient.rankModels(allIds)
     }
 
-    private data class WsSetupOption(
-        val responseModality: String,
-        val thinkingLevel: String?,
-        val enableCompression: Boolean,
-        val voiceName: String? = null
-    )
-
-    private suspend fun openBidiSession(
-        apiKey: String,
-        systemPrompt: String,
-        temperature: Double,
-        enableGoogleSearchTool: Boolean,
-        setupOptions: List<WsSetupOption>
-    ): BidiSessionHandle {
-        val urls = buildBidiWebSocketUrls(apiKey)
-        var lastError: Throwable? = null
-
-        for (url in urls) {
-            for (opt in setupOptions) {
-                currentCoroutineContext().ensureActive()
-                val channel = Channel<String>(Channel.UNLIMITED)
-                val openDeferred = CompletableDeferred<Boolean>()
-                var closeErr: Throwable? = null
-                var ws: WebSocket? = null
-
-                try {
-                    val req = Request.Builder()
-                        .url(url)
-                        .header("x-goog-api-key", apiKey)
-                        .build()
-
-                    ws = bidiWsClient.newWebSocket(
-                        req,
-                        object : WebSocketListener() {
-                            override fun onOpen(webSocket: WebSocket, response: Response) {
-                                openDeferred.complete(true)
-                            }
-
-                            override fun onMessage(webSocket: WebSocket, text: String) {
-                                channel.trySend(text)
-                            }
-
-                            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                                channel.trySend(bytes.utf8())
-                            }
-
-                            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                                val err = IOException("Bidi WS closing ($code): $reason")
-                                closeErr = err
-                                if (!openDeferred.isCompleted) openDeferred.completeExceptionally(err)
-                                channel.close(err)
-                            }
-
-                            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                                val err = IOException("Bidi WS closed ($code): $reason")
-                                closeErr = err
-                                if (!openDeferred.isCompleted) openDeferred.completeExceptionally(err)
-                                channel.close(err)
-                            }
-
-                            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                                val code = response?.code ?: 0
-                                val err = IOException(
-                                    "Bidi WS failure${if (code > 0) " ($code)" else ""}: ${t.message ?: response?.message ?: "network"}",
-                                    t
-                                )
-                                closeErr = err
-                                if (!openDeferred.isCompleted) openDeferred.completeExceptionally(err)
-                                channel.close(err)
-                            }
-                        }
-                    )
-
-                    withTimeout(8_000L) { openDeferred.await() }
-
-                    val genConfig = JSONObject().apply {
-                        put("temperature", temperature)
-                        put("responseModalities", JSONArray().put(opt.responseModality))
-                        if (opt.thinkingLevel != null) {
-                            put("thinkingConfig", JSONObject().put("thinkingLevel", opt.thinkingLevel))
-                        }
-                        if (opt.voiceName != null) {
-                            put(
-                                "speechConfig",
-                                JSONObject().put(
-                                    "voiceConfig",
-                                    JSONObject().put(
-                                        "prebuiltVoiceConfig",
-                                        JSONObject().put("voiceName", opt.voiceName)
-                                    )
-                                )
-                            )
-                        }
-                    }
-
-                    val setupBody = JSONObject().apply {
-                        put("model", "models/${AiProviderConfig.LIVE_MODEL_ID}")
-                        put("generationConfig", genConfig)
-                        if (opt.responseModality == "AUDIO" && opt.voiceName == null) {
-                            put("outputAudioTranscription", JSONObject())
-                        }
-                        if (opt.enableCompression) {
-                            put(
-                                "contextWindowCompression",
-                                JSONObject()
-                                    .put("triggerTokens", 104_857)
-                                    .put("slidingWindow", JSONObject().put("targetTokens", 52_428))
-                            )
-                        }
-                        if (systemPrompt.isNotBlank()) {
-                            put(
-                                "systemInstruction",
-                                JSONObject().put(
-                                    "parts",
-                                    JSONArray().put(JSONObject().put("text", systemPrompt))
-                                )
-                            )
-                        }
-                        if (enableGoogleSearchTool) {
-                            put(
-                                "tools",
-                                JSONArray().put(
-                                    JSONObject().put(
-                                        "functionDeclarations",
-                                        JSONArray().put(
-                                            JSONObject()
-                                                .put("name", TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH)
-                                                .put(
-                                                    "description",
-                                                    "Search live Google Search & Google News for current facts, schedules, scores, news, weather, or prices."
-                                                )
-                                                .put(
-                                                    "parameters",
-                                                    JSONObject()
-                                                        .put("type", "OBJECT")
-                                                        .put(
-                                                            "properties",
-                                                            JSONObject().put(
-                                                                "query",
-                                                                JSONObject()
-                                                                    .put("type", "STRING")
-                                                                    .put("description", "Complete English search query")
-                                                            )
-                                                        )
-                                                        .put("required", JSONArray().put("query"))
-                                                )
-                                        )
-                                    )
-                                )
-                            )
-                        }
-                    }
-
-                    val frame = JSONObject().put("setup", setupBody).toString()
-                    if (!ws.send(frame)) {
-                        throw IOException("Failed to send Bidi setup frame")
-                    }
-
-                    withTimeout(8_000L) {
-                        while (true) {
-                            val recv = channel.receiveCatching()
-                            if (recv.isClosed) {
-                                throw recv.exceptionOrNull() ?: closeErr ?: IOException("Bidi setup rejected")
-                            }
-                            val raw = recv.getOrNull().orEmpty()
-                            if (raw.contains("setupComplete", ignoreCase = true)) {
-                                break
-                            }
-                        }
-                    }
-
-                    return BidiSessionHandle(
-                        ws = ws,
-                        incoming = channel,
-                        closeErrorRef = { closeErr }
-                    )
-                } catch (ce: CancellationException) {
-                    runCatching { ws?.close(1000, "cancelled") }
-                    runCatching { channel.close() }
-                    throw ce
-                } catch (t: Throwable) {
-                    lastError = t
-                    runCatching { ws?.close(1000, "retry") }
-                    runCatching { channel.close() }
-                    val msgLower = t.message.orEmpty().lowercase()
-                    if (msgLower.contains("401") || msgLower.contains("api key not valid") || msgLower.contains("api_key_invalid")) {
-                        throw t
-                    }
-                }
-            }
-        }
-        throw lastError ?: IOException("Unable to open ${AiProviderConfig.LIVE_MODEL_ID} WebSocket")
+    internal fun isModelUnavailableError(httpErr: GroqHttpException): Boolean {
+        if (httpErr.statusCode == 404) return true
+        val combined = "${httpErr.message} ${httpErr.rawBody}".lowercase()
+        return combined.contains("model_not_found") ||
+            combined.contains("model_decommissioned") ||
+            combined.contains("does not exist or you do not have access") ||
+            combined.contains("has been decommissioned")
     }
 
     /**
-     * Real Bidirectional WebSocket handshake test for Settings ("Test Gemini 4 Live WS Connection").
-     * Returns `Result.success(activeSlotIndex to latencyMs)` on success.
+     * When Groq returns HTTP 404 / model_not_found for a stale saved model ID, fetches the key's
+     * live available models from `GET /openai/v1/models`, selects a live working model, persists it,
+     * and returns the replacement model ID for immediate transparent retry.
      */
-    suspend fun testGemini4LiveWebSocket(
+    suspend fun recoverLiveModelAfterModelNotFound(
+        apiKey: String,
+        failedModelId: String
+    ): String? = withContext(Dispatchers.IO) {
+        val fetched = fetchGroqModels(listOf(apiKey), 0).getOrNull() ?: return@withContext null
+        val replacement = fetched.models.firstOrNull { !it.equals(failedModelId, ignoreCase = true) }
+            ?: fetched.models.firstOrNull()
+            ?: return@withContext null
+        AiProviderConfigStore.updateInMemoryOnly(
+            fetchedModels = fetched.models,
+            selectedModel = replacement
+        )
+        Log.w(TAG, "Recovered from unavailable Groq model '$failedModelId' -> live model '$replacement'")
+        replacement
+    }
+
+    /**
+     * Resolves the user's selected live Groq model. If none is selected yet (or the cached live list
+     * shows the saved model is no longer available), fetches live available models directly from
+     * `GET /openai/v1/models` with the active API key and picks an available live model.
+     */
+    suspend fun resolveActiveGroqModelOrFetchLive(): String = withContext(Dispatchers.IO) {
+        val currentCfg = AiProviderConfigStore.current()
+        val endpoint = AiProviderConfigStore.resolveEndpoint(currentCfg)
+        val cached = currentCfg.groqProfile.cachedFetchedModels
+        if (endpoint.selectedModel.isNotBlank() &&
+            (cached.isEmpty() || cached.contains(endpoint.selectedModel))
+        ) {
+            return@withContext endpoint.selectedModel
+        }
+        if (cached.isNotEmpty()) {
+            val firstCachedLive = cached.first()
+            AiProviderConfigStore.updateInMemoryOnly(
+                fetchedModels = cached,
+                selectedModel = firstCachedLive
+            )
+            return@withContext firstCachedLive
+        }
+        if (endpoint.apiKeys.isEmpty()) {
+            throw IllegalStateException(missingSetupGuidanceHindi())
+        }
+        val fetched = fetchGroqModels(
+            apiKeys = endpoint.apiKeys,
+            selectedKeyIndex = endpoint.selectedKeyIndex
+        ).getOrElse { err ->
+            throw IllegalStateException(
+                "Groq live models fetch failed: ${err.message ?: "Check Groq API key in Settings (⚙️)"}",
+                err
+            )
+        }
+        val firstLive = fetched.models.firstOrNull()
+            ?: throw IllegalStateException("No live chat models available on this Groq API key.")
+        AiProviderConfigStore.updateInMemoryOnly(
+            fetchedModels = fetched.models,
+            selectedModel = firstLive,
+            selectedKeyIndex = fetched.activeKeyIndex
+        )
+        return@withContext firstLive
+    }
+
+    /**
+     * Fetches live available Groq models from `GET /openai/v1/models` with multi-key failover.
+     */
+    suspend fun fetchGroqModels(
         apiKeys: List<String>,
         selectedKeyIndex: Int = 0
-    ): Result<Pair<Int, Long>> = withContext(Dispatchers.IO) {
+    ): Result<GroqFetchModelsResult> = withContext(Dispatchers.IO) {
         val cleaned = apiKeys.map { it.trim() }.filter { it.isNotBlank() }
         if (cleaned.isEmpty()) {
             return@withContext Result.failure(IllegalStateException(missingSetupGuidanceHindi()))
@@ -288,36 +205,119 @@ object TapMindDirectAiFallback {
             add(safeIdx to cleaned[safeIdx])
             cleaned.forEachIndexed { idx, k -> if (idx != safeIdx) add(idx to k) }
         }
-        val testOptions = listOf(
-            WsSetupOption("AUDIO", null, enableCompression = false),
-            WsSetupOption("TEXT", null, enableCompression = false)
-        )
         var lastErr: Throwable? = null
         for ((slotIdx, key) in ordered) {
+            currentCoroutineContext().ensureActive()
             val t0 = System.currentTimeMillis()
             try {
-                val handle = openBidiSession(
-                    apiKey = key,
-                    systemPrompt = "",
-                    temperature = 0.2,
-                    enableGoogleSearchTool = false,
-                    setupOptions = testOptions
-                )
-                handle.closeCleanly()
-                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
-                return@withContext Result.success(slotIdx to latency)
+                val req = Request.Builder()
+                    .url(buildModelsUrl())
+                    .header("Authorization", "Bearer $key")
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+
+                restHttpClient.newCall(req).execute().use { resp ->
+                    val rawBody = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val errMsg = extractGroqErrorMessage(rawBody)
+                        throw IOException("HTTP ${resp.code}: ${errMsg.ifBlank { rawBody.take(160) }}")
+                    }
+                    val models = parseGroqModelsResponse(rawBody)
+                    if (models.isEmpty()) {
+                        throw IOException("No chat models returned from Groq /models")
+                    }
+                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                    return@withContext Result.success(
+                        GroqFetchModelsResult(
+                            models = models,
+                            activeKeyIndex = slotIdx,
+                            latencyMs = latency
+                        )
+                    )
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 lastErr = t
-                Log.w(TAG, "WS test failed on key#${slotIdx + 1}: ${t.message}")
+                Log.w(TAG, "Groq /models fetch failed on key#${slotIdx + 1}: ${t.message}")
             }
         }
-        Result.failure(lastErr ?: IOException("Gemini 4 Live WebSocket test failed"))
+        Result.failure(lastErr ?: IOException("Failed to fetch Groq models"))
+    }
+
+    internal fun extractGroqErrorMessage(rawBody: String): String {
+        return runCatching {
+            JSONObject(rawBody).optJSONObject("error")?.optString("message").orEmpty()
+        }.getOrDefault("")
+    }
+
+    internal fun executeGroqChatCompletion(
+        client: OkHttpClient,
+        apiKey: String,
+        requestBodyJson: String
+    ): JSONObject {
+        val req = Request.Builder()
+            .url(buildChatCompletionsUrl())
+            .header("Authorization", "Bearer ${apiKey.trim()}")
+            .header("Content-Type", "application/json")
+            .post(requestBodyJson.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val rawBody = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val errMsg = extractGroqErrorMessage(rawBody)
+                throw GroqHttpException(
+                    statusCode = resp.code,
+                    rawBody = rawBody,
+                    message = "HTTP ${resp.code}${if (errMsg.isNotBlank()) ": ${errMsg.take(220)}" else ": ${rawBody.take(180)}"}"
+                )
+            }
+            return JSONObject(rawBody)
+        }
+    }
+
+    class GroqHttpException(
+        val statusCode: Int,
+        val rawBody: String,
+        message: String
+    ) : IOException(message)
+
+    internal data class ParsedGroqChoice(
+        val text: String,
+        val toolCalls: List<JSONObject>,
+        val rawAssistantMessage: JSONObject?
+    )
+
+    internal fun parseGroqChatResponse(root: JSONObject): ParsedGroqChoice {
+        val choices = root.optJSONArray("choices")
+        val firstChoice = choices?.optJSONObject(0)
+        val message = firstChoice?.optJSONObject("message")
+        val rawContent = if (message != null && !message.isNull("content")) {
+            message.optString("content").orEmpty()
+        } else {
+            ""
+        }
+        val cleanText = stripReasoningThinkTags(rawContent)
+        val calls = mutableListOf<JSONObject>()
+        val tcArr = message?.optJSONArray("tool_calls")
+        if (tcArr != null) {
+            for (i in 0 until tcArr.length()) {
+                val tc = tcArr.optJSONObject(i) ?: continue
+                calls.add(tc)
+            }
+        }
+        return ParsedGroqChoice(
+            text = cleanText,
+            toolCalls = calls,
+            rawAssistantMessage = message
+        )
     }
 
     /**
-     * Generates a complete text response strictly over `gemini-4-live` Bidirectional WebSocket.
+     * Generates a complete non-streaming text response strictly via Groq `/chat/completions`
+     * using the user's selected Groq model (`endpoint.selectedModel`).
      */
     suspend fun generateTextWithUserKey(
         systemPrompt: String,
@@ -325,392 +325,302 @@ object TapMindDirectAiFallback {
         enableGoogleSearch: Boolean = true,
         temperature: Double = 0.35
     ): Pair<String, String> = withContext(Dispatchers.IO) {
-        val geminiKeys = AiProviderConfigStore.current().geminiProfile.orderedKeysForFailover()
-        if (geminiKeys.isEmpty()) {
+        val groqKeys = AiProviderConfigStore.current().groqProfile.orderedKeysForFailover()
+        if (groqKeys.isEmpty()) {
             throw IllegalStateException(missingSetupGuidanceHindi())
         }
 
-        val textOptions = listOf(
-            WsSetupOption("TEXT", "LOW", enableCompression = true),
-            WsSetupOption("TEXT", null, enableCompression = true),
-            WsSetupOption("TEXT", null, enableCompression = false),
-            WsSetupOption("AUDIO", null, enableCompression = false)
-        )
+        var modelId = resolveActiveGroqModelOrFetchLive()
+        var recoveredUnavailableModel = false
+        val toolsArray = if (enableGoogleSearch) {
+            JSONArray().put(
+                JSONObject()
+                    .put("type", "function")
+                    .put(
+                        "function",
+                        JSONObject()
+                            .put("name", TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH)
+                            .put(
+                                "description",
+                                "Search live Google News & Web for current facts, schedules, scores, news, weather, or prices."
+                            )
+                            .put(
+                                "parameters",
+                                JSONObject()
+                                    .put("type", "object")
+                                    .put(
+                                        "properties",
+                                        JSONObject().put(
+                                            "query",
+                                            JSONObject()
+                                                .put("type", "string")
+                                                .put("description", "Complete English search query")
+                                        )
+                                    )
+                                    .put("required", JSONArray().put("query"))
+                            )
+                    )
+            )
+        } else null
 
         var lastError: Throwable? = null
-        for (key in geminiKeys) {
+        for (key in groqKeys) {
             currentCoroutineContext().ensureActive()
-            var handle: BidiSessionHandle? = null
             try {
-                handle = openBidiSession(
-                    apiKey = key,
-                    systemPrompt = systemPrompt,
-                    temperature = temperature,
-                    enableGoogleSearchTool = enableGoogleSearch,
-                    setupOptions = textOptions
-                )
-
-                val userFrame = JSONObject().put(
-                    "clientContent",
-                    JSONObject()
-                        .put(
-                            "turns",
-                            JSONArray().put(
-                                JSONObject()
-                                    .put("role", "user")
-                                    .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
-                            )
-                        )
-                        .put("turnComplete", true)
-                ).toString()
-
-                if (!handle.ws.send(userFrame)) {
-                    throw IOException("Failed sending user frame over gemini-4-live WS")
+                val messages = JSONArray().apply {
+                    if (systemPrompt.isNotBlank()) {
+                        put(JSONObject().put("role", "system").put("content", systemPrompt))
+                    }
+                    put(JSONObject().put("role", "user").put("content", userPrompt))
                 }
 
-                val textBuffer = StringBuilder()
-                val reply = withTimeout(45_000L) {
-                    while (true) {
-                        val recv = handle.incoming.receiveCatching()
-                        if (recv.isClosed) {
-                            val partial = textBuffer.toString().trim()
-                            if (partial.isNotBlank()) return@withTimeout partial
-                            throw recv.exceptionOrNull() ?: handle.closeErrorRef() ?: IOException("WS closed mid-turn")
-                        }
-                        val raw = recv.getOrNull().orEmpty()
-                        if (raw.isBlank()) continue
-                        val root = runCatching { JSONObject(raw) }.getOrNull() ?: continue
-
-                        val fnCalls = root.optJSONObject("toolCall")?.optJSONArray("functionCalls")
-                        if (fnCalls != null && fnCalls.length() > 0) {
-                            val respArr = JSONArray()
-                            for (i in 0 until fnCalls.length()) {
-                                val fc = fnCalls.optJSONObject(i) ?: continue
-                                val callId = fc.optString("id")
-                                val fnName = fc.optString("name")
-                                val args = fc.optJSONObject("args")
-                                if (fnName == TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH ||
-                                    fnName == "google_search"
-                                ) {
-                                    val query = args?.optString("query").orEmpty().trim().ifBlank { userPrompt }
-                                    val searchRes = TapMindLiveGoogleSearchEngine.searchLiveGoogle(query)
-                                    respArr.put(
-                                        JSONObject().apply {
-                                            if (callId.isNotBlank()) put("id", callId)
-                                            put("name", fnName)
-                                            put(
-                                                "response",
-                                                JSONObject()
-                                                    .put("status", if (searchRes.succeeded) "ok" else "error")
-                                                    .put("query", query)
-                                                    .put("results", searchRes.toToolPayloadText())
-                                            )
-                                        }
-                                    )
-                                } else {
-                                    respArr.put(
-                                        JSONObject().apply {
-                                            if (callId.isNotBlank()) put("id", callId)
-                                            put("name", fnName)
-                                            put("response", JSONObject().put("status", "unsupported_tool"))
-                                        }
-                                    )
-                                }
-                            }
-                            textBuffer.setLength(0)
-                            val toolResp = JSONObject().put(
-                                "toolResponse",
-                                JSONObject().put("functionResponses", respArr)
-                            ).toString()
-                            handle.ws.send(toolResp)
-                            continue
-                        }
-
-                        val serverContent = root.optJSONObject("serverContent") ?: continue
-                        val outTrans = serverContent.optJSONObject("outputTranscription")?.optString("text").orEmpty()
-                        if (outTrans.isNotEmpty()) {
-                            textBuffer.append(outTrans)
-                        } else {
-                            val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts")
-                            if (parts != null) {
-                                for (i in 0 until parts.length()) {
-                                    val p = parts.optJSONObject(i) ?: continue
-                                    if (p.optBoolean("thought", false)) continue
-                                    val t = p.optString("text")
-                                    if (t.isNotEmpty()) textBuffer.append(t)
-                                }
-                            }
-                        }
-
-                        if (serverContent.optBoolean("turnComplete", false)) {
-                            val done = textBuffer.toString().trim()
-                            if (done.isNotBlank()) return@withTimeout done
+                var allowTools = toolsArray != null
+                for (round in 0..3) {
+                    val bodyObj = JSONObject().apply {
+                        put("model", modelId)
+                        put("messages", messages)
+                        put("temperature", temperature)
+                        put("stream", false)
+                        if (allowTools && toolsArray != null) {
+                            put("tools", toolsArray)
+                            put("tool_choice", "auto")
                         }
                     }
-                    @Suppress("UNREACHABLE_CODE")
-                    ""
-                }
 
-                if (reply.isNotBlank()) {
-                    return@withContext reply to "${AiProviderConfig.LIVE_MODEL_ID} ⚡ WS"
+                    val respJson = try {
+                        executeGroqChatCompletion(
+                            client = restHttpClient,
+                            apiKey = key,
+                            requestBodyJson = bodyObj.toString()
+                        )
+                    } catch (httpErr: GroqHttpException) {
+                        if (isModelUnavailableError(httpErr) && !recoveredUnavailableModel) {
+                            val replacement = recoverLiveModelAfterModelNotFound(key, modelId)
+                            if (!replacement.isNullOrBlank()) {
+                                modelId = replacement
+                                recoveredUnavailableModel = true
+                                continue
+                            }
+                        }
+                        if (httpErr.statusCode == 400 && allowTools &&
+                            (httpErr.rawBody.contains("tool", ignoreCase = true) ||
+                                httpErr.rawBody.contains("function", ignoreCase = true))
+                        ) {
+                            allowTools = false
+                            continue
+                        }
+                        throw httpErr
+                    }
+
+                    val parsed = parseGroqChatResponse(respJson)
+                    if (parsed.toolCalls.isNotEmpty() && round < 2) {
+                        if (parsed.rawAssistantMessage != null) {
+                            messages.put(parsed.rawAssistantMessage)
+                        }
+                        for (tc in parsed.toolCalls) {
+                            val callId = tc.optString("id").ifBlank { "call_$round" }
+                            val fnObj = tc.optJSONObject("function")
+                            val fnName = fnObj?.optString("name").orEmpty()
+                            val argsObj = runCatching {
+                                JSONObject(fnObj?.optString("arguments").orEmpty().ifBlank { "{}" })
+                            }.getOrDefault(JSONObject())
+
+                            val toolContent = if (fnName == TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH ||
+                                fnName == "google_search"
+                            ) {
+                                val query = argsObj.optString("query").trim().ifBlank { userPrompt }
+                                val searchRes = TapMindLiveGoogleSearchEngine.searchLiveGoogle(query)
+                                JSONObject()
+                                    .put("status", if (searchRes.succeeded) "ok" else "error")
+                                    .put("query", query)
+                                    .put("results", searchRes.toToolPayloadText())
+                                    .toString()
+                            } else {
+                                JSONObject().put("status", "unsupported_tool").toString()
+                            }
+
+                            messages.put(
+                                JSONObject()
+                                    .put("role", "tool")
+                                    .put("tool_call_id", callId)
+                                    .put("content", toolContent)
+                            )
+                        }
+                        continue
+                    }
+
+                    if (parsed.text.isNotBlank()) {
+                        return@withContext parsed.text to "Groq ⚡ ${AiProviderConfig.shortModelDisplayName(modelId)}"
+                    }
+                    throw IOException("Empty response from Groq ($modelId)")
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 lastError = t
-                Log.w(TAG, "gemini-4-live WS text failed: ${t.message}")
-            } finally {
-                handle?.closeCleanly()
+                Log.w(TAG, "Groq ($modelId) text failed: ${t.message}")
             }
         }
-        throw lastError ?: IOException("${AiProviderConfig.LIVE_MODEL_ID} WebSocket request failed")
+        throw lastError ?: IOException("Groq ($modelId) request failed")
     }
 
-    /**
-     * Synthesizes natural human Male Voice audio directly over `gemini-4-live` Bidirectional WebSocket (`AUDIO` modality).
-     */
-    suspend fun generateMaleVoiceAudioWithUserKey(
-        promptText: String,
-        voiceName: String = "Charon"
-    ): Pair<ByteArray, String>? = withContext(Dispatchers.IO) {
-        val geminiKeys = AiProviderConfigStore.current().geminiProfile.orderedKeysForFailover()
-        if (geminiKeys.isEmpty()) return@withContext null
+    private fun extensionForAudioMime(mimeType: String): String = when {
+        mimeType.contains("mp3", ignoreCase = true) || mimeType.contains("mpeg", ignoreCase = true) -> "mp3"
+        mimeType.contains("wav", ignoreCase = true) -> "wav"
+        mimeType.contains("ogg", ignoreCase = true) -> "ogg"
+        mimeType.contains("webm", ignoreCase = true) -> "webm"
+        mimeType.contains("flac", ignoreCase = true) -> "flac"
+        else -> "m4a"
+    }
 
-        val audioOptions = listOf(
-            WsSetupOption("AUDIO", null, enableCompression = false, voiceName = voiceName),
-            WsSetupOption("AUDIO", null, enableCompression = false, voiceName = null)
-        )
-
-        for (key in geminiKeys) {
-            currentCoroutineContext().ensureActive()
-            var handle: BidiSessionHandle? = null
-            try {
-                handle = openBidiSession(
-                    apiKey = key,
-                    systemPrompt = "Speak naturally, warmly, and clearly in a human male voice without adding extra commentary.",
-                    temperature = 0.4,
-                    enableGoogleSearchTool = false,
-                    setupOptions = audioOptions
+    private fun fetchLiveWhisperModelsSync(apiKey: String): List<String> {
+        if (cachedLiveWhisperModels.isNotEmpty()) return cachedLiveWhisperModels
+        val req = Request.Builder()
+            .url(buildModelsUrl())
+            .header("Authorization", "Bearer ${apiKey.trim()}")
+            .header("Accept", "application/json")
+            .get()
+            .build()
+        restHttpClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw GroqHttpException(
+                    statusCode = resp.code,
+                    rawBody = raw,
+                    message = "HTTP ${resp.code}: ${extractGroqErrorMessage(raw).ifBlank { raw.take(160) }}"
                 )
+            }
+            val allIds = parseAllActiveGroqModelIds(raw)
+            val whisperIds = allIds.filter { it.contains("whisper", ignoreCase = true) }
+                .sortedWith(compareByDescending<String> { it.contains("turbo", ignoreCase = true) }.thenBy { it })
+            cachedLiveWhisperModels = whisperIds
+            return whisperIds
+        }
+    }
 
-                val userFrame = JSONObject().put(
-                    "clientContent",
-                    JSONObject()
-                        .put(
-                            "turns",
-                            JSONArray().put(
-                                JSONObject()
-                                    .put("role", "user")
-                                    .put("parts", JSONArray().put(JSONObject().put("text", promptText)))
-                            )
+    private fun transcribeAudioWithGroqWhisper(
+        apiKey: String,
+        audioBytes: ByteArray,
+        mimeType: String
+    ): String {
+        val ext = extensionForAudioMime(mimeType)
+        val audioMediaType = mimeType.ifBlank { "audio/mp4" }.toMediaType()
+        val whisperModels = fetchLiveWhisperModelsSync(apiKey)
+        if (whisperModels.isEmpty()) {
+            throw IOException("No live Whisper transcription model available on this Groq API key.")
+        }
+        var lastErr: Throwable? = null
+        for (whisperModel in whisperModels) {
+            try {
+                val multipart = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart(
+                        "file",
+                        "lecture_recording.$ext",
+                        audioBytes.toRequestBody(audioMediaType)
+                    )
+                    .addFormDataPart("model", whisperModel)
+                    .addFormDataPart("response_format", "text")
+                    .addFormDataPart("temperature", "0")
+                    .build()
+
+                val req = Request.Builder()
+                    .url(buildAudioTranscriptionsUrl())
+                    .header("Authorization", "Bearer ${apiKey.trim()}")
+                    .post(multipart)
+                    .build()
+
+                pdfRestHttpClient.newCall(req).execute().use { resp ->
+                    val rawBody = resp.body?.string().orEmpty().trim()
+                    if (!resp.isSuccessful) {
+                        val errMsg = extractGroqErrorMessage(rawBody)
+                        throw GroqHttpException(
+                            statusCode = resp.code,
+                            rawBody = rawBody,
+                            message = "Whisper HTTP ${resp.code}: ${errMsg.ifBlank { rawBody.take(180) }}"
                         )
-                        .put("turnComplete", true)
-                ).toString()
-
-                if (!handle.ws.send(userFrame)) continue
-
-                val pcmOut = ByteArrayOutputStream()
-                var detectedMime = "audio/L16;codec=pcm;rate=24000"
-
-                withTimeout(50_000L) {
-                    while (true) {
-                        val recv = handle.incoming.receiveCatching()
-                        if (recv.isClosed) break
-                        val raw = recv.getOrNull().orEmpty()
-                        if (raw.isBlank()) continue
-                        val root = runCatching { JSONObject(raw) }.getOrNull() ?: continue
-                        val serverContent = root.optJSONObject("serverContent") ?: continue
-                        val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts")
-                        if (parts != null) {
-                            for (i in 0 until parts.length()) {
-                                val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
-                                val b64 = inline.optString("data").trim()
-                                val mime = inline.optString("mimeType")
-                                if (mime.isNotBlank()) detectedMime = mime
-                                if (b64.isNotBlank()) {
-                                    val bytes = Base64.decode(b64, Base64.DEFAULT)
-                                    if (bytes.isNotEmpty()) pcmOut.write(bytes)
-                                }
-                            }
-                        }
-                        if (serverContent.optBoolean("turnComplete", false)) {
-                            break
-                        }
                     }
+                    if (rawBody.isNotBlank()) {
+                        return rawBody
+                    }
+                    throw IOException("Empty transcript returned by $whisperModel")
                 }
-
-                val totalBytes = pcmOut.toByteArray()
-                if (totalBytes.isNotEmpty()) {
-                    return@withContext totalBytes to detectedMime
-                }
-            } catch (ce: CancellationException) {
-                throw ce
             } catch (t: Throwable) {
-                Log.w(TAG, "gemini-4-live WS audio TTS failed: ${t.message}")
-            } finally {
-                handle?.closeCleanly()
+                lastErr = t
+                Log.w(TAG, "Groq Whisper ($whisperModel) failed: ${t.message}")
+                if (t is GroqHttpException && (t.statusCode == 401 || t.statusCode == 403)) {
+                    throw t
+                }
             }
         }
-        null
+        throw lastErr ?: IOException("Groq Whisper transcription failed")
     }
 
     /**
-     * Analyzes an audio recording directly over `gemini-4-live` Bidirectional WebSocket for Notes PDF.
+     * Analyzes a recorded lecture audio for Smart Notes PDF 100% via Groq:
+     * 1) Live-fetched Groq Whisper model transcribes the full recording.
+     * 2) The user's selected live Groq chat model transforms the verbatim transcript into
+     *    unconstrained, deeply organized Study Notes JSON!
      */
     suspend fun analyzeAudioWithUserKey(
         audioBytes: ByteArray,
         mimeType: String,
         prompt: String
     ): Pair<String, String> = withContext(Dispatchers.IO) {
-        val geminiKeys = AiProviderConfigStore.current().geminiProfile.orderedKeysForFailover()
-        if (geminiKeys.isEmpty()) {
+        val groqKeys = AiProviderConfigStore.current().groqProfile.orderedKeysForFailover()
+        if (groqKeys.isEmpty()) {
             throw IllegalStateException(missingSetupGuidanceHindi())
         }
-        val b64Audio = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
-        val options = listOf(
-            WsSetupOption("TEXT", null, enableCompression = true),
-            WsSetupOption("TEXT", null, enableCompression = false),
-            WsSetupOption("AUDIO", null, enableCompression = false)
-        )
-        val sendModes = if (audioBytes.size > 240_000) listOf(true) else listOf(true, false)
+        val selectedChatModel = resolveActiveGroqModelOrFetchLive()
 
         var lastErr: Throwable? = null
-        for (key in geminiKeys) {
+        for (key in groqKeys) {
             currentCoroutineContext().ensureActive()
-            for (sendViaRealtimeInput in sendModes) {
-                var handle: BidiSessionHandle? = null
-                try {
-                    handle = openBidiSession(
-                        apiKey = key,
-                        systemPrompt = "",
-                        temperature = 0.25,
-                        enableGoogleSearchTool = false,
-                        setupOptions = options
+            try {
+                // Step 1: Fast Groq Whisper verbatim transcription
+                val transcript = transcribeAudioWithGroqWhisper(
+                    apiKey = key,
+                    audioBytes = audioBytes,
+                    mimeType = mimeType
+                )
+
+                // Step 2: Synthesize complete structured study notes using the user's selected Groq model
+                val synthesisMessages = JSONArray()
+                    .put(JSONObject().put("role", "system").put("content", prompt))
+                    .put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put(
+                                "content",
+                                "FULL VERBATIM AUDIO TRANSCRIPT:\n\n$transcript\n\nReturn ONLY the valid JSON object with complete, high-value notes."
+                            )
                     )
 
-                    if (sendViaRealtimeInput) {
-                        val rawChunkSize = 180_000
-                        var offset = 0
-                        while (offset < audioBytes.size) {
-                            currentCoroutineContext().ensureActive()
-                            val end = minOf(offset + rawChunkSize, audioBytes.size)
-                            val chunkB64 = Base64.encodeToString(audioBytes, offset, end - offset, Base64.NO_WRAP)
-                            val mediaFrame = JSONObject().put(
-                                "realtimeInput",
-                                JSONObject().put(
-                                    "mediaChunks",
-                                    JSONArray().put(
-                                        JSONObject()
-                                            .put("mimeType", mimeType)
-                                            .put("data", chunkB64)
-                                    )
-                                )
-                            ).toString()
-                            if (!handle.ws.send(mediaFrame)) {
-                                throw IOException("Failed sending audio chunk over WS")
-                            }
-                            offset = end
-                        }
+                val bodyObj = JSONObject()
+                    .put("model", selectedChatModel)
+                    .put("messages", synthesisMessages)
+                    .put("temperature", 0.25)
+                    .put("stream", false)
 
-                        val promptFrame = JSONObject().put(
-                            "clientContent",
-                            JSONObject()
-                                .put(
-                                    "turns",
-                                    JSONArray().put(
-                                        JSONObject()
-                                            .put("role", "user")
-                                            .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
-                                    )
-                                )
-                                .put("turnComplete", true)
-                        ).toString()
-                        if (!handle.ws.send(promptFrame)) {
-                            throw IOException("Failed sending prompt frame over WS")
-                        }
-                    } else {
-                        val combinedFrame = JSONObject().put(
-                            "clientContent",
-                            JSONObject()
-                                .put(
-                                    "turns",
-                                    JSONArray().put(
-                                        JSONObject()
-                                            .put("role", "user")
-                                            .put(
-                                                "parts",
-                                                JSONArray().apply {
-                                                    put(
-                                                        JSONObject().put(
-                                                            "inlineData",
-                                                            JSONObject()
-                                                                .put("mimeType", mimeType)
-                                                                .put("data", b64Audio)
-                                                        )
-                                                    )
-                                                    put(JSONObject().put("text", prompt))
-                                                }
-                                            )
-                                    )
-                                )
-                                .put("turnComplete", true)
-                        ).toString()
-                        if (!handle.ws.send(combinedFrame)) {
-                            throw IOException("Failed sending audio+prompt frame over WS")
-                        }
-                    }
-
-                    val textBuffer = StringBuilder()
-                    val resultText = withTimeout(60_000L) {
-                        while (true) {
-                            val recv = handle.incoming.receiveCatching()
-                            if (recv.isClosed) {
-                                val partial = textBuffer.toString().trim()
-                                if (partial.isNotBlank()) return@withTimeout partial
-                                throw recv.exceptionOrNull() ?: handle.closeErrorRef() ?: IOException("WS closed during audio analysis")
-                            }
-                            val raw = recv.getOrNull().orEmpty()
-                            if (raw.isBlank()) continue
-                            val root = runCatching { JSONObject(raw) }.getOrNull() ?: continue
-                            val serverContent = root.optJSONObject("serverContent") ?: continue
-
-                            val outTrans = serverContent.optJSONObject("outputTranscription")?.optString("text").orEmpty()
-                            if (outTrans.isNotEmpty()) {
-                                textBuffer.append(outTrans)
-                            } else {
-                                val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts")
-                                if (parts != null) {
-                                    for (i in 0 until parts.length()) {
-                                        val p = parts.optJSONObject(i) ?: continue
-                                        if (p.optBoolean("thought", false)) continue
-                                        val t = p.optString("text")
-                                        if (t.isNotEmpty()) textBuffer.append(t)
-                                    }
-                                }
-                            }
-
-                            if (serverContent.optBoolean("turnComplete", false)) {
-                                val done = textBuffer.toString().trim()
-                                if (done.isNotBlank()) return@withTimeout done
-                            }
-                        }
-                        @Suppress("UNREACHABLE_CODE")
-                        ""
-                    }
-
-                    if (resultText.isNotBlank()) {
-                        return@withContext resultText to "${AiProviderConfig.LIVE_MODEL_ID} ⚡ WS"
-                    }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    lastErr = t
-                    Log.w(TAG, "gemini-4-live audio analysis attempt (realtime=$sendViaRealtimeInput) failed: ${t.message}")
-                } finally {
-                    handle?.closeCleanly()
+                val respJson = executeGroqChatCompletion(
+                    client = pdfRestHttpClient,
+                    apiKey = key,
+                    requestBodyJson = bodyObj.toString()
+                )
+                val parsed = parseGroqChatResponse(respJson)
+                if (parsed.text.isNotBlank()) {
+                    return@withContext parsed.text to "Groq Whisper + ${AiProviderConfig.shortModelDisplayName(selectedChatModel)}"
                 }
+                throw IOException("Empty Notes PDF response from Groq ($selectedChatModel)")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                lastErr = t
+                Log.w(TAG, "Groq Notes PDF pipeline failed ($selectedChatModel): ${t.message}")
             }
         }
-        throw IllegalStateException("Notes audio analysis failed over ${AiProviderConfig.LIVE_MODEL_ID} WS: ${lastErr?.message ?: "Check Gemini API key"}")
+        throw IllegalStateException(
+            "Notes PDF analysis failed on Groq ($selectedChatModel): ${lastErr?.message ?: "Check Groq API key"}"
+        )
     }
 }

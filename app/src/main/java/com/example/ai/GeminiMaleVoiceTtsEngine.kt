@@ -5,20 +5,31 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.util.Log
 import com.example.band.TapMindBandAudioEngine
 import com.example.band.TapMindBluetoothBandManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 data class MaleVoicePlaybackState(
@@ -29,8 +40,15 @@ data class MaleVoicePlaybackState(
 )
 
 /**
- * Natural Human Male Voice Engine powered exclusively by `gemini-4-live` Bidirectional WebSocket
- * (`AUDIO` modality) using the user's Gemini API Key — ZERO Firebase, ZERO Groq, ZERO robotic TTS.
+ * 100% Local Offline Android Native Male Voice TTS Engine — ZERO API Key, ZERO Internet, ZERO Audio Download!
+ *
+ * Smart Routing:
+ * - When an authorized Bluetooth Smart Band (e.g., M3) is connected: synthesizes WAV locally via
+ *   Android `TextToSpeech.synthesizeToFile` and plays PCM strictly pinned to the Bluetooth Band
+ *   via `AudioTrack.setPreferredDevice(btDevice)` (zero phone speaker leak + instant disconnect kill-switch).
+ * - When no Band is connected and Hardware Lock is OFF (user taps Listen): speaks immediately using
+ *   local Android Male `TextToSpeech` on phone speaker/earphones with zero API key or network needed!
+ * - When no Band is connected and Hardware Lock is ON: blocks phone speaker cleanly.
  */
 class GeminiMaleVoiceTtsEngine private constructor(
     private val appContext: Context
@@ -42,12 +60,25 @@ class GeminiMaleVoiceTtsEngine private constructor(
     val state: StateFlow<MaleVoicePlaybackState> = _state.asStateFlow()
 
     @Volatile
+    private var tts: TextToSpeech? = null
+
+    @Volatile
+    private var isTtsReady = false
+
+    @Volatile
+    private var selectedHindiMaleVoice: Voice? = null
+
+    @Volatile
+    private var selectedEnglishMaleVoice: Voice? = null
+
+    @Volatile
     private var playbackJob: Job? = null
 
     @Volatile
     private var activeTrack: AudioTrack? = null
 
     private val playbackEpoch = AtomicInteger(0)
+    private val utteranceWaiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
     private val disconnectListener: () -> Unit = {
         if (bandManager.state.value.hardwareLockEnabled) {
@@ -57,6 +88,120 @@ class GeminiMaleVoiceTtsEngine private constructor(
 
     init {
         bandManager.registerDisconnectKillSwitch(disconnectListener)
+        initLocalAndroidTts()
+    }
+
+    private fun initLocalAndroidTts() {
+        engineScope.launch {
+            runCatching {
+                tts = TextToSpeech(appContext) { status ->
+                    if (status == TextToSpeech.SUCCESS) {
+                        val engine = tts ?: return@TextToSpeech
+                        engineScope.launch {
+                            runCatching {
+                                configureMaleVoices(engine)
+                                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                    override fun onStart(utteranceId: String?) = Unit
+
+                                    override fun onDone(utteranceId: String?) {
+                                        if (utteranceId != null) {
+                                            utteranceWaiters.remove(utteranceId)?.complete(true)
+                                        }
+                                    }
+
+                                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                                        if (utteranceId != null) {
+                                            utteranceWaiters.remove(utteranceId)?.complete(false)
+                                        }
+                                    }
+
+                                    @Deprecated("Deprecated in Java")
+                                    override fun onError(utteranceId: String?) {
+                                        if (utteranceId != null) {
+                                            utteranceWaiters.remove(utteranceId)?.complete(false)
+                                        }
+                                    }
+
+                                    override fun onError(utteranceId: String?, errorCode: Int) {
+                                        if (utteranceId != null) {
+                                            utteranceWaiters.remove(utteranceId)?.complete(false)
+                                        }
+                                    }
+                                })
+                                isTtsReady = true
+                            }
+                        }
+                    } else {
+                        Log.w(TAG, "Local Android TTS init failed with status=$status")
+                    }
+                }
+            }.onFailure { e ->
+                Log.e(TAG, "Local Android TTS init error: ${e.message}")
+            }
+        }
+    }
+
+    private fun configureMaleVoices(engine: TextToSpeech) {
+        val hindiLocale = Locale("hi", "IN")
+        val enInLocale = Locale("en", "IN")
+        val langRes = engine.setLanguage(hindiLocale)
+        if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+            engine.setLanguage(enInLocale)
+        }
+
+        val voices = runCatching { engine.voices ?: emptySet() }.getOrDefault(emptySet())
+        val hindiMaleTokens = listOf("hi-in-x-hid", "hi-in-x-hie", "hi-in-x-hib", "male")
+        val englishMaleTokens = listOf("en-in-x-end", "en-in-x-ene", "en-us-x-iom", "en-us-x-tpd", "male")
+
+        selectedHindiMaleVoice = voices
+            .filter { v ->
+                val lang = v.locale?.language?.lowercase().orEmpty()
+                val country = v.locale?.country?.uppercase().orEmpty()
+                (lang == "hi" || (lang == "en" && country == "IN")) && !v.isNetworkConnectionRequired
+            }
+            .firstOrNull { v -> hindiMaleTokens.any { token -> v.name.lowercase().contains(token) } }
+            ?: voices.firstOrNull { v -> hindiMaleTokens.any { token -> v.name.lowercase().contains(token) } }
+
+        selectedEnglishMaleVoice = voices
+            .filter { v ->
+                v.locale?.language?.equals("en", ignoreCase = true) == true && !v.isNetworkConnectionRequired
+            }
+            .firstOrNull { v -> englishMaleTokens.any { token -> v.name.lowercase().contains(token) } }
+            ?: voices.firstOrNull { v ->
+                v.locale?.language?.equals("en", ignoreCase = true) == true &&
+                    !v.isNetworkConnectionRequired &&
+                    (v.name.lowercase().contains("en-in") || v.name.lowercase().contains("en-us"))
+            }
+
+        selectedHindiMaleVoice?.let { runCatching { engine.voice = it } }
+        engine.setPitch(0.88f)
+        engine.setSpeechRate(1.04f)
+    }
+
+    private fun applyMaleVoiceForText(engine: TextToSpeech, text: String) {
+        val letters = text.filter { it.isLetter() }
+        val isEnglish = letters.isNotEmpty() && letters.none { it in '\u0900'..'\u097F' }
+        runCatching {
+            if (isEnglish) {
+                val enVoice = selectedEnglishMaleVoice
+                if (enVoice != null) {
+                    engine.voice = enVoice
+                } else {
+                    engine.setLanguage(Locale("en", "IN"))
+                }
+                engine.setPitch(0.90f)
+                engine.setSpeechRate(1.03f)
+            } else {
+                val hiVoice = selectedHindiMaleVoice
+                if (hiVoice != null) {
+                    if (engine.voice != hiVoice) engine.voice = hiVoice
+                } else {
+                    engine.setLanguage(Locale("hi", "IN"))
+                }
+                engine.setPitch(0.88f)
+                engine.setSpeechRate(1.04f)
+            }
+        }
     }
 
     fun toggleSpeakMessage(messageId: Long, rawText: String) {
@@ -87,16 +232,6 @@ class GeminiMaleVoiceTtsEngine private constructor(
             return
         }
 
-        if (!TapMindDirectAiFallback.hasUserDirectApiKey()) {
-            _state.value = MaleVoicePlaybackState(
-                activeMessageId = messageId,
-                isLoading = false,
-                isPlaying = false,
-                errorHint = TapMindDirectAiFallback.missingSetupGuidanceHindi()
-            )
-            return
-        }
-
         _state.value = MaleVoicePlaybackState(
             activeMessageId = messageId,
             isLoading = true,
@@ -106,9 +241,29 @@ class GeminiMaleVoiceTtsEngine private constructor(
 
         playbackJob = engineScope.launch {
             try {
+                // Wait briefly for Android TTS engine initialization if app just launched
+                var ticks = 0
+                while (!isTtsReady && ticks < 30 && playbackEpoch.get() == myEpoch) {
+                    delay(80L)
+                    ticks++
+                }
+                val engine = tts
+                if (!isTtsReady || engine == null) {
+                    if (playbackEpoch.get() == myEpoch) {
+                        _state.value = MaleVoicePlaybackState(
+                            activeMessageId = messageId,
+                            isLoading = false,
+                            isPlaying = false,
+                            errorHint = "Android TTS उपलब्ध नहीं है — फ़ोन Settings में Text-to-Speech ऑन करें।"
+                        )
+                    }
+                    return@launch
+                }
+
                 if (preferredBtDevice != null) {
                     bandManager.stopBandScoMic()
                 }
+
                 val chunks = chunkTextForSeamlessSpeech(cleaned)
                 var playedAnyChunk = false
 
@@ -116,13 +271,25 @@ class GeminiMaleVoiceTtsEngine private constructor(
                     currentCoroutineContext().ensureActive()
                     if (playbackEpoch.get() != myEpoch) return@launch
 
-                    val ok = streamChunkWithGemini4LiveMaleVoice(
-                        messageId = messageId,
-                        chunkText = chunk,
-                        preferredBtDevice = preferredBtDevice,
-                        hardwareLocked = bandSnapshot.hardwareLockEnabled,
-                        myEpoch = myEpoch
-                    )
+                    val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: preferredBtDevice
+                    val ok = if (liveBt != null) {
+                        speakChunkViaBandAudioTrack(
+                            engine = engine,
+                            messageId = messageId,
+                            chunkText = chunk,
+                            btDevice = liveBt,
+                            hardwareLocked = bandSnapshot.hardwareLockEnabled,
+                            myEpoch = myEpoch
+                        )
+                    } else {
+                        speakChunkViaPhoneAndroidTts(
+                            engine = engine,
+                            messageId = messageId,
+                            chunkText = chunk,
+                            myEpoch = myEpoch
+                        )
+                    }
+
                     if (ok) {
                         playedAnyChunk = true
                     } else if (playbackEpoch.get() != myEpoch) {
@@ -135,13 +302,13 @@ class GeminiMaleVoiceTtsEngine private constructor(
                         activeMessageId = if (playedAnyChunk) null else messageId,
                         isLoading = false,
                         isPlaying = false,
-                        errorHint = if (playedAnyChunk) "" else "आवाज़ प्ले नहीं हो सकी — Gemini API Key और इंटरनेट चेक करें।"
+                        errorHint = if (playedAnyChunk) "" else "Android TTS आवाज़ प्ले नहीं हो सकी।"
                     )
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                Log.w(TAG, "Gemini 4 Live Male Voice playback failed: ${t.message}")
+                Log.w(TAG, "Local Android Male TTS playback failed: ${t.message}")
                 if (playbackEpoch.get() == myEpoch) {
                     _state.value = MaleVoicePlaybackState(
                         activeMessageId = messageId,
@@ -161,40 +328,97 @@ class GeminiMaleVoiceTtsEngine private constructor(
         playbackEpoch.incrementAndGet()
         playbackJob?.cancel()
         playbackJob = null
+        utteranceWaiters.values.forEach { it.complete(false) }
+        utteranceWaiters.clear()
+        runCatching { tts?.stop() }
         releaseTrackSafely(activeTrack)
         activeTrack = null
         _state.value = MaleVoicePlaybackState()
     }
 
-    private suspend fun streamChunkWithGemini4LiveMaleVoice(
+    private suspend fun speakChunkViaPhoneAndroidTts(
+        engine: TextToSpeech,
         messageId: Long,
         chunkText: String,
-        preferredBtDevice: AudioDeviceInfo?,
+        myEpoch: Int
+    ): Boolean {
+        if (playbackEpoch.get() != myEpoch) return false
+        applyMaleVoiceForText(engine, chunkText)
+        val uttId = "phone_tts_${UUID.randomUUID()}"
+        val deferred = CompletableDeferred<Boolean>()
+        utteranceWaiters[uttId] = deferred
+
+        val params = Bundle().apply {
+            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, uttId)
+        }
+
+        if (playbackEpoch.get() == myEpoch) {
+            _state.value = MaleVoicePlaybackState(
+                activeMessageId = messageId,
+                isLoading = false,
+                isPlaying = true,
+                errorHint = ""
+            )
+        }
+
+        val status = runCatching {
+            engine.speak(chunkText, TextToSpeech.QUEUE_FLUSH, params, uttId)
+        }.getOrDefault(TextToSpeech.ERROR)
+
+        if (status == TextToSpeech.ERROR) {
+            utteranceWaiters.remove(uttId)
+            return false
+        }
+
+        val timeoutMs = (chunkText.length * 160L).coerceIn(8_000L, 60_000L)
+        val ok = withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
+        utteranceWaiters.remove(uttId)
+        return ok && playbackEpoch.get() == myEpoch
+    }
+
+    private suspend fun speakChunkViaBandAudioTrack(
+        engine: TextToSpeech,
+        messageId: Long,
+        chunkText: String,
+        btDevice: AudioDeviceInfo,
         hardwareLocked: Boolean,
         myEpoch: Int
     ): Boolean {
-        val readPrompt = "Read the following message aloud naturally, clearly, and warmly in a human male voice (preserving the exact language, Hindi/Hinglish/English words, and tone without adding any extra commentary):\n\n$chunkText"
+        if (playbackEpoch.get() != myEpoch) return false
+        val tempWav = File(appContext.cacheDir, "listen_${UUID.randomUUID()}.wav")
+        try {
+            applyMaleVoiceForText(engine, chunkText)
+            val uttId = "band_tts_${UUID.randomUUID()}"
+            val synthDeferred = CompletableDeferred<Boolean>()
+            utteranceWaiters[uttId] = synthDeferred
 
-        for (voiceName in listOf("Charon", "Fenrir")) {
-            currentCoroutineContext().ensureActive()
-            if (playbackEpoch.get() != myEpoch) return false
+            val params = Bundle().apply {
+                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, uttId)
+            }
+            val status = runCatching {
+                engine.synthesizeToFile(chunkText, params, tempWav, uttId)
+            }.getOrDefault(TextToSpeech.ERROR)
 
-            val directAudio = TapMindDirectAiFallback.generateMaleVoiceAudioWithUserKey(
-                promptText = readPrompt,
-                voiceName = voiceName
-            ) ?: continue
+            if (status == TextToSpeech.ERROR) {
+                utteranceWaiters.remove(uttId)
+                return false
+            }
 
-            val (rawBytes, mimeType) = directAudio
-            val decoded = decodeAudioPayload(rawBytes, mimeType)
-            if (decoded.length <= 0) continue
+            val synthOk = withTimeoutOrNull(18_000L) { synthDeferred.await() } ?: false
+            utteranceWaiters.remove(uttId)
+            if (!synthOk || !tempWav.exists() || tempWav.length() < 48L || playbackEpoch.get() != myEpoch) {
+                return false
+            }
 
-            val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: preferredBtDevice
+            val wavBytes = tempWav.readBytes()
+            val wav = TapMindBandAudioEngine.parseWavHeader(wavBytes) ?: return false
+            val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: btDevice
             val track = createAudioTrack(
-                sampleRate = decoded.sampleRate,
-                channels = decoded.channels,
+                sampleRate = wav.sampleRate,
+                channels = wav.channels,
                 preferredBtDevice = liveBt,
                 requireBtPin = hardwareLocked
-            ) ?: continue
+            ) ?: return false
 
             activeTrack = track
             try {
@@ -209,22 +433,23 @@ class GeminiMaleVoiceTtsEngine private constructor(
                 }
                 writePcmInSmallSlices(
                     track = track,
-                    pcmBytes = decoded.bytes,
-                    startOffset = decoded.offset,
-                    totalLength = decoded.length,
+                    pcmBytes = wavBytes,
+                    startOffset = wav.dataOffset,
+                    totalLength = wav.dataLength,
                     hardwareLocked = hardwareLocked,
                     myEpoch = myEpoch
                 )
                 if (playbackEpoch.get() == myEpoch) {
-                    runCatching { Thread.sleep(120L) }
+                    runCatching { Thread.sleep(100L) }
                 }
-                return true
+                return playbackEpoch.get() == myEpoch
             } finally {
                 releaseTrackSafely(track)
                 if (activeTrack === track) activeTrack = null
             }
+        } finally {
+            runCatching { tempWav.delete() }
         }
-        return false
     }
 
     private fun writePcmInSmallSlices(
@@ -311,37 +536,8 @@ class GeminiMaleVoiceTtsEngine private constructor(
         }
     }
 
-    private data class DecodedPcm(
-        val bytes: ByteArray,
-        val offset: Int,
-        val length: Int,
-        val sampleRate: Int,
-        val channels: Int
-    )
-
-    private fun decodeAudioPayload(bytes: ByteArray, mimeType: String): DecodedPcm {
-        val wav = TapMindBandAudioEngine.parseWavHeader(bytes)
-        if (wav != null) {
-            return DecodedPcm(
-                bytes = bytes,
-                offset = wav.dataOffset,
-                length = wav.dataLength,
-                sampleRate = wav.sampleRate,
-                channels = wav.channels
-            )
-        }
-        val parsedRate = parseSampleRateFromMime(mimeType)
-        return DecodedPcm(
-            bytes = bytes,
-            offset = 0,
-            length = bytes.size,
-            sampleRate = parsedRate,
-            channels = 1
-        )
-    }
-
     companion object {
-        private const val TAG = "GeminiMaleVoiceTTS"
+        private const val TAG = "AndroidMaleVoiceTTS"
         private const val DEFAULT_PCM_SAMPLE_RATE = 24_000
 
         @Volatile

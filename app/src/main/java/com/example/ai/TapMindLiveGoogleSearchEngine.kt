@@ -167,46 +167,15 @@ object TapMindLiveGoogleSearchEngine {
             }
         }.trim()
 
-        val synthesized = synthesizeDigestWithGemini(cleanQuery, rawDigest)
-        val finalSummary = synthesized.ifBlank {
-            combined.take(5).joinToString("\n") { item ->
-                val dateSuffix = if (item.publishedAt.isNotBlank()) " (${item.publishedAt})" else ""
-                val srcSuffix = if (item.source.isNotBlank()) " - ${item.source}" else ""
-                "• ${item.title}$srcSuffix$dateSuffix"
-            }
-        }
-
-        Log.i(TAG, "Direct Live Web Search OK for '$cleanQuery' (${combined.size} live snippets, serverDate='$serverDate')")
+        Log.i(TAG, "Direct Live Web Search OK for '$cleanQuery' (${combined.size} live snippets, serverDate='$serverDate', zero extra AI digest call)")
         LiveGoogleSearchResult(
             query = cleanQuery,
-            summaryText = finalSummary,
+            summaryText = rawDigest,
             sources = sources,
-            modelUsed = "Live Web + Google News RSS (${AiProviderConfig.LIVE_MODEL_ID})",
+            modelUsed = "Live Web + Google News RSS (Direct)",
             succeeded = true,
             groundedViaWeb = true
         )
-    }
-
-    private suspend fun synthesizeDigestWithGemini(query: String, rawDigest: String): String {
-        if (!TapMindDirectAiFallback.hasUserDirectApiKey()) return ""
-        val digestSystemPrompt =
-            "You are a factual live-web research synthesizer. Using the LIVE FETCHED WEB & GOOGLE NEWS RESULTS below, extract ALL accurate, up-to-date facts that answer the user's search query completely (including full lists, dates, schedules, team names, scores, numbers, prices, or steps found in the results). Never artificially cut off useful facts."
-
-        return try {
-            withTimeout(18_000L) {
-                TapMindDirectAiFallback.generateTextWithUserKey(
-                    systemPrompt = digestSystemPrompt,
-                    userPrompt = "SEARCH QUERY: $query\n\n$rawDigest",
-                    enableGoogleSearch = false,
-                    temperature = 0.1
-                ).first.trim()
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Log.w(TAG, "Live web digest synthesis warning: ${t.message}")
-            ""
-        }
     }
 
     /**

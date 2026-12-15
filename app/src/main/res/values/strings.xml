@@ -17,11 +17,12 @@
     <string name="status_running">Executing in Background &amp; Notification</string>
     <string name="status_paused">Paused</string>
     <string name="clear_chat">Clear History</string>
-    <string name="ai_provider_settings_desc">AI Provider and API Key Settings</string>
-    <string name="ai_provider_sheet_title">Gemini 4 Live ⚡ API Vault</string>
-    <string name="ai_provider_sheet_subtitle">WebSocket-Exclusive • Separate Normal &amp; Task Tunnels • Multi-Key Auto-Failover</string>
-    <string name="fetch_models_action">Test Gemini 4 Live WS</string>
-    <string name="save_provider_run_direct">Save Keys &amp; Activate Live WS</string>
+    <string name="ai_provider_settings_desc">Gemini 4 Live &amp; Groq API Settings</string>
+    <string name="ai_provider_sheet_title">AI Routing ⚡ Gemini 4 Live + Groq</string>
+    <string name="ai_provider_sheet_subtitle">Task Mode: Gemini 4 Live (WS) • Normal AI &amp; PDF: Groq Live Models</string>
+    <string name="fetch_models_action">Fetch Live Models</string>
+    <string name="save_provider_run_direct">Save Keys &amp; Apply Routing</string>
     <string name="stop_alarm_action">Stop Alarm</string>
-    <string name="reload_preloaded_key">Reload Preloaded Key</string>
+    <string name="reload_preloaded_key">Preload Key</string>
+    <string name="reload_preloaded_gemini_key">Preload Gemini Key</string>
 </resources>

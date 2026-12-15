@@ -84,7 +84,7 @@ data class GeneratedNotesPdfResult(
 
 /**
  * Generates clean, completely unconstrained AI-crafted Study Notes PDFs directly from recorded
- * audio (MP3/M4A/WAV) using `gemini-4-live` WebSocket multimodal audio understanding.
+ * audio (MP3/M4A/WAV) using 100% Groq API (Groq Whisper transcription + user's selected Groq chat model).
  */
 object NotesPdfGenerator {
 

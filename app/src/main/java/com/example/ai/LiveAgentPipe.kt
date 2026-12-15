@@ -10,8 +10,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 
 /**
- * Unified turn output returned by TapMind's persistent `gemini-4-live` WebSocket pipe
- * ([GeminiDirectKeyLiveEngine] bidirectional `BidiGenerateContent` WebSocket).
+ * Unified turn output returned by TapMind's Task Mode Groq execution engine
+ * ([TaskAgentGroqEngine] over Groq OpenAI-compatible REST).
  */
 data class LiveTurnDecision(
     val decision: AgentActionDecision,
@@ -30,8 +30,7 @@ data class LiveTurnDecision(
 )
 
 /**
- * Common interface for TapMind's persistent live execution pipe.
- * Connects ONCE and keeps the `gemini-4-live` WebSocket tunnel warm across all tasks, steps & waits.
+ * Common interface for TapMind's Task Mode AI execution pipe (100% Groq API with user-selected model).
  */
 interface LiveAgentPipe {
     val pipeLabel: String
@@ -77,8 +76,8 @@ interface LiveAgentPipe {
 }
 
 /**
- * Shared Full-Autonomy, Goal-Locked, Verified Plan & Execution Protocol for `gemini-4-live`
- * Live WebSocket so AI plans upfront, verifies every single step, never wanders off-goal,
+ * Shared Full-Autonomy, Goal-Locked, Verified Plan & Execution Protocol for TapMind's Groq Task Engine
+ * so AI plans upfront, verifies every single step, never wanders off-goal,
  * waits properly for loads, and never falsely claims completion!
  */
 object LivePipeProtocol {
@@ -107,7 +106,11 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
    - The user can talk normally about ANYTHING inside Task Mode (greetings, chat, knowledge questions, study help, advice, live web lookups).
    - If `USER_COMMAND` is a general conversation or question that does NOT ask to open, tap, scroll, call, message, control, or automate an Android app/phone screen (or only needs `web_search_live(query)` for real-time info), DO NOT create UI milestones or touch the phone screen — respond immediately and warmly in natural Devanagari Hindi / Hinglish matching the user via `chat_reply(replyHindi)`!
 
-1. COMPLETE REAL PHONE & TASK TOOLS (CALLS, SMS, GESTURES, SYSTEM KEYS, SETTINGS, MEDIA, CLIPBOARD, UTILITIES!):
+1. COMPLETE REAL PHONE & TASK TOOLS + ULTRA-FAST ON-DEMAND SKILLS:
+   - ON-DEMAND SKILLS (ZERO AUTO-BLOAT!):
+     * `inspect_screen_vision(reason)`: Every step ALREADY gives you the FULL Accessibility UI elements tree (`INPUTS`, `INTERACTIVE`, `TEXT`, `#elementId`, exact `(x, y)` coordinates & bounds) WITHOUT attaching a heavy screenshot. Call `inspect_screen_vision(reason)` ONLY when you genuinely need visual inspection (icon-only buttons with blank text, images/thumbnails, maps, charts, visual CAPTCHA, or blank custom Canvas/WebView screens). Do NOT call it on normal text screens!
+     * `check_installed_apps(query)`: Installed apps are NOT auto-dumped every turn. Whenever you need to check if a specific app is installed on the phone or get its exact package name (e.g., `"whatsapp"`, `"youtube"`, `"paytm"`, `"instagram"`, or `"all"`), call `check_installed_apps(query)` immediately!
+     * `inspect_app(appNameOrPackage)`: On-demand Deep App X-Ray scanner. Call ONLY when you specifically need an app's internal exported activities or deep APK menu tree.
    - In addition to tapping/typing UI (`CLICK`, `LONG_CLICK`, `TYPE`, `SCROLL`, `TAP_XY`, `OPEN_APP`, `OPEN_URL`, `OPEN_ACTIVITY`, `PEEK_NOTIFICATIONS`, `INSPECT_APP`, `BACK`, `HOME`, `WAIT`), you now have FULL direct Android tools inside `execute_actions` AND dedicated helper tools:
      * REAL CALLING (`place_call(phoneNumberOrName, thought, spokenHindi)` OR action `DIAL_NUMBER` with `phoneNumber`): Immediately opens Android's Phone Dialer pre-filled with the number (or opens Dialer/Contacts to search the contact name), and on the very next screen you tap the Call / Search result button to complete the call!
      * REAL SMS / MULTI-RECIPIENT SMS (`send_sms_message(phoneNumber, messageText, thought, spokenHindi)` OR action `SEND_SMS` with `phoneNumber`, `text`): Opens Android Messages pre-filled for single OR multiple comma/semicolon-separated numbers at once, then tap Send on the screen!
