@@ -165,6 +165,12 @@ class TapMindAgentService : Service() {
                         }
                         "Lecture recording stopped; generating PDF notes"
                     }
+                    "switch_to_task_mode" -> {
+                        withContext(Dispatchers.Main) {
+                            switchNormalToTaskModeWithVoice(announceAloud = true)
+                        }
+                        "Switched to Task Mode"
+                    }
                     else -> "Unknown utility action: $action"
                 }
             }
@@ -1181,10 +1187,14 @@ class TapMindAgentService : Service() {
             return
         }
 
-        // Emergency SOS safety shortcut triggers immediately both offline & online without delay
+        // Emergency SOS & Switch-to-Task-Mode shortcuts trigger immediately both offline & online without delay
         val directUtilityCheck = TapMindUtilityEngine.matchLocalUtilityCommand(applicationContext, userText)
         if (directUtilityCheck is LocalUtilityMatch.TriggerSos) {
             triggerEmergencySosInService()
+            return
+        }
+        if (directUtilityCheck is LocalUtilityMatch.SwitchToTaskMode) {
+            switchNormalToTaskModeWithVoice(announceAloud = true)
             return
         }
 
@@ -1238,6 +1248,10 @@ class TapMindAgentService : Service() {
                     }
                     LocalUtilityMatch.StopLectureRecording -> {
                         stopLectureRecordingAndGeneratePdf()
+                        return
+                    }
+                    LocalUtilityMatch.SwitchToTaskMode -> {
+                        switchNormalToTaskModeWithVoice(announceAloud = true)
                         return
                     }
                 }
@@ -1349,6 +1363,48 @@ class TapMindAgentService : Service() {
                     restoreWakeWordStandbyIfEnabled(delayMs = 600L)
                 }
             }
+        }
+    }
+
+    private fun switchNormalToTaskModeWithVoice(announceAloud: Boolean = true) {
+        normalLiveVoiceLoopJob?.cancel()
+        normalLiveVoiceLoopJob = null
+        normalLiveWsEngine.disconnectAsync()
+        normalAiJob?.cancel()
+        AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.TASK_MODE)
+
+        val spokenConfirmation = "टास्क मोड में स्विच हो गया है।"
+        normalAiJob = serviceScope.launch {
+            AgentRuntimeState.update {
+                it.copy(
+                    isNormalAiResponding = false,
+                    isNormalLiveVoiceLoopActive = false,
+                    isNormalLiveWsConnected = false,
+                    normalLivePartialTranscript = "",
+                    liveStatusLine = "⚡ Task Mode में स्विच हो गया है",
+                    activeActionBadge = "TASK MODE ⚡"
+                )
+            }
+            chatRepository.addNormalAiReplyMessage(
+                text = "⚡ Task Mode में स्विच हो गया है।",
+                badge = "TASK MODE ⚡"
+            )
+            chatRepository.addSystemMessage(
+                text = "⚡ Normal Mode से Task Mode में स्विच हो गया है।",
+                badge = "TASK MODE ⚡"
+            )
+            updateLiveNotificationAndHud(
+                title = "TapMind • ⚡ Task Mode",
+                body = "Task Mode चालू है — अब अपना टास्क बोलें या लिखें",
+                badge = "TASK MODE ⚡",
+                isPaused = false,
+                isRunning = false,
+                showHud = false
+            )
+            if (announceAloud) {
+                voiceController.speakDevanagariAndWait(spokenConfirmation, flushQueue = true)
+            }
+            syncActivationModeEngine()
         }
     }
 
@@ -1916,14 +1972,16 @@ class TapMindAgentService : Service() {
         lectureTickerJob?.cancel()
         lectureTickerJob = null
         val recorded = lectureRecorder.stopRecording()
-        releaseLongTaskWakeLock()
         if (recorded == null) {
+            releaseLongTaskWakeLock()
             serviceScope.launch {
                 chatRepository.addSystemMessage("रिकॉर्डिंग बहुत छोटी थी, कृपया कम से कम 2-3 सेकंड रिकॉर्ड करें।", badge = "NOTES")
             }
             syncActivationModeEngine()
             return
         }
+        // Keep wake lock active while long multi-part recordings transcribe & render to PDF
+        acquireLongTaskWakeLock()
         serviceScope.launch {
             AgentRuntimeState.update {
                 it.copy(
@@ -1937,7 +1995,19 @@ class TapMindAgentService : Service() {
                 flushQueue = true
             )
             try {
-                val savedEntity = NotesPdfGenerator.generateNotesAndPdfFromAudio(applicationContext, recorded)
+                val savedEntity = NotesPdfGenerator.generateNotesAndPdfFromAudio(
+                    context = applicationContext,
+                    recorded = recorded,
+                    onProgress = { progressText ->
+                        AgentRuntimeState.update {
+                            it.copy(
+                                isProcessingLecturePdf = true,
+                                liveStatusLine = progressText,
+                                activeActionBadge = "NOTES PDF 📄"
+                            )
+                        }
+                    }
+                )
                 chatRepository.saveLectureNote(savedEntity)
                 chatRepository.addNormalAiReplyMessage(
                     text = "📄 Short Notes PDF तैयार: ${savedEntity.title} (${savedEntity.subject})\n${savedEntity.spokenSummaryHindi}",
@@ -1971,6 +2041,7 @@ class TapMindAgentService : Service() {
                 }
                 voiceController.speakDevanagariAndWait("माफ़ कीजिए, नोट्स पीडीएफ बनाने में त्रुटि आई है।", flushQueue = true)
             } finally {
+                releaseLongTaskWakeLock()
                 syncActivationModeEngine()
             }
         }

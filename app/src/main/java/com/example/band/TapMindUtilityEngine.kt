@@ -80,6 +80,7 @@ sealed class LocalUtilityMatch {
     data object TriggerSos : LocalUtilityMatch()
     data object StartLectureRecording : LocalUtilityMatch()
     data object StopLectureRecording : LocalUtilityMatch()
+    data object SwitchToTaskMode : LocalUtilityMatch()
 }
 
 data class SosDispatchResult(
@@ -430,6 +431,11 @@ object TapMindUtilityEngine {
             return LocalUtilityMatch.TriggerSos
         }
 
+        // 1b. Switch to Task Mode (works both online & offline for voice & text!)
+        if (isSwitchToTaskModeCommand(rawText)) {
+            return LocalUtilityMatch.SwitchToTaskMode
+        }
+
         // 2. Lecture / Class Recorder voice commands
         if ((lower.contains("lecture") || lower.contains("class") || lower.contains("meeting") || lower.contains("notes") || lower.contains("नोट्स") || lower.contains("लेक्चर")) &&
             (lower.contains("stop") || lower.contains("band") || lower.contains("बंद") || lower.contains("रोक") || lower.contains("pdf banao") || lower.contains("पीडीएफ"))
@@ -536,6 +542,82 @@ object TapMindUtilityEngine {
         val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
             status == BatteryManager.BATTERY_STATUS_FULL
         return pct to charging
+    }
+
+    /**
+     * Pure-Kotlin detector for voice/text commands asking to switch from Normal Mode to Task Mode
+     * in English, Hinglish, or Devanagari Hindi (e.g. "switch to task mode", "task mode on karo",
+     * "task mode me jao", "टास्क मोड में स्विच करो"). Rejects informational questions or exit/off requests.
+     */
+    fun isSwitchToTaskModeCommand(rawText: String): Boolean {
+        val cleaned = rawText
+            .replace(Regex("[,!?.।;:\"'()]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .lowercase(Locale.ROOT)
+        if (cleaned.isBlank()) return false
+
+        val mentionsTaskMode = cleaned.contains("task mode") ||
+            cleaned.contains("taskmode") ||
+            cleaned.contains("टास्क मोड") ||
+            cleaned.contains("टास्कमोड")
+        if (!mentionsTaskMode) return false
+
+        // Reject requests trying to exit/disable Task Mode or switch to Normal Mode
+        val isExitOrOff = cleaned.contains("normal mode") ||
+            cleaned.contains("नॉर्मल मोड") ||
+            Regex("(?:^|\\s)(?:off|close|exit|stop|disable|band|बंद|हटाओ|बाहर)(?:\\s|$)").containsMatchIn(cleaned)
+        if (isExitOrOff) return false
+
+        // Exact standalone command ("task mode" / "taskmode" / "टास्क मोड")
+        if (cleaned == "task mode" || cleaned == "taskmode" || cleaned == "टास्क मोड" || cleaned == "टास्कमोड") {
+            return true
+        }
+
+        val hasExplicitSwitchVerb = cleaned.contains("switch") ||
+            cleaned.contains("स्विच") ||
+            cleaned.contains("go to") ||
+            cleaned.contains("open") ||
+            cleaned.contains("start") ||
+            cleaned.contains("enable") ||
+            cleaned.contains("activate") ||
+            cleaned.contains("turn on") ||
+            cleaned.contains("launch") ||
+            cleaned.contains("enter") ||
+            cleaned.contains("chalu") ||
+            cleaned.contains("चालू") ||
+            cleaned.contains("shuru") ||
+            cleaned.contains("शुरू") ||
+            cleaned.contains("kholo") ||
+            cleaned.contains("खोलो") ||
+            cleaned.contains("laga") ||
+            cleaned.contains("लगा") ||
+            cleaned.contains("karo") ||
+            cleaned.contains("करो") ||
+            cleaned.contains("kar do") ||
+            cleaned.contains("कर दो") ||
+            cleaned.contains("jao") ||
+            cleaned.contains("जाओ") ||
+            cleaned.contains("le chalo") ||
+            cleaned.contains("ले चलो") ||
+            cleaned.contains("badlo") ||
+            cleaned.contains("बदलो") ||
+            Regex("(?:^|\\s)(?:on|ऑन)(?:\\s|$)").containsMatchIn(cleaned)
+
+        // Reject purely informational questions like "what is task mode" or "task mode kya hota hai"
+        val isInfoQuestion = cleaned.contains("what is") ||
+            cleaned.contains("how does") ||
+            cleaned.contains("explain") ||
+            cleaned.contains("difference") ||
+            cleaned.contains("kya hota") ||
+            cleaned.contains("kya hai") ||
+            cleaned.contains("kaise kaam") ||
+            cleaned.contains("क्या होता") ||
+            cleaned.contains("क्या है") ||
+            cleaned.contains("कैसे काम")
+        if (isInfoQuestion && !hasExplicitSwitchVerb) return false
+
+        return hasExplicitSwitchVerb
     }
 
     /**

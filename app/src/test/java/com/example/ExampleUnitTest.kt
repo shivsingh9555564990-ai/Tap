@@ -1589,4 +1589,120 @@ class ExampleUnitTest {
         assertTrue(waUrl.startsWith("https://wa.me/919876543210?text="))
         assertTrue(waUrl.contains("maps.google.com"))
     }
+
+    @Test
+    fun switchToTaskModeCommand_matchesHindiHinglishEnglishAndRejectsQuestionsOrExit() {
+        val positives = listOf(
+            "switch to task mode",
+            "Switch to TaskMode",
+            "task mode on karo",
+            "task mode me jao",
+            "task mode mein switch karo",
+            "task mode chalu karo",
+            "open task mode",
+            "go to task mode",
+            "टास्क मोड में स्विच करो",
+            "टास्क मोड चालू करो",
+            "टास्क मोड",
+            "task mode"
+        )
+        for (phrase in positives) {
+            assertTrue("Expected positive match for: $phrase", com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand(phrase))
+        }
+
+        val negatives = listOf(
+            "what is task mode?",
+            "task mode kya hota hai",
+            "explain task mode",
+            "task mode off karo",
+            "task mode band karo",
+            "switch from task mode to normal mode",
+            "hello how are you",
+            "aaj ka mausam batao"
+        )
+        for (phrase in negatives) {
+            assertFalse("Expected negative match for: $phrase", com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand(phrase))
+        }
+    }
+
+    @Test
+    fun notesPdfGenerator_splitsLongTranscriptAndMergesSectionsWithoutLoss() {
+        val sentence = "Newton's second law states that force equals mass times acceleration in classical mechanics. "
+        val longTranscript = buildString {
+            repeat(300) { idx ->
+                append("Topic $idx: ")
+                append(sentence)
+                if (idx % 20 == 19) append("\n\n")
+            }
+        }
+
+        val chunks = com.example.notes.NotesPdfGenerator.splitTranscriptIntoChunks(longTranscript, maxChars = 4_000)
+        assertTrue("Long multi-hour transcript must split into multiple safe chunks", chunks.size >= 6)
+        assertTrue("Every chunk must stay within safe TPM budget", chunks.all { it.length <= 4_100 })
+        assertTrue(chunks.first().contains("Topic 0:"))
+        assertTrue(chunks.last().contains("Topic 299:"))
+
+        val part1 = com.example.notes.StructuredLectureNotes(
+            title = "Classical Mechanics Full Lecture",
+            subject = "Physics",
+            summary = "Part 1 covers Newton's laws of motion.",
+            sections = listOf(
+                com.example.notes.DynamicNoteSection("Laws of Motion", listOf("First law: inertia", "Second law: F = ma"))
+            )
+        )
+        val part2 = com.example.notes.StructuredLectureNotes(
+            title = "Smart Study Notes",
+            subject = "General",
+            summary = "Part 2 covers conservation of momentum and energy.",
+            sections = listOf(
+                com.example.notes.DynamicNoteSection("Laws of Motion", listOf("Third law: action-reaction")),
+                com.example.notes.DynamicNoteSection("Conservation Laws", listOf("Momentum is conserved in isolated systems"))
+            )
+        )
+
+        val merged = com.example.notes.NotesPdfGenerator.mergeChunkedStructuredNotes(listOf(part1, part2))
+        assertEquals("Classical Mechanics Full Lecture", merged.title)
+        assertEquals("Physics", merged.subject)
+        assertTrue(merged.summary.contains("Newton's laws"))
+        assertTrue(merged.summary.contains("conservation of momentum"))
+        assertEquals(2, merged.sections.size)
+        assertEquals(3, merged.sections[0].points.size)
+        assertEquals(1, merged.sections[1].points.size)
+
+        // Multi-hour duration formatting
+        assertEquals("05:12", com.example.notes.NotesPdfGenerator.formatDurationLabel(312))
+        assertEquals("02:15:09", com.example.notes.NotesPdfGenerator.formatDurationLabel(2 * 3600 + 15 * 60 + 9))
+    }
+
+    @Test
+    fun liveGoogleSearchEngine_parsesBingBackupAndCapsToolPayloadSize() {
+        val sampleBingXml = """
+            <rss><channel>
+              <item>
+                <title><![CDATA[India wins thriller match today]]></title>
+                <description><![CDATA[India chased 280 in the final over with 3 wickets remaining.]]></description>
+                <News:Source>Sports Desk</News:Source>
+                <pubDate>Tue, 15 Dec 2026 10:00:00 GMT</pubDate>
+                <link>https://example.com/cricket</link>
+              </item>
+            </channel></rss>
+        """.trimIndent()
+        val parsed = com.example.ai.TapMindLiveGoogleSearchEngine.parseBingNewsRssXml(sampleBingXml)
+        assertEquals(1, parsed.size)
+        assertEquals("India wins thriller match today", parsed[0].title)
+        assertEquals("Sports Desk", parsed[0].source)
+        assertTrue(parsed[0].snippet.contains("chased 280"))
+
+        val hugeResult = com.example.ai.LiveGoogleSearchResult(
+            query = "live cricket score",
+            summaryText = "X".repeat(8000),
+            sources = listOf("Source A", "Source B"),
+            succeeded = true,
+            groundedViaWeb = true
+        )
+        val payload = hugeResult.toToolPayloadText(maxChars = 2400)
+        assertTrue("Tool payload must remain compact for fast Groq synthesis", payload.length < 2700)
+        assertTrue(payload.contains("VERIFIED LIVE SOURCES:"))
+    }
 }
+

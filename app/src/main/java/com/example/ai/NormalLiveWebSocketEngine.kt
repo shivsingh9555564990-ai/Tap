@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -84,15 +85,15 @@ class NormalLiveWebSocketEngine(
             appendLine("2. Keep text clean without cluttered markdown symbols (*, **, #, backticks) so voice output sounds completely natural.")
             appendLine("3. MANDATORY LIVE WEB & GOOGLE SEARCH TOOL (`${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}`): You have a real-time live web search tool `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)` connected directly to Live Google News & Web! Whenever the user asks about today's live matches/cricket/sports scores, exam timetables/datesheets, live news, today's weather, current prices, recent events, or ANY real-time/external fact, ALWAYS call `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)` directly in this turn using a complete English query.")
             appendLine("4. LONG-TERM PERSONAL MEMORY TOOL (`save_memory(key, value)`): Whenever the user shares a lasting personal fact (name, exam/class, goal, city, school/college, preferences, or asks you to remember something), call `save_memory(key, value)` directly.")
-            appendLine("5. PHONE UTILITIES TOOL (`phone_utility(action, minutes, label, direction)`): Use `get_time_date_battery_band` for current clock time/date/phone battery/Bluetooth band status, `set_study_timer` / `cancel_study_timer` for timers & alarms, `stop_alarm` to stop a ringing alarm, `trigger_sos` for emergency SOS alerts, `switch_translator` (`HI_TO_EN`, `EN_TO_HI`, `OFF`), and `start_lecture_recording` / `stop_lecture_recording` for lecture notes recording. Only call `phone_utility` when the user actually wants that device utility.")
-            appendLine("6. PHONE & APP AUTOMATION TASKS (REDIRECT TO TASK MODE): You are Normal AI for free chat, questions, advice, study help, live web search, and phone utilities — you do NOT automate phone screens, open external apps, send WhatsApp/SMS messages, dial phone calls, or change device settings directly. Whenever the user asks to perform a real mobile/app/call/UI task, politely tell them in their language to switch to Task Mode (the Task tab).")
+            appendLine("5. PHONE UTILITIES TOOL (`phone_utility(action, minutes, label, direction)`): Use `get_time_date_battery_band` for current clock time/date/phone battery/Bluetooth band status, `set_study_timer` / `cancel_study_timer` for timers & alarms, `stop_alarm` to stop a ringing alarm, `trigger_sos` for emergency SOS alerts, `switch_translator` (`HI_TO_EN`, `EN_TO_HI`, `OFF`), `start_lecture_recording` / `stop_lecture_recording` for lecture notes recording, and `switch_to_task_mode` whenever the user asks to switch/go/open Task Mode. Only call `phone_utility` when the user actually wants that device utility.")
+            appendLine("6. PHONE & APP AUTOMATION TASKS (REDIRECT TO TASK MODE): You are Normal AI for free chat, questions, advice, study help, live web search, and phone utilities — you do NOT automate phone screens, open external apps, send WhatsApp/SMS messages, dial phone calls, or change device settings directly. Whenever the user explicitly asks to switch to Task Mode, call `phone_utility(action='switch_to_task_mode')`. If they ask to automate an external app without asking to switch, politely tell them in their language to say 'Switch to Task Mode'.")
             if (memoryContext.isNotBlank()) {
                 appendLine("\nSAVED LONG-TERM PERSONAL MEMORIES:")
                 appendLine(memoryContext)
             }
             if (recentHistory.isNotBlank()) {
                 appendLine("\nRECENT NORMAL AI CONVERSATION CONTEXT:")
-                appendLine(recentHistory.take(4000))
+                appendLine(recentHistory.take(3500))
             }
         }
     }
@@ -136,7 +137,7 @@ class NormalLiveWebSocketEngine(
                             .put("name", "phone_utility")
                             .put(
                                 "description",
-                                "Run phone/band utilities: get_time_date_battery_band, set_study_timer, cancel_study_timer, stop_alarm, trigger_sos, switch_translator, start_lecture_recording, stop_lecture_recording."
+                                "Run phone/band utilities: get_time_date_battery_band, set_study_timer, cancel_study_timer, stop_alarm, trigger_sos, switch_translator, start_lecture_recording, stop_lecture_recording, switch_to_task_mode."
                             )
                             .put(
                                 "parameters",
@@ -160,7 +161,8 @@ class NormalLiveWebSocketEngine(
                                                                 "trigger_sos",
                                                                 "switch_translator",
                                                                 "start_lecture_recording",
-                                                                "stop_lecture_recording"
+                                                                "stop_lecture_recording",
+                                                                "switch_to_task_mode"
                                                             )
                                                         )
                                                     )
@@ -240,7 +242,7 @@ class NormalLiveWebSocketEngine(
 
     /**
      * Sends a single non-streaming Groq `/chat/completions` request using the user's selected live model
-     * and returns the complete full response in one shot (with direct in-turn tool calling).
+     * and returns the complete full response in one shot (with timeout-proof in-turn live web search).
      */
     suspend fun sendTurnAndAwaitReply(
         userMessage: String,
@@ -285,7 +287,7 @@ class NormalLiveWebSocketEngine(
                     TranslatorDirection.OFF -> ""
                 }
             } else {
-                val memoryContext = runCatching { chatRepository.getFormattedPersonalMemories(30) }.getOrDefault("")
+                val memoryContext = runCatching { chatRepository.getFormattedPersonalMemories(24) }.getOrDefault("")
                 val recentHistory = runCatching { chatRepository.getRecentNormalConversationForAi(8) }.getOrDefault("")
                 buildSystemPrompt(memoryContext, recentHistory)
             }
@@ -296,6 +298,7 @@ class NormalLiveWebSocketEngine(
             var lastErr: Throwable? = null
             for (apiKey in orderedKeys) {
                 val t0 = System.currentTimeMillis()
+                var lastSuccessfulSearch: LiveGoogleSearchResult? = null
                 try {
                     val messages = JSONArray().apply {
                         if (systemPrompt.isNotBlank()) {
@@ -306,7 +309,7 @@ class NormalLiveWebSocketEngine(
 
                     var finalRawText = ""
                     var allowTools = toolsArray != null
-                    for (round in 0..4) {
+                    for (round in 0..3) {
                         val reqBody = JSONObject().apply {
                             put("model", modelId)
                             put("messages", messages)
@@ -348,14 +351,30 @@ class NormalLiveWebSocketEngine(
                                 continue
                             }
                             throw httpErr
+                        } catch (ioErr: IOException) {
+                            // If Round 2 (after live search already succeeded!) timed out on mobile network,
+                            // recover cleanly with a lean, tools-disabled single-shot synthesis call!
+                            val rescuedSearch = lastSuccessfulSearch
+                            if (rescuedSearch != null) {
+                                Log.w(TAG, "Post-search Groq synthesis timed out (${ioErr.message}); retrying compact synthesis")
+                                finalRawText = synthesizeCompactPostSearchFallback(
+                                    apiKey = apiKey,
+                                    modelId = modelId,
+                                    userQuestion = cleanInput,
+                                    searchResult = rescuedSearch
+                                )
+                                break
+                            }
+                            throw ioErr
                         }
 
                         val parsed = TapMindDirectAiFallback.parseGroqChatResponse(respJson)
 
-                        if (parsed.toolCalls.isNotEmpty() && round < 3) {
+                        if (parsed.toolCalls.isNotEmpty() && round < 2) {
                             if (parsed.rawAssistantMessage != null) {
                                 messages.put(parsed.rawAssistantMessage)
                             }
+                            var ranLiveWebSearchInRound = false
                             for (tc in parsed.toolCalls) {
                                 val callId = tc.optString("id").ifBlank { "normal_call_$round" }
                                 val fnObj = tc.optJSONObject("function")
@@ -369,15 +388,26 @@ class NormalLiveWebSocketEngine(
                                         callName == "google_search" -> {
                                         val query = argsObj.optString("query").trim().ifBlank { cleanInput }
                                         activeTurnUsedGoogleSearch = true
+                                        ranLiveWebSearchInRound = true
                                         onLiveSearchStatus?.invoke("🌐 Live Google Search: $query...")
                                         runCatching { onPartialText("🌐 Google Search कर रहा हूँ: \"$query\"...") }
-                                        val searchRes = TapMindLiveGoogleSearchEngine.searchLiveGoogle(query)
-                                        activeTurnSearchSucceeded = searchRes.succeeded && searchRes.groundedViaWeb
+                                        val searchRes = withTimeoutOrNull(9_500L) {
+                                            TapMindLiveGoogleSearchEngine.searchLiveGoogle(query)
+                                        } ?: LiveGoogleSearchResult(
+                                            query = query,
+                                            summaryText = "Live search timed out; answer clearly with available facts.",
+                                            succeeded = false,
+                                            groundedViaWeb = false
+                                        )
+                                        if (searchRes.succeeded && searchRes.groundedViaWeb) {
+                                            activeTurnSearchSucceeded = true
+                                            lastSuccessfulSearch = searchRes
+                                        }
                                         onLiveSearchStatus?.invoke("")
                                         JSONObject()
                                             .put("status", if (searchRes.succeeded) "ok" else "error")
                                             .put("query", query)
-                                            .put("results", searchRes.toToolPayloadText())
+                                            .put("results", searchRes.toToolPayloadText(maxChars = 2400))
                                             .toString()
                                     }
 
@@ -421,11 +451,25 @@ class NormalLiveWebSocketEngine(
                                         .put("content", toolResultJson)
                                 )
                             }
+                            // Once live web search completes, disable tools on the next round so Groq
+                            // immediately returns the final answer instead of looping extra searches!
+                            if (ranLiveWebSearchInRound) {
+                                allowTools = false
+                            }
                             continue
                         }
 
                         finalRawText = parsed.text
                         break
+                    }
+
+                    if (finalRawText.isBlank() && lastSuccessfulSearch != null) {
+                        finalRawText = synthesizeCompactPostSearchFallback(
+                            apiKey = apiKey,
+                            modelId = modelId,
+                            userQuestion = cleanInput,
+                            searchResult = lastSuccessfulSearch
+                        )
                     }
 
                     if (finalRawText.isBlank()) {
@@ -454,6 +498,11 @@ class NormalLiveWebSocketEngine(
                     onLiveSearchStatus?.invoke("")
                     lastErr = t
                     Log.w(TAG, "Normal Mode Groq ($modelId) turn failed: ${t.message}")
+                    val rescued = lastSuccessfulSearch
+                    if (rescued != null && apiKey == orderedKeys.last()) {
+                        val fallbackText = formatDirectSearchFallbackReply(rescued)
+                        return@withContext finalizeSingleShotReply(fallbackText, modelId)
+                    }
                 }
             }
 
@@ -461,6 +510,60 @@ class NormalLiveWebSocketEngine(
                 "Groq ($modelId) error: ${lastErr?.message ?: "Connection failed"}",
                 lastErr
             )
+        }
+    }
+
+    private fun synthesizeCompactPostSearchFallback(
+        apiKey: String,
+        modelId: String,
+        userQuestion: String,
+        searchResult: LiveGoogleSearchResult
+    ): String {
+        val compactPrompt = """
+You are TapMind AI. Answer the user's question clearly and directly in clean Devanagari Hindi (or English matching the user) using ONLY the live web search results below. No markdown symbols (*, **, #, backticks).
+        """.trimIndent()
+        val compactMessages = JSONArray()
+            .put(JSONObject().put("role", "system").put("content", compactPrompt))
+            .put(
+                JSONObject()
+                    .put("role", "user")
+                    .put(
+                        "content",
+                        "USER QUESTION: $userQuestion\n\n${searchResult.toToolPayloadText(maxChars = 1900)}"
+                    )
+            )
+        val reqBody = JSONObject()
+            .put("model", modelId)
+            .put("messages", compactMessages)
+            .put("temperature", 0.3)
+            .put("stream", false)
+
+        return runCatching {
+            val resp = TapMindDirectAiFallback.executeGroqChatCompletion(
+                client = TapMindDirectAiFallback.restHttpClient,
+                apiKey = apiKey,
+                requestBodyJson = reqBody.toString()
+            )
+            TapMindDirectAiFallback.parseGroqChatResponse(resp).text.trim()
+        }.getOrDefault("").ifBlank {
+            formatDirectSearchFallbackReply(searchResult)
+        }
+    }
+
+    private fun formatDirectSearchFallbackReply(searchResult: LiveGoogleSearchResult): String {
+        val cleanLines = searchResult.summaryText
+            .lines()
+            .filter { line ->
+                val t = line.trim()
+                t.isNotBlank() &&
+                    !t.startsWith("LIVE FETCHED WEB", ignoreCase = true) &&
+                    !t.startsWith("REAL LIVE INTERNET DATE", ignoreCase = true)
+            }
+            .take(8)
+        return if (cleanLines.isNotEmpty()) {
+            "🌐 लाइव सर्च के मुख्य परिणाम:\n" + cleanLines.joinToString("\n")
+        } else {
+            searchResult.summaryText
         }
     }
 

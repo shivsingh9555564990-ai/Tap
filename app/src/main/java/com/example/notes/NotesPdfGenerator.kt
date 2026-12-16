@@ -8,10 +8,13 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
+import android.util.Log
 import androidx.core.content.FileProvider
 import com.example.ai.TapMindDirectAiFallback
 import com.example.data.LectureNoteEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -87,15 +90,19 @@ data class GeneratedNotesPdfResult(
  * audio (MP3/M4A/WAV) using 100% Groq API (Groq Whisper transcription + user's selected Groq chat model).
  */
 object NotesPdfGenerator {
+    private const val TAG = "NotesPdfGenerator"
+    internal const val DEFAULT_TRANSCRIPT_CHUNK_MAX_CHARS = 9_500
 
     suspend fun generateNotesAndPdfFromAudio(
         context: Context,
-        recorded: RecordedLectureAudio
+        recorded: RecordedLectureAudio,
+        onProgress: ((String) -> Unit)? = null
     ): LectureNoteEntity = withContext(Dispatchers.IO) {
         val generated = generateNotesPdfFromAudio(
             context = context,
             audioFile = recorded.audioFile,
-            durationSeconds = recorded.durationSeconds
+            durationSeconds = recorded.durationSeconds,
+            onProgress = onProgress
         )
         LectureNoteEntity(
             title = generated.notes.title,
@@ -112,9 +119,16 @@ object NotesPdfGenerator {
     suspend fun generateNotesPdfFromAudio(
         context: Context,
         audioFile: File,
-        durationSeconds: Int
+        durationSeconds: Int,
+        onProgress: ((String) -> Unit)? = null
     ): GeneratedNotesPdfResult = withContext(Dispatchers.IO) {
-        val (notes, modelUsed) = analyzeAudioIntoStructuredNotes(audioFile, durationSeconds)
+        val (notes, modelUsed) = analyzeAudioIntoStructuredNotes(
+            context = context,
+            audioFile = audioFile,
+            durationSeconds = durationSeconds,
+            onProgress = onProgress
+        )
+        onProgress?.invoke("📄 Multi-page Notes PDF तैयार हो रही है...")
         val pdfFile = createStyledPdfFile(context, notes, durationSeconds)
         GeneratedNotesPdfResult(
             notes = notes,
@@ -161,24 +175,155 @@ object NotesPdfGenerator {
 
     suspend fun analyzeAudioIntoStructuredNotes(
         audioFile: File,
-        durationSeconds: Int
+        durationSeconds: Int,
+        context: Context? = null,
+        onProgress: ((String) -> Unit)? = null
     ): Pair<StructuredLectureNotes, String> = withContext(Dispatchers.IO) {
-        val audioBytes = audioFile.readBytes()
-        require(audioBytes.isNotEmpty()) { "Audio recording is empty." }
+        require(audioFile.exists() && audioFile.length() > 0L) { "Audio recording is empty." }
 
-        val mimeType = when (audioFile.extension.lowercase()) {
-            "mp3" -> "audio/mp3"
-            "wav" -> "audio/wav"
-            "ogg" -> "audio/ogg"
-            "3gp" -> "audio/3gpp"
-            "amr" -> "audio/amr"
-            "aac" -> "audio/aac"
-            else -> "audio/mp4"
+        if (!TapMindDirectAiFallback.hasUserDirectApiKey()) {
+            throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
         }
 
-        val prompt = """
+        val tempDir = File(context?.cacheDir ?: audioFile.parentFile ?: File("/tmp"), "tapmind_audio_chunks")
+        onProgress?.invoke("🎧 लंबी ऑडियो रिकॉर्डिंग तैयार हो रही है...")
+        val splitResult = AudioChunkSplitter.splitAudioFileForWhisper(audioFile, tempDir)
+
+        val fullTranscript = try {
+            val totalParts = splitResult.chunkFiles.size
+            val transcriptParts = mutableListOf<String>()
+            splitResult.chunkFiles.forEachIndexed { idx, chunkFile ->
+                val partNo = idx + 1
+                if (totalParts > 1) {
+                    onProgress?.invoke("🎙️ ऑडियो ट्रांसक्राइब हो रहा है (Part $partNo/$totalParts)...")
+                } else {
+                    onProgress?.invoke("🎙️ ऑडियो ट्रांसक्राइब हो रहा है...")
+                }
+                val (partText, _) = try {
+                    TapMindDirectAiFallback.transcribeAudioFileWithUserKey(
+                        audioFile = chunkFile,
+                        mimeType = splitResult.mimeType
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    if (totalParts == 1) throw t
+                    Log.w(TAG, "Audio chunk $partNo/$totalParts transcription warning: ${t.message}")
+                    "" to "Groq Whisper"
+                }
+                if (partText.isNotBlank()) {
+                    transcriptParts.add(partText.trim())
+                }
+                if (totalParts > 1 && partNo < totalParts) {
+                    delay(250L)
+                }
+            }
+            transcriptParts.joinToString("\n\n").trim()
+        } finally {
+            splitResult.cleanupTemporaryChunks()
+        }
+
+        if (fullTranscript.isBlank()) {
+            throw IllegalStateException("ऑडियो में स्पष्ट आवाज़ नहीं मिल सकी। कृपया माइक के पास बोलकर पुनः रिकॉर्ड करें।")
+        }
+
+        val basePrompt = buildNotesSystemPrompt(durationSeconds)
+        val transcriptChunks = splitTranscriptIntoChunks(fullTranscript, DEFAULT_TRANSCRIPT_CHUNK_MAX_CHARS)
+        val totalSections = transcriptChunks.size
+        val partNotesList = mutableListOf<StructuredLectureNotes>()
+        var lastUsedModel = "Groq Whisper + Notes AI"
+
+        transcriptChunks.forEachIndexed { idx, chunkText ->
+            val partNo = idx + 1
+            if (totalSections > 1) {
+                onProgress?.invoke("📝 स्मार्ट नोट्स बन रहे हैं (Section $partNo/$totalSections)...")
+            } else {
+                onProgress?.invoke("📝 AI स्मार्ट नोट्स बना रहा है...")
+            }
+
+            val (chunkNotes, modelLabel) = synthesizeTranscriptSegmentWithAutoSplit(
+                basePrompt = basePrompt,
+                segmentText = chunkText,
+                partIndex = partNo,
+                totalParts = totalSections
+            )
+            partNotesList.add(chunkNotes)
+            if (modelLabel.isNotBlank()) {
+                lastUsedModel = modelLabel
+            }
+            if (totalSections > 1 && partNo < totalSections) {
+                delay(450L)
+            }
+        }
+
+        val mergedNotes = if (partNotesList.size == 1) {
+            partNotesList.first()
+        } else {
+            mergeChunkedStructuredNotes(partNotesList)
+        }
+        return@withContext mergedNotes to lastUsedModel
+    }
+
+    private suspend fun synthesizeTranscriptSegmentWithAutoSplit(
+        basePrompt: String,
+        segmentText: String,
+        partIndex: Int,
+        totalParts: Int,
+        depth: Int = 0
+    ): Pair<StructuredLectureNotes, String> {
+        val partHeader = if (totalParts > 1) {
+            "LECTURE PART $partIndex OF $totalParts — VERBATIM TRANSCRIPT:\n\n"
+        } else {
+            "FULL VERBATIM AUDIO TRANSCRIPT:\n\n"
+        }
+        val userContent = "${partHeader}$segmentText\n\nReturn ONLY the valid JSON object with complete, high-value notes for this transcript."
+
+        return try {
+            val (rawText, modelUsed) = TapMindDirectAiFallback.synthesizeNotesChunkWithUserKey(
+                systemPrompt = basePrompt,
+                userContent = userContent
+            )
+            parseStructuredNotesJson(rawText) to modelUsed
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (httpErr: TapMindDirectAiFallback.GroqHttpException) {
+            // If a Groq model has a strict TPM/request-size cap (HTTP 413 or 400 context length),
+            // automatically bisect this segment and synthesize both halves cleanly!
+            val isTooLarge = httpErr.statusCode == 413 ||
+                httpErr.rawBody.contains("context_length", ignoreCase = true) ||
+                httpErr.rawBody.contains("Request too large", ignoreCase = true) ||
+                httpErr.rawBody.contains("tokens per minute", ignoreCase = true)
+            if (isTooLarge && depth < 3 && segmentText.length > 1_800) {
+                val subChunks = splitTranscriptIntoChunks(segmentText, (segmentText.length / 2).coerceAtLeast(1_500))
+                if (subChunks.size > 1) {
+                    val subNotes = mutableListOf<StructuredLectureNotes>()
+                    var subModel = ""
+                    for (sub in subChunks) {
+                        val (n, m) = synthesizeTranscriptSegmentWithAutoSplit(
+                            basePrompt = basePrompt,
+                            segmentText = sub,
+                            partIndex = partIndex,
+                            totalParts = totalParts,
+                            depth = depth + 1
+                        )
+                        subNotes.add(n)
+                        if (m.isNotBlank()) subModel = m
+                        delay(350L)
+                    }
+                    return mergeChunkedStructuredNotes(subNotes) to subModel
+                }
+            }
+            Log.w(TAG, "Chunk $partIndex/$totalParts synthesis failed (${httpErr.message}); using direct transcript fallback")
+            buildTranscriptFallbackNotes(segmentText, partIndex, totalParts) to "Groq Whisper (Direct Notes)"
+        } catch (t: Throwable) {
+            Log.w(TAG, "Chunk $partIndex/$totalParts synthesis failed (${t.message}); using direct transcript fallback")
+            buildTranscriptFallbackNotes(segmentText, partIndex, totalParts) to "Groq Whisper (Direct Notes)"
+        }
+    }
+
+    private fun buildNotesSystemPrompt(durationSeconds: Int): String = """
 You are an expert, deeply intelligent academic and personal note-maker.
-Listen carefully to the ENTIRE audio recording (duration: ${durationSeconds}s) and craft complete, clear, well-organized, high-value notes.
+Analyze the lecture transcript (total recording duration: ${formatDurationLabel(durationSeconds)}) and craft complete, clear, well-organized, high-value notes.
 
 CRITICAL QUALITY RULES (ZERO ARTIFICIAL LIMITS!):
 1. DO NOT OVER-COMPRESS OR STRIP IMPORTANT INFORMATION:
@@ -195,7 +340,7 @@ CRITICAL QUALITY RULES (ZERO ARTIFICIAL LIMITS!):
 {
   "title": "Clear, descriptive title matching the actual lecture/recording",
   "subject": "Detected subject or topic category",
-  "summary": "Clear overview of what the recording covers (as long as needed, no arbitrary sentence cap)",
+  "summary": "Clear overview of what this part/recording covers",
   "sections": [
     {
       "heading": "Dynamic AI-chosen section heading #1",
@@ -206,18 +351,149 @@ CRITICAL QUALITY RULES (ZERO ARTIFICIAL LIMITS!):
     }
   ]
 }
-        """.trimIndent()
+    """.trimIndent()
 
-        if (!TapMindDirectAiFallback.hasUserDirectApiKey()) {
-            throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
+    /**
+     * Pure-Kotlin sentence/paragraph boundary splitter so multi-hour lecture transcripts never
+     * overflow Groq TPM or context limits.
+     */
+    internal fun splitTranscriptIntoChunks(
+        transcript: String,
+        maxChars: Int = DEFAULT_TRANSCRIPT_CHUNK_MAX_CHARS
+    ): List<String> {
+        val cleaned = transcript.trim()
+        if (cleaned.isEmpty()) return emptyList()
+        val safeMax = maxChars.coerceAtLeast(800)
+        if (cleaned.length <= safeMax) return listOf(cleaned)
+
+        val chunks = mutableListOf<String>()
+        var cursor = 0
+        val totalLen = cleaned.length
+        while (cursor < totalLen) {
+            val remaining = totalLen - cursor
+            if (remaining <= safeMax) {
+                val tail = cleaned.substring(cursor).trim()
+                if (tail.isNotEmpty()) chunks.add(tail)
+                break
+            }
+            val windowEnd = (cursor + safeMax).coerceAtMost(totalLen)
+            val minBreak = cursor + (safeMax * 6 / 10)
+            var breakIdx = -1
+
+            // Prefer paragraph break, then sentence punctuation (. ! ? । \n), then whitespace
+            val paraIdx = cleaned.lastIndexOf("\n\n", windowEnd)
+            if (paraIdx >= minBreak) {
+                breakIdx = paraIdx + 2
+            } else {
+                for (i in windowEnd downTo minBreak) {
+                    val ch = cleaned[i - 1]
+                    if (ch == '\n' || ch == '.' || ch == '!' || ch == '?' || ch == '।') {
+                        breakIdx = i
+                        break
+                    }
+                }
+                if (breakIdx < 0) {
+                    val spaceIdx = cleaned.lastIndexOf(' ', windowEnd)
+                    breakIdx = if (spaceIdx >= minBreak) spaceIdx + 1 else windowEnd
+                }
+            }
+
+            val piece = cleaned.substring(cursor, breakIdx).trim()
+            if (piece.isNotEmpty()) chunks.add(piece)
+            cursor = breakIdx
+            while (cursor < totalLen && cleaned[cursor].isWhitespace()) cursor++
+        }
+        return chunks
+    }
+
+    /**
+     * Pure-Kotlin map-reduce merger that combines multiple chronological chunk notes into one
+     * unified, coherent [StructuredLectureNotes] document without losing any sections or points.
+     */
+    internal fun mergeChunkedStructuredNotes(parts: List<StructuredLectureNotes>): StructuredLectureNotes {
+        if (parts.isEmpty()) {
+            return StructuredLectureNotes(
+                title = "Smart Study Notes",
+                subject = "General",
+                summary = ""
+            )
+        }
+        if (parts.size == 1) return parts.first()
+
+        val title = parts.firstOrNull {
+            it.title.isNotBlank() && !it.title.equals("Smart Study Notes", ignoreCase = true)
+        }?.title ?: parts.first().title.ifBlank { "Smart Study Notes" }
+
+        val subject = parts.firstOrNull {
+            it.subject.isNotBlank() &&
+                !it.subject.equals("General", ignoreCase = true) &&
+                !it.subject.equals("Audio Notes", ignoreCase = true)
+        }?.subject ?: parts.first().subject.ifBlank { "General" }
+
+        val summary = parts.mapNotNull { it.summary.trim().takeIf { s -> s.isNotBlank() } }
+            .distinct()
+            .take(4)
+            .joinToString(" ")
+
+        val mergedSections = mutableListOf<DynamicNoteSection>()
+        for (part in parts) {
+            for (sec in part.resolvedSections()) {
+                val cleanPoints = sec.points.map { it.trim() }.filter { it.isNotBlank() }
+                if (sec.heading.isBlank() && cleanPoints.isEmpty()) continue
+                val existingIdx = if (sec.heading.isNotBlank()) {
+                    mergedSections.indexOfFirst { it.heading.equals(sec.heading, ignoreCase = true) }
+                } else {
+                    -1
+                }
+                if (existingIdx >= 0) {
+                    val existing = mergedSections[existingIdx]
+                    mergedSections[existingIdx] = existing.copy(
+                        points = (existing.points + cleanPoints).distinct()
+                    )
+                } else {
+                    mergedSections.add(DynamicNoteSection(heading = sec.heading, points = cleanPoints))
+                }
+            }
         }
 
-        val (rawText, usedModel) = TapMindDirectAiFallback.analyzeAudioWithUserKey(
-            audioBytes = audioBytes,
-            mimeType = mimeType,
-            prompt = prompt
+        return StructuredLectureNotes(
+            title = title,
+            subject = subject,
+            summary = summary,
+            sections = mergedSections
         )
-        return@withContext parseStructuredNotesJson(rawText) to usedModel
+    }
+
+    internal fun buildTranscriptFallbackNotes(
+        transcript: String,
+        partIndex: Int,
+        totalParts: Int
+    ): StructuredLectureNotes {
+        val rawSentences = transcript
+            .replace("\r\n", "\n")
+            .split(Regex("(?<=[.!?।])\\s+|\\n+"))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        val points = if (rawSentences.isNotEmpty()) rawSentences else listOf(transcript.trim())
+        val heading = if (totalParts > 1) "Lecture Notes (Part $partIndex)" else "Recorded Lecture Notes"
+        return StructuredLectureNotes(
+            title = "Smart Study Notes",
+            subject = "Lecture Recording",
+            summary = points.take(2).joinToString(" ").take(320),
+            sections = listOf(DynamicNoteSection(heading = heading, points = points))
+        )
+    }
+
+    internal fun formatDurationLabel(durationSeconds: Int): String {
+        val safeSec = durationSeconds.coerceAtLeast(0)
+        val hours = safeSec / 3600
+        val mins = (safeSec % 3600) / 60
+        val secs = safeSec % 60
+        return if (hours > 0) {
+            String.format(Locale.US, "%02d:%02d:%02d", hours, mins, secs)
+        } else {
+            String.format(Locale.US, "%02d:%02d", mins, secs)
+        }
     }
 
     internal fun parseStructuredNotesJson(raw: String): StructuredLectureNotes {
@@ -380,7 +656,7 @@ CRITICAL QUALITY RULES (ZERO ARTIFICIAL LIMITS!):
         var y = 0f
 
         val dateLabel = SimpleDateFormat("dd MMM yyyy • hh:mm a", Locale.getDefault()).format(Date())
-        val durFormatted = String.format(Locale.US, "%02d:%02d", durationSeconds / 60, durationSeconds % 60)
+        val durFormatted = formatDurationLabel(durationSeconds)
 
         fun drawFooter(c: Canvas, pageNum: Int) {
             c.drawText(

@@ -5,8 +5,10 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -20,9 +22,11 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -50,20 +54,22 @@ object TapMindDirectAiFallback {
         OkHttpClient.Builder()
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(28, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(50, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
 
-    private val pdfRestHttpClient: OkHttpClient by lazy {
+    internal val pdfRestHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .connectionPool(ConnectionPool(3, 5, TimeUnit.MINUTES))
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
-            .writeTimeout(45, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(180, TimeUnit.SECONDS)
+            .writeTimeout(120, TimeUnit.SECONDS)
+            .callTimeout(240, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -429,11 +435,19 @@ object TapMindDirectAiFallback {
                                 fnName == "google_search"
                             ) {
                                 val query = argsObj.optString("query").trim().ifBlank { userPrompt }
-                                val searchRes = TapMindLiveGoogleSearchEngine.searchLiveGoogle(query)
+                                val searchRes = withTimeoutOrNull(9_500L) {
+                                    TapMindLiveGoogleSearchEngine.searchLiveGoogle(query)
+                                } ?: LiveGoogleSearchResult(
+                                    query = query,
+                                    summaryText = "Live search timed out; answer clearly with available facts.",
+                                    succeeded = false,
+                                    groundedViaWeb = false
+                                )
+                                allowTools = false
                                 JSONObject()
                                     .put("status", if (searchRes.succeeded) "ok" else "error")
                                     .put("query", query)
-                                    .put("results", searchRes.toToolPayloadText())
+                                    .put("results", searchRes.toToolPayloadText(maxChars = 2400))
                                     .toString()
                             } else {
                                 JSONObject().put("status", "unsupported_tool").toString()
@@ -498,12 +512,12 @@ object TapMindDirectAiFallback {
         }
     }
 
-    private fun transcribeAudioWithGroqWhisper(
+    private fun transcribeAudioFileWithGroqWhisper(
         apiKey: String,
-        audioBytes: ByteArray,
+        audioFile: File,
         mimeType: String
     ): String {
-        val ext = extensionForAudioMime(mimeType)
+        val ext = audioFile.extension.lowercase().ifBlank { extensionForAudioMime(mimeType) }
         val audioMediaType = mimeType.ifBlank { "audio/mp4" }.toMediaType()
         val whisperModels = fetchLiveWhisperModelsSync(apiKey)
         if (whisperModels.isEmpty()) {
@@ -512,12 +526,13 @@ object TapMindDirectAiFallback {
         var lastErr: Throwable? = null
         for (whisperModel in whisperModels) {
             try {
+                // Stream directly from disk via File.asRequestBody — zero OOM even for huge recordings!
                 val multipart = MultipartBody.Builder()
                     .setType(MultipartBody.FORM)
                     .addFormDataPart(
                         "file",
-                        "lecture_recording.$ext",
-                        audioBytes.toRequestBody(audioMediaType)
+                        "lecture_chunk.$ext",
+                        audioFile.asRequestBody(audioMediaType)
                     )
                     .addFormDataPart("model", whisperModel)
                     .addFormDataPart("response_format", "text")
@@ -540,15 +555,12 @@ object TapMindDirectAiFallback {
                             message = "Whisper HTTP ${resp.code}: ${errMsg.ifBlank { rawBody.take(180) }}"
                         )
                     }
-                    if (rawBody.isNotBlank()) {
-                        return rawBody
-                    }
-                    throw IOException("Empty transcript returned by $whisperModel")
+                    return rawBody
                 }
             } catch (t: Throwable) {
                 lastErr = t
                 Log.w(TAG, "Groq Whisper ($whisperModel) failed: ${t.message}")
-                if (t is GroqHttpException && (t.statusCode == 401 || t.statusCode == 403)) {
+                if (t is GroqHttpException && (t.statusCode == 401 || t.statusCode == 403 || t.statusCode == 413)) {
                     throw t
                 }
             }
@@ -557,70 +569,158 @@ object TapMindDirectAiFallback {
     }
 
     /**
-     * Analyzes a recorded lecture audio for Smart Notes PDF 100% via Groq:
-     * 1) Live-fetched Groq Whisper model transcribes the full recording.
-     * 2) The user's selected live Groq chat model transforms the verbatim transcript into
-     *    unconstrained, deeply organized Study Notes JSON!
+     * Transcribes a single audio chunk file directly from disk (zero RAM buffering) via Groq Whisper,
+     * with automatic multi-key failover and rate-limit (HTTP 429) exponential backoff.
+     */
+    suspend fun transcribeAudioFileWithUserKey(
+        audioFile: File,
+        mimeType: String
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        val groqKeys = AiProviderConfigStore.current().groqProfile.orderedKeysForFailover()
+        if (groqKeys.isEmpty()) {
+            throw IllegalStateException(missingSetupGuidanceHindi())
+        }
+
+        var lastErr: Throwable? = null
+        for (attempt in 0..2) {
+            for (key in groqKeys) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    val transcript = transcribeAudioFileWithGroqWhisper(
+                        apiKey = key,
+                        audioFile = audioFile,
+                        mimeType = mimeType
+                    )
+                    return@withContext transcript to "Groq Whisper"
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (httpErr: GroqHttpException) {
+                    lastErr = httpErr
+                    if (httpErr.statusCode == 429) {
+                        val waitMs = (2_000L * (attempt + 1)).coerceAtMost(8_000L)
+                        Log.w(TAG, "Groq Whisper 429 rate-limit; backing off ${waitMs}ms")
+                        delay(waitMs)
+                    } else if (httpErr.statusCode == 413) {
+                        throw httpErr
+                    }
+                } catch (t: Throwable) {
+                    lastErr = t
+                    Log.w(TAG, "Groq Whisper chunk error (attempt ${attempt + 1}): ${t.message}")
+                }
+            }
+            if (attempt < 2) delay(1_200L * (attempt + 1))
+        }
+        throw lastErr ?: IOException("Groq Whisper transcription failed")
+    }
+
+    /**
+     * Synthesizes a structured study-notes JSON chunk via the user's selected Groq chat model,
+     * with automatic 404 live-model recovery, HTTP 429 TPM/RPM backoff, and multi-key failover.
+     */
+    suspend fun synthesizeNotesChunkWithUserKey(
+        systemPrompt: String,
+        userContent: String
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        val groqKeys = AiProviderConfigStore.current().groqProfile.orderedKeysForFailover()
+        if (groqKeys.isEmpty()) {
+            throw IllegalStateException(missingSetupGuidanceHindi())
+        }
+
+        var selectedChatModel = resolveActiveGroqModelOrFetchLive()
+        var recoveredUnavailableModel = false
+        var lastErr: Throwable? = null
+
+        for (attempt in 0..2) {
+            for (key in groqKeys) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    val synthesisMessages = JSONArray()
+                        .put(JSONObject().put("role", "system").put("content", systemPrompt))
+                        .put(JSONObject().put("role", "user").put("content", userContent))
+
+                    val bodyObj = JSONObject()
+                        .put("model", selectedChatModel)
+                        .put("messages", synthesisMessages)
+                        .put("temperature", 0.25)
+                        .put("stream", false)
+
+                    val respJson = try {
+                        executeGroqChatCompletion(
+                            client = pdfRestHttpClient,
+                            apiKey = key,
+                            requestBodyJson = bodyObj.toString()
+                        )
+                    } catch (httpErr: GroqHttpException) {
+                        if (isModelUnavailableError(httpErr) && !recoveredUnavailableModel) {
+                            val replacement = recoverLiveModelAfterModelNotFound(key, selectedChatModel)
+                            if (!replacement.isNullOrBlank()) {
+                                selectedChatModel = replacement
+                                recoveredUnavailableModel = true
+                                val retryBody = JSONObject()
+                                    .put("model", selectedChatModel)
+                                    .put("messages", synthesisMessages)
+                                    .put("temperature", 0.25)
+                                    .put("stream", false)
+                                executeGroqChatCompletion(
+                                    client = pdfRestHttpClient,
+                                    apiKey = key,
+                                    requestBodyJson = retryBody.toString()
+                                )
+                            } else {
+                                throw httpErr
+                            }
+                        } else {
+                            throw httpErr
+                        }
+                    }
+
+                    val parsed = parseGroqChatResponse(respJson)
+                    if (parsed.text.isNotBlank()) {
+                        return@withContext parsed.text to "Groq Whisper + ${AiProviderConfig.shortModelDisplayName(selectedChatModel)}"
+                    }
+                    throw IOException("Empty Notes PDF response from Groq ($selectedChatModel)")
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (httpErr: GroqHttpException) {
+                    lastErr = httpErr
+                    Log.w(TAG, "Groq Notes synthesis HTTP ${httpErr.statusCode} ($selectedChatModel): ${httpErr.message}")
+                    if (httpErr.statusCode == 429) {
+                        val waitMs = (3_000L * (attempt + 1)).coerceAtMost(10_000L)
+                        delay(waitMs)
+                    } else if (httpErr.statusCode == 413) {
+                        // Signal caller immediately so it can subdivide this transcript chunk smaller!
+                        throw httpErr
+                    }
+                } catch (t: Throwable) {
+                    lastErr = t
+                    Log.w(TAG, "Groq Notes synthesis warning ($selectedChatModel): ${t.message}")
+                }
+            }
+            if (attempt < 2) delay(1_500L * (attempt + 1))
+        }
+        throw lastErr ?: IOException("Notes synthesis failed on Groq ($selectedChatModel)")
+    }
+
+    /**
+     * Backward-compatible in-memory audio helper (writes to a temporary file and delegates to
+     * the streaming Whisper + Notes pipeline).
      */
     suspend fun analyzeAudioWithUserKey(
         audioBytes: ByteArray,
         mimeType: String,
         prompt: String
     ): Pair<String, String> = withContext(Dispatchers.IO) {
-        val groqKeys = AiProviderConfigStore.current().groqProfile.orderedKeysForFailover()
-        if (groqKeys.isEmpty()) {
-            throw IllegalStateException(missingSetupGuidanceHindi())
+        val ext = extensionForAudioMime(mimeType)
+        val tmpFile = File.createTempFile("tapmind_audio_", ".$ext")
+        try {
+            tmpFile.writeBytes(audioBytes)
+            val (transcript, _) = transcribeAudioFileWithUserKey(tmpFile, mimeType)
+            synthesizeNotesChunkWithUserKey(
+                systemPrompt = prompt,
+                userContent = "FULL VERBATIM AUDIO TRANSCRIPT:\n\n$transcript\n\nReturn ONLY the valid JSON object with complete, high-value notes."
+            )
+        } finally {
+            runCatching { tmpFile.delete() }
         }
-        val selectedChatModel = resolveActiveGroqModelOrFetchLive()
-
-        var lastErr: Throwable? = null
-        for (key in groqKeys) {
-            currentCoroutineContext().ensureActive()
-            try {
-                // Step 1: Fast Groq Whisper verbatim transcription
-                val transcript = transcribeAudioWithGroqWhisper(
-                    apiKey = key,
-                    audioBytes = audioBytes,
-                    mimeType = mimeType
-                )
-
-                // Step 2: Synthesize complete structured study notes using the user's selected Groq model
-                val synthesisMessages = JSONArray()
-                    .put(JSONObject().put("role", "system").put("content", prompt))
-                    .put(
-                        JSONObject()
-                            .put("role", "user")
-                            .put(
-                                "content",
-                                "FULL VERBATIM AUDIO TRANSCRIPT:\n\n$transcript\n\nReturn ONLY the valid JSON object with complete, high-value notes."
-                            )
-                    )
-
-                val bodyObj = JSONObject()
-                    .put("model", selectedChatModel)
-                    .put("messages", synthesisMessages)
-                    .put("temperature", 0.25)
-                    .put("stream", false)
-
-                val respJson = executeGroqChatCompletion(
-                    client = pdfRestHttpClient,
-                    apiKey = key,
-                    requestBodyJson = bodyObj.toString()
-                )
-                val parsed = parseGroqChatResponse(respJson)
-                if (parsed.text.isNotBlank()) {
-                    return@withContext parsed.text to "Groq Whisper + ${AiProviderConfig.shortModelDisplayName(selectedChatModel)}"
-                }
-                throw IOException("Empty Notes PDF response from Groq ($selectedChatModel)")
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                lastErr = t
-                Log.w(TAG, "Groq Notes PDF pipeline failed ($selectedChatModel): ${t.message}")
-            }
-        }
-        throw IllegalStateException(
-            "Notes PDF analysis failed on Groq ($selectedChatModel): ${lastErr?.message ?: "Check Groq API key"}"
-        )
     }
 }

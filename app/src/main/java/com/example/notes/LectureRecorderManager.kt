@@ -94,23 +94,23 @@ class LectureRecorderManager(
             }
             add(
                 RecordingProfile(
-                    label = "Phone MIC 44.1kHz AAC",
-                    audioSource = MediaRecorder.AudioSource.MIC,
-                    outputFormat = MediaRecorder.OutputFormat.MPEG_4,
-                    audioEncoder = MediaRecorder.AudioEncoder.AAC,
-                    sampleRate = 44_100,
-                    bitRate = 64_000,
-                    fileExt = "m4a"
-                )
-            )
-            add(
-                RecordingProfile(
-                    label = "Phone MIC 16kHz AAC",
+                    label = "Phone MIC 16kHz AAC (Compact Speech)",
                     audioSource = MediaRecorder.AudioSource.MIC,
                     outputFormat = MediaRecorder.OutputFormat.MPEG_4,
                     audioEncoder = MediaRecorder.AudioEncoder.AAC,
                     sampleRate = 16_000,
                     bitRate = 24_000,
+                    fileExt = "m4a"
+                )
+            )
+            add(
+                RecordingProfile(
+                    label = "Phone MIC 44.1kHz AAC",
+                    audioSource = MediaRecorder.AudioSource.MIC,
+                    outputFormat = MediaRecorder.OutputFormat.MPEG_4,
+                    audioEncoder = MediaRecorder.AudioEncoder.AAC,
+                    sampleRate = 44_100,
+                    bitRate = 48_000,
                     fileExt = "m4a"
                 )
             )

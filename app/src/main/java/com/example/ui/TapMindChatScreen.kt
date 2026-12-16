@@ -203,6 +203,14 @@ fun TapMindChatScreen(
         )
     }
 
+    LaunchedEffect(liveState.activeAppMode) {
+        if (liveState.activeAppMode == TapMindAppMode.TASK_MODE && activeTab == TapMindNavTab.NORMAL_AI) {
+            activeTab = TapMindNavTab.TASK_AGENT
+        } else if (liveState.activeAppMode == TapMindAppMode.NORMAL_MODE && activeTab == TapMindNavTab.TASK_AGENT) {
+            activeTab = TapMindNavTab.NORMAL_AI
+        }
+    }
+
     val isNormalTab = activeTab == TapMindNavTab.NORMAL_AI
     val displayedMessages = if (isNormalTab) normalMessages else taskMessages
     val displayedSessions = if (isNormalTab) normalSessions else taskSessions
