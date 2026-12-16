@@ -1704,5 +1704,43 @@ class ExampleUnitTest {
         assertTrue("Tool payload must remain compact for fast Groq synthesis", payload.length < 2700)
         assertTrue(payload.contains("VERIFIED LIVE SOURCES:"))
     }
+
+    @Test
+    fun floatingCrossBall_clampsAndComputesFlingDestinationSafely() {
+        val bounds = com.example.agent.OnScreenHudOverlay.BallBounds(
+            minX = 12,
+            maxX = 940,
+            minY = 110,
+            maxY = 2100
+        )
+
+        // Gentle placement stays clamped where dropped without flying away
+        val gentle = com.example.agent.OnScreenHudOverlay.computeFlingDestination(
+            currentX = 420,
+            currentY = 650,
+            velocityX = 120f,
+            velocityY = -80f,
+            bounds = bounds
+        )
+        assertEquals(420 to 650, gentle)
+
+        // Out-of-bounds drag coordinates clamp cleanly within visible screen bounds
+        val clampedNeg = com.example.agent.OnScreenHudOverlay.clampBallCoordinates(-80, 10, bounds)
+        assertEquals(12 to 110, clampedNeg)
+        val clampedOver = com.example.agent.OnScreenHudOverlay.clampBallCoordinates(1800, 3200, bounds)
+        assertEquals(940 to 2100, clampedOver)
+
+        // Fast toss ("fek sake") glides along velocity vector and stops inside screen bounds
+        val tossed = com.example.agent.OnScreenHudOverlay.computeFlingDestination(
+            currentX = 500,
+            currentY = 900,
+            velocityX = -5000f,
+            velocityY = 1800f,
+            bounds = bounds
+        )
+        assertEquals(12, tossed.first)
+        assertEquals(1296, tossed.second)
+    }
 }
+
 

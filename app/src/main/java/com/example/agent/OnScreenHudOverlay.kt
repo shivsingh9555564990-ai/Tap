@@ -1,5 +1,6 @@
 package com.example.agent
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -7,25 +8,31 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
-import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
-import android.widget.HorizontalScrollView
-import android.widget.LinearLayout
+import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
 import android.widget.TextView
+import java.lang.ref.WeakReference
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
- * Renders a sleek, non-blocking Heads-Up HUD Bar at the top of the screen
- * using TYPE_ACCESSIBILITY_OVERLAY (requires NO extra permission beyond AccessibilityService).
+ * Minimal, freely draggable Floating Cross Ball (`✖`) overlay for Task Mode.
  *
- * Uses FLAG_NOT_FOCUSABLE and FLAG_NOT_TOUCH_MODAL so the user can freely touch, scroll,
- * and interact with the underlying app at all times while AI is active, and can:
- * - Click Next-Task Suggestion chips directly on the Top Bar (no typing or speaking needed!)
- * - Use 🎙️ Mic, ⏸/▶ Pause/Resume, or ✖ Hard-Kill
- * - Approve/Reject error solutions directly from the Top Bar.
+ * - Replaces the wide top HUD bar so AI & user get ~100% unobstructed full-screen visibility.
+ * - Can be dragged anywhere on screen or tossed/flicked smoothly across edges ("utha ke rakh ya fek sake").
+ * - Single user tap on `✖` immediately triggers the exact normal hard-stop (`ACTION_HARD_KILL`).
+ * - Protected two ways against AI self-clicks:
+ *   1) Entirely detached from WindowManager during AI screenshots and AI touch/scroll gestures.
+ *   2) Rejects taps inside [TapMindAccessibilityService.isSyntheticAiTouchWindowActive].
  */
 class OnScreenHudOverlay(
     private val context: Context,
@@ -35,56 +42,51 @@ class OnScreenHudOverlay(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
-    private var rootContainer: LinearLayout? = null
-    private var badgeView: TextView? = null
-    private var statusTextView: TextView? = null
-    private var pauseResumeButton: TextView? = null
-    private var micButton: TextView? = null
-    private var closeStopButton: TextView? = null
-    private var alternativesRow: LinearLayout? = null
-    private var altAcceptButton: TextView? = null
-    private var altRetrySameButton: TextView? = null
-    private var suggestionsScrollContainer: HorizontalScrollView? = null
-    private var suggestionsRow: LinearLayout? = null
+    private var rootContainer: FrameLayout? = null
+    private var ballButton: TextView? = null
+    private var ballBackgroundDrawable: GradientDrawable? = null
 
     private var isAttached = false
+
     @Volatile
     private var shouldStayVisible = false
+
     @Volatile
     private var userClosedLatch = false
+
     @Volatile
     private var temporaryHideDepth = 0
     private val isTemporarilyHidden: Boolean
         get() = temporaryHideDepth > 0
-    private var lastRenderedSuggestions: List<String> = emptyList()
-    private var lastBadgeColor: Int = 0
+
+    @Volatile
+    private var currentIsPaused: Boolean = false
+
+    @Volatile
+    private var latestIsListeningMic: Boolean = false
+
+    private var lastRingColor: Int = 0
     private var windowLayoutParams: WindowManager.LayoutParams? = null
+    private var activeFlingAnimator: ValueAnimator? = null
+    private var pendingShowRunnable: Runnable? = null
+
+    // Saved coordinates persist across temporary detaches & sessions
+    private var savedBallX: Int? = null
+    private var savedBallY: Int? = null
+
+    init {
+        registerInstance(this)
+        loadSavedBallPosition()
+    }
 
     fun allowShowAfterNewUserStart() {
         userClosedLatch = false
     }
 
-    // Latest HUD state cached so updates arriving while temporarily hidden render cleanly on fresh views
-    private var latestBadge: String = "LIVE"
-    private var latestStatusText: String = ""
-    private var latestIsListeningMic: Boolean = false
-    private var latestSuggestions: List<String> = emptyList()
-    private var latestAltLabel: String? = null
-    private var pendingShowRunnable: Runnable? = null
-
-    // Dynamic callbacks bound ONCE to views so frequent showOrUpdate() calls never interrupt active button taps!
-    @Volatile
-    private var currentIsPaused: Boolean = false
-    private var currentAcceptAltCallback: (() -> Unit)? = null
-    private var currentRefuseAltCallback: (() -> Unit)? = null
-
     /**
-     * Temporarily detaches the HUD overlay window completely from WindowManager (`removeViewImmediate`)
-     * during physical touch dispatch or screenshots.
-     *
-     * CRITICAL: Disposes `rootContainer` on every detach so Android's `WindowManager.addView()` ALWAYS gets
-     * a fresh View/RenderNode tree on re-attach instead of reusing a torn-down `Surface` (which causes
-     * `E/Surface: getSlotFromBufferLocked: unknown buffer: 0x0`).
+     * Temporarily detaches this floating ball overlay from WindowManager (`removeViewImmediate`)
+     * during AI physical touch dispatch or screenshot capture so the AI always sees the complete
+     * clean screen and never taps the ball itself.
      */
     fun setTemporarilyHiddenForClick(hidden: Boolean): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -106,24 +108,19 @@ class OnScreenHudOverlay(
     }
 
     private fun disposeContainerViews() {
+        activeFlingAnimator?.cancel()
+        activeFlingAnimator = null
         rootContainer = null
-        badgeView = null
-        statusTextView = null
-        pauseResumeButton = null
-        micButton = null
-        closeStopButton = null
-        alternativesRow = null
-        altAcceptButton = null
-        altRetrySameButton = null
-        suggestionsScrollContainer = null
-        suggestionsRow = null
-        lastRenderedSuggestions = emptyList()
-        lastBadgeColor = 0
+        ballButton = null
+        ballBackgroundDrawable = null
+        lastRingColor = 0
     }
 
-    private fun detachContainerSafely(container: LinearLayout?): Boolean {
+    private fun detachContainerSafely(container: FrameLayout?): Boolean {
         val wasAttached = isAttached || (container != null && (container.isAttachedToWindow || container.parent != null))
         isAttached = false
+        activeFlingAnimator?.cancel()
+        activeFlingAnimator = null
         if (container != null) {
             container.visibility = View.GONE
             if (container.isAttachedToWindow || container.parent != null) {
@@ -149,7 +146,7 @@ class OnScreenHudOverlay(
                 false
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to toggle temporary HUD attachment: ${e.message}")
+            Log.w(TAG, "Failed to toggle temporary floating ball attachment: ${e.message}")
             false
         }
     }
@@ -161,17 +158,67 @@ class OnScreenHudOverlay(
         } else {
             0
         }
-        val minOffsetPx = dpToPx(44f).toInt()
-        return maxOf(statusBarPx + dpToPx(10f).toInt(), minOffsetPx)
+        val minOffsetPx = dpToPx(36f).toInt()
+        return maxOf(statusBarPx + dpToPx(8f).toInt(), minOffsetPx)
     }
 
-    private fun attachOverlayToWindowManager(container: LinearLayout) {
+    private fun screenDimensionsPx(): Pair<Int, Int> {
+        val dm = context.resources.displayMetrics
+        return dm.widthPixels.coerceAtLeast(360) to dm.heightPixels.coerceAtLeast(640)
+    }
+
+    private fun ballContainerSizePx(): Int {
+        // 54dp orb + 4dp padding each side = 62dp total window footprint
+        return dpToPx(62f).roundToInt()
+    }
+
+    private fun computePositionLimits(): BallBounds {
+        val (screenW, screenH) = screenDimensionsPx()
+        val windowSize = ballContainerSizePx()
+        val edgePad = dpToPx(4f).roundToInt()
+        val minX = edgePad
+        val maxX = (screenW - windowSize - edgePad).coerceAtLeast(minX)
+        val minY = resolveStatusBarTopOffsetPx()
+        val maxY = (screenH - windowSize - dpToPx(24f).roundToInt()).coerceAtLeast(minY)
+        return BallBounds(minX = minX, maxX = maxX, minY = minY, maxY = maxY)
+    }
+
+    private fun loadSavedBallPosition() {
+        runCatching {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.contains(KEY_BALL_X) && prefs.contains(KEY_BALL_Y)) {
+                savedBallX = prefs.getInt(KEY_BALL_X, 0)
+                savedBallY = prefs.getInt(KEY_BALL_Y, 0)
+            }
+        }
+    }
+
+    private fun persistBallPosition(x: Int, y: Int) {
+        savedBallX = x
+        savedBallY = y
+        runCatching {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_BALL_X, x)
+                .putInt(KEY_BALL_Y, y)
+                .apply()
+        }
+    }
+
+    private fun resolveInitialOrSavedPosition(): Pair<Int, Int> {
+        val bounds = computePositionLimits()
+        val rawX = savedBallX ?: bounds.maxX
+        val rawY = savedBallY ?: (bounds.minY + dpToPx(56f).roundToInt()).coerceAtMost(bounds.maxY)
+        return clampBallCoordinates(rawX, rawY, bounds)
+    }
+
+    private fun attachOverlayToWindowManager(container: FrameLayout) {
         if (isAttached) return
         if (container.parent != null || container.isAttachedToWindow) {
             runCatching { windowManager.removeViewImmediate(container) }
         }
         container.visibility = View.VISIBLE
-        val safeTopY = resolveStatusBarTopOffsetPx()
+        val (initX, initY) = resolveInitialOrSavedPosition()
         val overlayType = if (useApplicationOverlay) {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -183,7 +230,7 @@ class OnScreenHudOverlay(
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
         }
         val params = windowLayoutParams ?: WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -191,15 +238,17 @@ class OnScreenHudOverlay(
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            // Position cleanly below Android's status bar & camera cutout so SystemUI never steals taps!
-            y = safeTopY
+            gravity = Gravity.TOP or Gravity.START
+            x = initX
+            y = initY
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }.also { windowLayoutParams = it }
 
-        params.y = safeTopY
+        params.gravity = Gravity.TOP or Gravity.START
+        params.x = initX
+        params.y = initY
         params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -209,77 +258,33 @@ class OnScreenHudOverlay(
     }
 
     private fun applyCachedStateToViews() {
-        badgeView?.text = latestBadge.take(18)
-        val badgeColor = when {
+        val ringColor = when {
             latestIsListeningMic -> Color.parseColor("#10B981")
             currentIsPaused -> Color.parseColor("#F59E0B")
-            else -> Color.parseColor("#00F5D4")
+            else -> Color.parseColor("#F43F5E")
         }
-        if (badgeColor != lastBadgeColor || badgeView?.background == null) {
-            lastBadgeColor = badgeColor
-            badgeView?.background = GradientDrawable().apply {
-                cornerRadius = dpToPx(6f)
-                setColor(badgeColor)
+        if (ringColor != lastRingColor || ballBackgroundDrawable == null) {
+            lastRingColor = ringColor
+            val bg = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#EB0B132B"))
+                setStroke(dpToPx(2.4f).roundToInt(), ringColor)
             }
+            ballBackgroundDrawable = bg
+            ballButton?.background = bg
         }
-
-        statusTextView?.text = latestStatusText
-        pauseResumeButton?.text = if (currentIsPaused) "▶" else "⏸"
-        micButton?.text = if (latestIsListeningMic) "🎙️..." else "🎙️"
-
-        // Error Solution / 2-Strike Alternative row
-        if (!latestAltLabel.isNullOrBlank() &&
-            currentAcceptAltCallback != null &&
-            currentRefuseAltCallback != null
-        ) {
-            alternativesRow?.visibility = View.VISIBLE
-            altAcceptButton?.text = "✓ $latestAltLabel"
-            altRetrySameButton?.text = "↻ दूसरा तरीका ट्राई करें"
-        } else {
-            alternativesRow?.visibility = View.GONE
-        }
-
-        // 1-Tap Clickable Next Task Suggestions Row right inside the Top Popup Bar!
-        val sRow = suggestionsRow
-        val sScroll = suggestionsScrollContainer
-        val normalizedSuggestions = latestSuggestions.take(3)
-        if (sRow != null && sScroll != null) {
-            if (normalizedSuggestions.isEmpty()) {
-                sScroll.visibility = View.GONE
-                if (lastRenderedSuggestions.isNotEmpty()) {
-                    sRow.removeAllViews()
-                    lastRenderedSuggestions = emptyList()
-                }
-            } else {
-                sScroll.visibility = View.VISIBLE
-                if (normalizedSuggestions != lastRenderedSuggestions || sRow.childCount == 0) {
-                    sRow.removeAllViews()
-                    normalizedSuggestions.forEachIndexed { idx, taskText ->
-                        val chip = createSuggestionChipButton(idx + 1, taskText)
-                        bindChipClick(chip) {
-                            TapMindAgentService.startTask(
-                                context = context,
-                                userCommand = taskText,
-                                fromNotification = true
-                            )
-                        }
-                        sRow.addView(chip)
-                    }
-                    lastRenderedSuggestions = normalizedSuggestions
-                }
-            }
-        }
+        ballButton?.text = "✕"
     }
 
     fun showOrUpdate(
-        badge: String,
-        statusText: String,
+        @Suppress("UNUSED_PARAMETER") badge: String,
+        @Suppress("UNUSED_PARAMETER") statusText: String,
         isPaused: Boolean,
         isListeningMic: Boolean,
-        suggestedNextTasks: List<String> = emptyList(),
-        alternativeProposalLabel: String? = null,
-        onAcceptAlternative: (() -> Unit)? = null,
-        onRefuseAndRetrySame: (() -> Unit)? = null
+        @Suppress("UNUSED_PARAMETER") suggestedNextTasks: List<String> = emptyList(),
+        @Suppress("UNUSED_PARAMETER") alternativeProposalLabel: String? = null,
+        @Suppress("UNUSED_PARAMETER") onAcceptAlternative: (() -> Unit)? = null,
+        @Suppress("UNUSED_PARAMETER") onRefuseAndRetrySame: (() -> Unit)? = null
     ) {
         if (userClosedLatch) {
             return
@@ -287,14 +292,8 @@ class OnScreenHudOverlay(
         val runnable = Runnable {
             try {
                 if (userClosedLatch) return@Runnable
-                latestBadge = badge
-                latestStatusText = statusText
                 currentIsPaused = isPaused
                 latestIsListeningMic = isListeningMic
-                latestSuggestions = suggestedNextTasks
-                latestAltLabel = alternativeProposalLabel
-                currentAcceptAltCallback = onAcceptAlternative
-                currentRefuseAltCallback = onRefuseAndRetrySame
                 shouldStayVisible = true
 
                 if (isTemporarilyHidden) {
@@ -309,7 +308,7 @@ class OnScreenHudOverlay(
                     attachOverlayToWindowManager(container)
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to show/update OnScreenHudOverlay: ${e.message}")
+                Log.w(TAG, "Failed to show/update floating cross ball: ${e.message}")
             }
         }
         pendingShowRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -333,7 +332,7 @@ class OnScreenHudOverlay(
             } catch (e: Exception) {
                 isAttached = false
                 disposeContainerViews()
-                Log.w(TAG, "Failed to hide OnScreenHudOverlay: ${e.message}")
+                Log.w(TAG, "Failed to hide floating cross ball: ${e.message}")
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -343,170 +342,56 @@ class OnScreenHudOverlay(
         }
     }
 
-    /**
-     * Binds a rock-solid native Android click & touch-up handler to HUD action buttons (Close, Pause, Mic, Alt).
-     * Inside `TYPE_ACCESSIBILITY_OVERLAY` with `FLAG_NOT_FOCUSABLE`, slight finger drift or rapid view updates
-     * can occasionally cancel standard `OnClickListener`, so we fire on BOTH `ACTION_UP` inside generous
-     * bounds AND `OnClickListener` (deduped by 280ms) so `✖ Close`, `⏸/▶`, and `🎙️` ALWAYS work on 1st tap!
-     */
-    private fun bindHudPillClick(
-        view: View,
-        allowDuringGesture: Boolean = true,
-        onTap: () -> Unit
-    ) {
-        view.isClickable = true
-        view.isFocusable = false
-        view.isEnabled = true
-        var lastTriggerUptime = 0L
-        val slopPadPx = dpToPx(14f)
-
-        fun fireOnceIfAllowed() {
-            if (!allowDuringGesture && (isTemporarilyHidden || TapMindAccessibilityService.isAiDispatchingGesture)) {
-                return
-            }
-            val now = android.os.SystemClock.uptimeMillis()
-            if (now - lastTriggerUptime > 280L) {
-                lastTriggerUptime = now
-                onTap()
-            }
-        }
-
-        view.setOnClickListener {
-            fireOnceIfAllowed()
-        }
-        view.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN -> {
-                    v.alpha = 0.65f
-                    v.scaleX = 0.95f
-                    v.scaleY = 0.95f
-                    true
-                }
-                android.view.MotionEvent.ACTION_UP -> {
-                    v.alpha = 1.0f
-                    v.scaleX = 1.0f
-                    v.scaleY = 1.0f
-                    val insideBounds = event.x >= -slopPadPx && event.x <= v.width + slopPadPx &&
-                        event.y >= -slopPadPx && event.y <= v.height + slopPadPx
-                    if (insideBounds) {
-                        v.performClick()
-                        fireOnceIfAllowed()
-                    }
-                    true
-                }
-                android.view.MotionEvent.ACTION_CANCEL -> {
-                    v.alpha = 1.0f
-                    v.scaleX = 1.0f
-                    v.scaleY = 1.0f
-                    false
-                }
-                else -> false
-            }
-        }
-    }
-
-    /**
-     * Responsive 1-tap click binding for suggestion chips inside HorizontalScrollView:
-     * uses standard Android `setOnClickListener` with non-consuming visual press feedback
-     * so quick taps always fire while horizontal dragging still scrolls smoothly.
-     */
-    private fun bindChipClick(view: View, onTap: () -> Unit) {
-        view.isClickable = true
-        view.isFocusable = false
-        view.isEnabled = true
-        var lastTriggerUptime = 0L
-
-        view.setOnClickListener {
-            val now = android.os.SystemClock.uptimeMillis()
-            if (now - lastTriggerUptime > 240L) {
-                lastTriggerUptime = now
-                view.alpha = 0.65f
-                view.postDelayed({ view.alpha = 1.0f }, 120L)
-                onTap()
-            }
-        }
-        view.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN -> v.alpha = 0.72f
-                android.view.MotionEvent.ACTION_UP,
-                android.view.MotionEvent.ACTION_CANCEL -> v.alpha = 1.0f
-            }
-            false
-        }
-    }
-
     private fun ensureViewCreated() {
         if (rootContainer != null) return
 
-        val outerWrapper = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            val horizontalMargin = dpToPx(8f).toInt()
-            setPadding(horizontalMargin, dpToPx(4f).toInt(), horizontalMargin, dpToPx(4f).toInt())
+        val padPx = dpToPx(4f).roundToInt()
+        val wrapper = FrameLayout(context).apply {
+            setPadding(padPx, padPx, padPx, padPx)
+            clipChildren = false
+            clipToPadding = false
         }
 
-        val cardBg = GradientDrawable().apply {
-            cornerRadius = dpToPx(18f)
-            setColor(Color.parseColor("#F20B132B"))
-            setStroke(dpToPx(1.5f).toInt(), Color.parseColor("#00F5D4"))
-        }
-
-        val cardColumn = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardBg
-            val padH = dpToPx(10f).toInt()
-            val padV = dpToPx(8f).toInt()
-            setPadding(padH, padV, padH, padV)
-            elevation = dpToPx(10f)
-        }
-
-        val topRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val badge = TextView(context).apply {
-            setTextColor(Color.parseColor("#080D1A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dpToPx(6f).toInt(), dpToPx(3f).toInt(), dpToPx(6f).toInt(), dpToPx(3f).toInt())
-        }
-        badgeView = badge
-
-        val statusTv = TextView(context).apply {
+        val orbSizePx = dpToPx(54f).roundToInt()
+        val orb = TextView(context).apply {
+            text = "✕"
+            contentDescription = "Stop Task Mode Agent"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dpToPx(7f).toInt()
-                marginEnd = dpToPx(5f).toInt()
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            elevation = dpToPx(10f)
+            isClickable = true
+            isFocusable = false
+            isEnabled = true
+            layoutParams = FrameLayout.LayoutParams(orbSizePx, orbSizePx)
+        }
+
+        bindDraggableStopBallBehavior(wrapper, orb)
+        wrapper.addView(orb)
+        ballButton = orb
+        rootContainer = wrapper
+    }
+
+    private fun bindDraggableStopBallBehavior(container: FrameLayout, orb: TextView) {
+        val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.coerceAtLeast(10)
+        var initialWindowX = 0
+        var initialWindowY = 0
+        var downRawX = 0f
+        var downRawY = 0f
+        var isDragging = false
+        var velocityTracker: VelocityTracker? = null
+        var lastStopTriggerUptime = 0L
+
+        fun triggerStopAgentNow() {
+            // Double lock: never stop if triggered during AI synthetic gesture / hidden capture window!
+            if (isTemporarilyHidden || TapMindAccessibilityService.isSyntheticAiTouchWindowActive()) {
+                return
             }
-            layoutParams = lp
-        }
-        statusTextView = statusTv
+            val now = android.os.SystemClock.uptimeMillis()
+            if (now - lastStopTriggerUptime < 350L) return
+            lastStopTriggerUptime = now
 
-        val micBtn = createActionPillButton("🎙️", "#1E293B", "#00F5D4")
-        bindHudPillClick(micBtn) {
-            TapMindAgentService.triggerHudActionImmediate(
-                context,
-                TapMindAgentService.ACTION_VOICE_LISTEN
-            )
-        }
-        micButton = micBtn
-
-        val pauseBtn = createActionPillButton("⏸", "#1E293B", "#F59E0B")
-        bindHudPillClick(pauseBtn) {
-            val action = if (currentIsPaused) {
-                TapMindAgentService.ACTION_RESUME
-            } else {
-                TapMindAgentService.ACTION_PAUSE
-            }
-            TapMindAgentService.triggerHudActionImmediate(context, action)
-        }
-        pauseResumeButton = pauseBtn
-
-        val closeBtn = createActionPillButton("✖ Close", "#F43F5E", "#FFFFFF", isWideLabel = true)
-        bindHudPillClick(closeBtn) {
             hide(explicitUserClose = true)
             TapMindAgentService.markHardKilledByUser(context)
             TapMindAgentService.triggerHudActionImmediate(
@@ -514,158 +399,125 @@ class OnScreenHudOverlay(
                 TapMindAgentService.ACTION_HARD_KILL
             )
         }
-        closeStopButton = closeBtn
 
-        topRow.addView(badge)
-        topRow.addView(statusTv)
-        topRow.addView(micBtn)
-        topRow.addView(pauseBtn)
-        topRow.addView(closeBtn)
-
-        // Row 2: Visible when AI proposes an error fix or alternative source
-        val altRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dpToPx(7f).toInt()
-            }
-            layoutParams = lp
-        }
-
-        val acceptBtn = TextView(context).apply {
-            isClickable = true
-            setTextColor(Color.parseColor("#080D1A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            minHeight = dpToPx(44f).toInt()
-            background = GradientDrawable().apply {
-                cornerRadius = dpToPx(10f)
-                setColor(Color.parseColor("#00F5D4"))
-            }
-            setPadding(dpToPx(10f).toInt(), dpToPx(8f).toInt(), dpToPx(10f).toInt(), dpToPx(8f).toInt())
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dpToPx(6f).toInt()
+        fun updateOverlayCoords(newX: Int, newY: Int) {
+            val lp = windowLayoutParams ?: return
+            if (!isAttached || container.parent == null) return
+            val bounds = computePositionLimits()
+            val (clampedX, clampedY) = clampBallCoordinates(newX, newY, bounds)
+            lp.x = clampedX
+            lp.y = clampedY
+            savedBallX = clampedX
+            savedBallY = clampedY
+            runCatching {
+                windowManager.updateViewLayout(container, lp)
             }
         }
-        bindHudPillClick(acceptBtn) {
-            alternativesRow?.visibility = View.GONE
-            currentAcceptAltCallback?.invoke()
-        }
-        altAcceptButton = acceptBtn
 
-        val retryBtn = TextView(context).apply {
-            isClickable = true
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            minHeight = dpToPx(44f).toInt()
-            background = GradientDrawable().apply {
-                cornerRadius = dpToPx(10f)
-                setColor(Color.parseColor("#334155"))
-                setStroke(dpToPx(1f).toInt(), Color.parseColor("#94A3B8"))
-            }
-            setPadding(dpToPx(10f).toInt(), dpToPx(8f).toInt(), dpToPx(10f).toInt(), dpToPx(8f).toInt())
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        bindHudPillClick(retryBtn) {
-            alternativesRow?.visibility = View.GONE
-            currentRefuseAltCallback?.invoke()
-        }
-        altRetrySameButton = retryBtn
+        orb.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    activeFlingAnimator?.cancel()
+                    activeFlingAnimator = null
+                    val lp = windowLayoutParams
+                    val (curX, curY) = if (lp != null) lp.x to lp.y else resolveInitialOrSavedPosition()
+                    initialWindowX = curX
+                    initialWindowY = curY
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    isDragging = false
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
+                    v.alpha = 0.84f
+                    v.scaleX = 0.92f
+                    v.scaleY = 0.92f
+                    true
+                }
 
-        altRow.addView(acceptBtn)
-        altRow.addView(retryBtn)
-        alternativesRow = altRow
+                MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(event)
+                    val dx = (event.rawX - downRawX).roundToInt()
+                    val dy = (event.rawY - downRawY).roundToInt()
+                    if (!isDragging && hypot(dx.toDouble(), dy.toDouble()) > touchSlopPx) {
+                        isDragging = true
+                        v.scaleX = 1.06f
+                        v.scaleY = 1.06f
+                        v.alpha = 0.95f
+                    }
+                    if (isDragging) {
+                        updateOverlayCoords(initialWindowX + dx, initialWindowY + dy)
+                    }
+                    true
+                }
 
-        // Row 3: 1-Tap Clickable Next Task Suggestions right inside the Top Popup Bar!
-        val scrollContainer = HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-            visibility = View.GONE
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dpToPx(7f).toInt()
-            }
-            layoutParams = lp
-        }
-        val chipsRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        scrollContainer.addView(chipsRow)
-        suggestionsScrollContainer = scrollContainer
-        suggestionsRow = chipsRow
+                MotionEvent.ACTION_UP -> {
+                    v.alpha = 1.0f
+                    v.scaleX = 1.0f
+                    v.scaleY = 1.0f
 
-        cardColumn.addView(topRow)
-        cardColumn.addView(altRow)
-        cardColumn.addView(scrollContainer)
-        outerWrapper.addView(cardColumn)
-        rootContainer = outerWrapper
-    }
+                    if (isDragging) {
+                        velocityTracker?.addMovement(event)
+                        velocityTracker?.computeCurrentVelocity(1000, 6000f)
+                        val vx = velocityTracker?.xVelocity ?: 0f
+                        val vy = velocityTracker?.yVelocity ?: 0f
+                        velocityTracker?.recycle()
+                        velocityTracker = null
 
-    private fun createSuggestionChipButton(index: Int, suggestionText: String): TextView {
-        return TextView(context).apply {
-            isClickable = true
-            text = "▶ $index. $suggestionText"
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER_VERTICAL
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            minHeight = dpToPx(48f).toInt()
-            background = GradientDrawable().apply {
-                cornerRadius = dpToPx(12f)
-                setColor(Color.parseColor("#1E293B"))
-                setStroke(dpToPx(1.2f).toInt(), Color.parseColor("#00F5D4"))
-            }
-            setPadding(
-                dpToPx(12f).toInt(),
-                dpToPx(8f).toInt(),
-                dpToPx(12f).toInt(),
-                dpToPx(8f).toInt()
-            )
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dpToPx(6f).toInt()
-            }
-        }
-    }
+                        val bounds = computePositionLimits()
+                        val startX = windowLayoutParams?.x ?: savedBallX ?: bounds.maxX
+                        val startY = windowLayoutParams?.y ?: savedBallY ?: bounds.minY
+                        val (targetX, targetY) = computeFlingDestination(
+                            currentX = startX,
+                            currentY = startY,
+                            velocityX = vx,
+                            velocityY = vy,
+                            bounds = bounds
+                        )
 
-    private fun createActionPillButton(
-        symbol: String,
-        bgColorHex: String,
-        textColorHex: String,
-        isWideLabel: Boolean = false
-    ): TextView {
-        return TextView(context).apply {
-            isClickable = true
-            text = symbol
-            setTextColor(Color.parseColor(textColorHex))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isWideLabel) 12f else 14f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                cornerRadius = dpToPx(11f)
-                setColor(Color.parseColor(bgColorHex))
-                setStroke(dpToPx(1f).toInt(), Color.parseColor("#475569"))
-            }
-            val heightPx = dpToPx(48f).toInt()
-            val widthPx = if (isWideLabel) LinearLayout.LayoutParams.WRAP_CONTENT else dpToPx(48f).toInt()
-            if (isWideLabel) {
-                setPadding(dpToPx(12f).toInt(), 0, dpToPx(12f).toInt(), 0)
-            }
-            layoutParams = LinearLayout.LayoutParams(widthPx, heightPx).apply {
-                marginStart = dpToPx(5f).toInt()
+                        if (targetX != startX || targetY != startY) {
+                            activeFlingAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                                duration = 260L
+                                interpolator = DecelerateInterpolator(1.8f)
+                                addUpdateListener { anim ->
+                                    val frac = anim.animatedValue as Float
+                                    val ix = (startX + (targetX - startX) * frac).roundToInt()
+                                    val iy = (startY + (targetY - startY) * frac).roundToInt()
+                                    updateOverlayCoords(ix, iy)
+                                }
+                                addListener(object : android.animation.AnimatorListenerAdapter() {
+                                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                                        persistBallPosition(targetX, targetY)
+                                    }
+                                })
+                                start()
+                            }
+                        } else {
+                            persistBallPosition(startX, startY)
+                        }
+                    } else {
+                        velocityTracker?.recycle()
+                        velocityTracker = null
+                        v.performClick()
+                        triggerStopAgentNow()
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    v.alpha = 1.0f
+                    v.scaleX = 1.0f
+                    v.scaleY = 1.0f
+                    velocityTracker?.recycle()
+                    velocityTracker = null
+                    if (isDragging) {
+                        val lp = windowLayoutParams
+                        if (lp != null) persistBallPosition(lp.x, lp.y)
+                    }
+                    isDragging = false
+                    true
+                }
+
+                else -> false
             }
         }
     }
@@ -678,7 +530,70 @@ class OnScreenHudOverlay(
         )
     }
 
+    data class BallBounds(
+        val minX: Int,
+        val maxX: Int,
+        val minY: Int,
+        val maxY: Int
+    )
+
     companion object {
         private const val TAG = "OnScreenHudOverlay"
+        private const val PREFS_NAME = "tapmind_hud_ball_prefs"
+        private const val KEY_BALL_X = "hud_ball_x"
+        private const val KEY_BALL_Y = "hud_ball_y"
+
+        private val activeInstances = CopyOnWriteArrayList<WeakReference<OnScreenHudOverlay>>()
+
+        private fun registerInstance(instance: OnScreenHudOverlay) {
+            activeInstances.removeAll { it.get() == null || it.get() === instance }
+            activeInstances.add(WeakReference(instance))
+        }
+
+        /**
+         * Detaches or restores ALL live floating ball overlays (Accessibility + Fallback)
+         * synchronously around AI screenshots and synthetic gestures.
+         */
+        fun setAllTemporarilyHiddenForClick(hidden: Boolean): Boolean {
+            var anyDetached = false
+            val snapshot = activeInstances.toList()
+            for (ref in snapshot) {
+                val overlay = ref.get()
+                if (overlay == null) {
+                    activeInstances.remove(ref)
+                    continue
+                }
+                if (overlay.setTemporarilyHiddenForClick(hidden)) {
+                    anyDetached = true
+                }
+            }
+            return anyDetached
+        }
+
+        internal fun clampBallCoordinates(x: Int, y: Int, bounds: BallBounds): Pair<Int, Int> {
+            val cx = x.coerceIn(bounds.minX, bounds.maxX.coerceAtLeast(bounds.minX))
+            val cy = y.coerceIn(bounds.minY, bounds.maxY.coerceAtLeast(bounds.minY))
+            return cx to cy
+        }
+
+        /**
+         * Pure-Kotlin fling destination calculator so flicking/tossing the ball glides smoothly
+         * and lands inside visible screen bounds, while gentle placement stays exactly where dropped.
+         */
+        internal fun computeFlingDestination(
+            currentX: Int,
+            currentY: Int,
+            velocityX: Float,
+            velocityY: Float,
+            bounds: BallBounds
+        ): Pair<Int, Int> {
+            val speed = hypot(velocityX.toDouble(), velocityY.toDouble())
+            if (speed < 480.0) {
+                return clampBallCoordinates(currentX, currentY, bounds)
+            }
+            val projectedX = currentX + (velocityX * 0.22f).roundToInt()
+            val projectedY = currentY + (velocityY * 0.22f).roundToInt()
+            return clampBallCoordinates(projectedX, projectedY, bounds)
+        }
     }
 }

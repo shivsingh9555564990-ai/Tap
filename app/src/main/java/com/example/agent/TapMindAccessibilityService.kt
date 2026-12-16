@@ -535,13 +535,13 @@ class TapMindAccessibilityService : AccessibilityService() {
             delay(remainingMs)
         }
         val hudDetachedNow = if (hideHudDuringCapture) {
-            hudOverlay?.setTemporarilyHiddenForClick(true) == true
+            OnScreenHudOverlay.setAllTemporarilyHiddenForClick(true)
         } else {
             false
         }
         return try {
             if (hudDetachedNow) {
-                delay(45L)
+                delay(55L)
             }
             val deferred = CompletableDeferred<Bitmap?>()
             runCatching {
@@ -607,7 +607,7 @@ class TapMindAccessibilityService : AccessibilityService() {
             withTimeoutOrNull(1100L) { deferred.await() }
         } finally {
             if (hideHudDuringCapture) {
-                hudOverlay?.setTemporarilyHiddenForClick(false)
+                OnScreenHudOverlay.setAllTemporarilyHiddenForClick(false)
             }
         }
     }
@@ -719,10 +719,10 @@ class TapMindAccessibilityService : AccessibilityService() {
         maxSlices: Int = 12,
         sliceMaxDimPx: Int = 768
     ): Pair<ScreenUiSnapshot, List<Pair<String, Bitmap>>> {
-        val hudDetachedNow = hudOverlay?.setTemporarilyHiddenForClick(true) == true
+        val hudDetachedNow = OnScreenHudOverlay.setAllTemporarilyHiddenForClick(true)
         return try {
             if (hudDetachedNow) {
-                delay(45L)
+                delay(55L)
             }
             val dm = resources.displayMetrics
             val screenHeightPx = dm.heightPixels.coerceAtLeast(800)
@@ -872,7 +872,7 @@ class TapMindAccessibilityService : AccessibilityService() {
 
             fullPageSnap to sliceScreenshots
         } finally {
-            hudOverlay?.setTemporarilyHiddenForClick(false)
+            OnScreenHudOverlay.setAllTemporarilyHiddenForClick(false)
         }
     }
 
@@ -1987,7 +1987,7 @@ class TapMindAccessibilityService : AccessibilityService() {
     ): Boolean {
         isAiDispatchingGesture = true
         val hudDetachedNow = if (hideHudForGesture) {
-            hudOverlay?.setTemporarilyHiddenForClick(true) == true
+            OnScreenHudOverlay.setAllTemporarilyHiddenForClick(true)
         } else {
             false
         }
@@ -2033,7 +2033,7 @@ class TapMindAccessibilityService : AccessibilityService() {
             lastAiGestureEndUptimeMs = android.os.SystemClock.uptimeMillis()
             isAiDispatchingGesture = false
             if (hideHudForGesture) {
-                hudOverlay?.setTemporarilyHiddenForClick(false)
+                OnScreenHudOverlay.setAllTemporarilyHiddenForClick(false)
             }
         }
     }
