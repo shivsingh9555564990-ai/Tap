@@ -30,6 +30,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -107,6 +110,9 @@ object TapMindUtilityEngine {
     private const val KEY_GUARDIAN_NAME = "sos_guardian_name"
     private const val KEY_SOS_CONTACTS_JSON = "sos_contacts_json"
     private val jsonParser = Json { ignoreUnknownKeys = true }
+
+    private val _sosContactsFlow = MutableStateFlow<List<SosContact>>(emptyList())
+    val sosContactsFlow: StateFlow<List<SosContact>> = _sosContactsFlow.asStateFlow()
 
     internal fun normalizePhoneKey(rawPhone: String): String {
         val digitsOnly = rawPhone.filter { it.isDigit() }
@@ -292,6 +298,7 @@ object TapMindUtilityEngine {
             if (needsHeal) {
                 persistSosContactsLocked(appCtx, prefs, resolved)
             }
+            _sosContactsFlow.value = resolved
             return resolved
         }
 
@@ -301,8 +308,10 @@ object TapMindUtilityEngine {
         if (legacyPhone.isNotBlank()) {
             val migrated = listOf(SosContact(name = legacyName.ifBlank { "Guardian" }, phone = legacyPhone))
             persistSosContactsLocked(appCtx, prefs, migrated)
+            _sosContactsFlow.value = migrated
             return migrated
         }
+        _sosContactsFlow.value = emptyList()
         return emptyList()
     }
 
@@ -325,6 +334,7 @@ object TapMindUtilityEngine {
         writeTextAtomically(internalSosStorageFile(appCtx), serialized)
         // 3. Permanent external phone Documents storage mirror (zero storage permission required)
         externalSosStorageFile(appCtx)?.let { writeTextAtomically(it, serialized) }
+        _sosContactsFlow.value = contacts
     }
 
     internal fun saveSosContactInMemory(
@@ -391,6 +401,45 @@ object TapMindUtilityEngine {
         return updated
     }
 
+    internal fun findMatchingSosContactInMemory(
+        existing: List<SosContact>,
+        query: String
+    ): SosContact? {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return existing.firstOrNull()
+        val qDigits = normalizePhoneKey(trimmed)
+        if (qDigits.count { it.isDigit() } >= 3) {
+            existing.firstOrNull { normalizePhoneKey(it.phone) == qDigits }?.let { return it }
+            existing.firstOrNull {
+                val pDigits = it.phone.filter { ch -> ch.isDigit() }
+                pDigits.contains(qDigits) || qDigits.contains(normalizePhoneKey(it.phone))
+            }?.let { return it }
+        }
+        val qLower = trimmed.lowercase(Locale.ROOT)
+        return existing.firstOrNull { it.name.trim().lowercase(Locale.ROOT) == qLower }
+            ?: existing.firstOrNull { it.name.trim().lowercase(Locale.ROOT).contains(qLower) }
+    }
+
+    fun findSosContactByQuery(context: Context, query: String): SosContact? {
+        return findMatchingSosContactInMemory(getSosContacts(context.applicationContext), query)
+    }
+
+    fun removeSosContactByQuery(context: Context, query: String): Pair<SosContact?, List<SosContact>> {
+        val appCtx = context.applicationContext
+        val existing = getSosContacts(appCtx)
+        val target = findMatchingSosContactInMemory(existing, query) ?: return null to existing
+        val updated = removeSosContact(appCtx, target.phone)
+        return target to updated
+    }
+
+    fun setPrimarySosContactByQuery(context: Context, query: String): Pair<SosContact?, List<SosContact>> {
+        val appCtx = context.applicationContext
+        val existing = getSosContacts(appCtx)
+        val target = findMatchingSosContactInMemory(existing, query) ?: return null to existing
+        val updated = setPrimarySosContact(appCtx, target.phone)
+        return target to updated
+    }
+
     fun getGuardianPhone(context: Context): String {
         return getSosContacts(context).firstOrNull()?.phone.orEmpty()
     }
@@ -412,13 +461,72 @@ object TapMindUtilityEngine {
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
+    internal fun isSwitchToTaskModeCommand(rawText: String): Boolean {
+        val normalized = rawText
+            .trim()
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (normalized.isBlank()) return false
+
+        val mentionsTaskMode = normalized.contains("task mode") ||
+            normalized.contains("taskmode") ||
+            normalized.contains("टास्क मोड") ||
+            normalized.contains("टास्कमोड")
+        if (!mentionsTaskMode) return false
+
+        // Do not intercept informational questions about Task Mode
+        if (normalized.contains("kya hai") ||
+            normalized.contains("kya hota") ||
+            normalized.contains("what is") ||
+            normalized.contains("explain") ||
+            normalized.contains("difference") ||
+            normalized.contains("क्या है") ||
+            normalized.contains("क्या होता")
+        ) {
+            return false
+        }
+
+        val hasActionCue = normalized == "task mode" ||
+            normalized == "taskmode" ||
+            normalized == "टास्क मोड" ||
+            normalized.contains("switch") ||
+            normalized.contains("jao") ||
+            normalized.contains("chalo") ||
+            normalized.contains("chalu") ||
+            normalized.contains("start") ||
+            normalized.contains("open") ||
+            normalized.contains("enable") ||
+            normalized.contains("activate") ||
+            normalized.contains("kholo") ||
+            normalized.contains("on") ||
+            normalized.contains("lagao") ||
+            normalized.contains("badlo") ||
+            normalized.contains("karo") ||
+            normalized.contains("स्विच") ||
+            normalized.contains("जाओ") ||
+            normalized.contains("चालू") ||
+            normalized.contains("खोलो") ||
+            normalized.contains("करो") ||
+            normalized.contains("में आ") ||
+            normalized.contains("मे आ")
+
+        return hasActionCue
+    }
+
     /**
      * Checks if a spoken/typed command is a direct Smart Band utility (Offline info, Timer, SOS,
-     * Translator mode toggle, or Lecture recording trigger).
+     * Translator mode toggle, Lecture recording trigger, or Switch to Task Mode).
      */
     fun matchLocalUtilityCommand(context: Context, rawText: String): LocalUtilityMatch? {
         val lower = rawText.trim().lowercase(Locale.ROOT)
         if (lower.isBlank()) return null
+
+        // 0. Switch to Task Mode (fast-path works offline & online)
+        if (isSwitchToTaskModeCommand(rawText)) {
+            return LocalUtilityMatch.SwitchToTaskMode
+        }
 
         // 1. Emergency SOS
         if (lower.contains("emergency sos") ||
@@ -429,11 +537,6 @@ object TapMindUtilityEngine {
             lower.contains("आपातकालीन मदद")
         ) {
             return LocalUtilityMatch.TriggerSos
-        }
-
-        // 1b. Switch to Task Mode (works both online & offline for voice & text!)
-        if (isSwitchToTaskModeCommand(rawText)) {
-            return LocalUtilityMatch.SwitchToTaskMode
         }
 
         // 2. Lecture / Class Recorder voice commands
@@ -542,82 +645,6 @@ object TapMindUtilityEngine {
         val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
             status == BatteryManager.BATTERY_STATUS_FULL
         return pct to charging
-    }
-
-    /**
-     * Pure-Kotlin detector for voice/text commands asking to switch from Normal Mode to Task Mode
-     * in English, Hinglish, or Devanagari Hindi (e.g. "switch to task mode", "task mode on karo",
-     * "task mode me jao", "टास्क मोड में स्विच करो"). Rejects informational questions or exit/off requests.
-     */
-    fun isSwitchToTaskModeCommand(rawText: String): Boolean {
-        val cleaned = rawText
-            .replace(Regex("[,!?.।;:\"'()]+"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .lowercase(Locale.ROOT)
-        if (cleaned.isBlank()) return false
-
-        val mentionsTaskMode = cleaned.contains("task mode") ||
-            cleaned.contains("taskmode") ||
-            cleaned.contains("टास्क मोड") ||
-            cleaned.contains("टास्कमोड")
-        if (!mentionsTaskMode) return false
-
-        // Reject requests trying to exit/disable Task Mode or switch to Normal Mode
-        val isExitOrOff = cleaned.contains("normal mode") ||
-            cleaned.contains("नॉर्मल मोड") ||
-            Regex("(?:^|\\s)(?:off|close|exit|stop|disable|band|बंद|हटाओ|बाहर)(?:\\s|$)").containsMatchIn(cleaned)
-        if (isExitOrOff) return false
-
-        // Exact standalone command ("task mode" / "taskmode" / "टास्क मोड")
-        if (cleaned == "task mode" || cleaned == "taskmode" || cleaned == "टास्क मोड" || cleaned == "टास्कमोड") {
-            return true
-        }
-
-        val hasExplicitSwitchVerb = cleaned.contains("switch") ||
-            cleaned.contains("स्विच") ||
-            cleaned.contains("go to") ||
-            cleaned.contains("open") ||
-            cleaned.contains("start") ||
-            cleaned.contains("enable") ||
-            cleaned.contains("activate") ||
-            cleaned.contains("turn on") ||
-            cleaned.contains("launch") ||
-            cleaned.contains("enter") ||
-            cleaned.contains("chalu") ||
-            cleaned.contains("चालू") ||
-            cleaned.contains("shuru") ||
-            cleaned.contains("शुरू") ||
-            cleaned.contains("kholo") ||
-            cleaned.contains("खोलो") ||
-            cleaned.contains("laga") ||
-            cleaned.contains("लगा") ||
-            cleaned.contains("karo") ||
-            cleaned.contains("करो") ||
-            cleaned.contains("kar do") ||
-            cleaned.contains("कर दो") ||
-            cleaned.contains("jao") ||
-            cleaned.contains("जाओ") ||
-            cleaned.contains("le chalo") ||
-            cleaned.contains("ले चलो") ||
-            cleaned.contains("badlo") ||
-            cleaned.contains("बदलो") ||
-            Regex("(?:^|\\s)(?:on|ऑन)(?:\\s|$)").containsMatchIn(cleaned)
-
-        // Reject purely informational questions like "what is task mode" or "task mode kya hota hai"
-        val isInfoQuestion = cleaned.contains("what is") ||
-            cleaned.contains("how does") ||
-            cleaned.contains("explain") ||
-            cleaned.contains("difference") ||
-            cleaned.contains("kya hota") ||
-            cleaned.contains("kya hai") ||
-            cleaned.contains("kaise kaam") ||
-            cleaned.contains("क्या होता") ||
-            cleaned.contains("क्या है") ||
-            cleaned.contains("कैसे काम")
-        if (isInfoQuestion && !hasExplicitSwitchVerb) return false
-
-        return hasExplicitSwitchVerb
     }
 
     /**

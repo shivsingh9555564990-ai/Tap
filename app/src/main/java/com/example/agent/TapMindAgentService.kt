@@ -165,14 +165,11 @@ class TapMindAgentService : Service() {
                         }
                         "Lecture recording stopped; generating PDF notes"
                     }
-                    "switch_to_task_mode" -> {
-                        withContext(Dispatchers.Main) {
-                            switchNormalToTaskModeWithVoice(announceAloud = true)
-                        }
-                        "Switched to Task Mode"
-                    }
                     else -> "Unknown utility action: $action"
                 }
+            }
+            onAppControlCall = { category, action, params ->
+                handleNormalAppControlCall(category, action, params)
             }
         }
     }
@@ -1187,7 +1184,7 @@ class TapMindAgentService : Service() {
             return
         }
 
-        // Emergency SOS & Switch-to-Task-Mode shortcuts trigger immediately both offline & online without delay
+        // Emergency SOS safety & Switch-to-Task-Mode shortcuts work immediately offline & online without delay
         val directUtilityCheck = TapMindUtilityEngine.matchLocalUtilityCommand(applicationContext, userText)
         if (directUtilityCheck is LocalUtilityMatch.TriggerSos) {
             triggerEmergencySosInService()
@@ -1198,7 +1195,7 @@ class TapMindAgentService : Service() {
             return
         }
 
-        // Offline utilities & local matching run ONLY when offline; when online, let gemini-4-live + tools handle naturally!
+        // Offline utilities & local matching run ONLY when offline; when online, let Groq + tools handle naturally!
         if (!TapMindUtilityEngine.isNetworkOnline(applicationContext)) {
             if (directUtilityCheck != null) {
                 when (directUtilityCheck) {
@@ -1363,48 +1360,6 @@ class TapMindAgentService : Service() {
                     restoreWakeWordStandbyIfEnabled(delayMs = 600L)
                 }
             }
-        }
-    }
-
-    private fun switchNormalToTaskModeWithVoice(announceAloud: Boolean = true) {
-        normalLiveVoiceLoopJob?.cancel()
-        normalLiveVoiceLoopJob = null
-        normalLiveWsEngine.disconnectAsync()
-        normalAiJob?.cancel()
-        AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.TASK_MODE)
-
-        val spokenConfirmation = "टास्क मोड में स्विच हो गया है।"
-        normalAiJob = serviceScope.launch {
-            AgentRuntimeState.update {
-                it.copy(
-                    isNormalAiResponding = false,
-                    isNormalLiveVoiceLoopActive = false,
-                    isNormalLiveWsConnected = false,
-                    normalLivePartialTranscript = "",
-                    liveStatusLine = "⚡ Task Mode में स्विच हो गया है",
-                    activeActionBadge = "TASK MODE ⚡"
-                )
-            }
-            chatRepository.addNormalAiReplyMessage(
-                text = "⚡ Task Mode में स्विच हो गया है।",
-                badge = "TASK MODE ⚡"
-            )
-            chatRepository.addSystemMessage(
-                text = "⚡ Normal Mode से Task Mode में स्विच हो गया है।",
-                badge = "TASK MODE ⚡"
-            )
-            updateLiveNotificationAndHud(
-                title = "TapMind • ⚡ Task Mode",
-                body = "Task Mode चालू है — अब अपना टास्क बोलें या लिखें",
-                badge = "TASK MODE ⚡",
-                isPaused = false,
-                isRunning = false,
-                showHud = false
-            )
-            if (announceAloud) {
-                voiceController.speakDevanagariAndWait(spokenConfirmation, flushQueue = true)
-            }
-            syncActivationModeEngine()
         }
     }
 
@@ -1968,6 +1923,614 @@ class TapMindAgentService : Service() {
         }
     }
 
+    private fun launchMainAppToForeground() {
+        runCatching {
+            val intent = Intent(applicationContext, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            }
+            applicationContext.startActivity(intent)
+        }
+    }
+
+    private fun switchNormalToTaskModeWithVoice(announceAloud: Boolean = true) {
+        normalLiveVoiceLoopJob?.cancel()
+        normalLiveVoiceLoopJob = null
+        normalAiJob?.cancel()
+        normalAiJob = null
+        AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.TASK_MODE)
+        AgentRuntimeState.requestUiNavigation(AppNavigationTarget.TASK_AGENT)
+        serviceScope.launch {
+            runCatching { normalLiveWsEngine.disconnect() }
+            val confirmHindi = "टास्क मोड में स्विच हो गया है।"
+            AgentRuntimeState.update {
+                it.copy(
+                    isNormalAiResponding = false,
+                    isNormalLiveWsConnected = false,
+                    isNormalLiveWsConnecting = false,
+                    isNormalLiveVoiceLoopActive = false,
+                    normalLivePartialTranscript = "",
+                    liveStatusLine = "🔄 $confirmHindi",
+                    activeActionBadge = "TASK MODE 🔄"
+                )
+            }
+            chatRepository.addNormalAiReplyMessage("🔄 $confirmHindi", badge = "TASK MODE 🔄")
+            if (announceAloud) {
+                voiceController.speakDevanagariAndWait(confirmHindi, flushQueue = true)
+            }
+        }
+    }
+
+    private suspend fun handleNormalAppControlCall(
+        categoryRaw: String,
+        actionRaw: String,
+        params: org.json.JSONObject
+    ): String {
+        val category = categoryRaw.trim().lowercase()
+        val action = actionRaw.trim().lowercase()
+        val query = params.optString("query").trim()
+
+        fun okJson(message: String, extra: (org.json.JSONObject.() -> Unit)? = null): String {
+            return org.json.JSONObject().apply {
+                put("status", "ok")
+                put("category", category)
+                put("action", action)
+                put("message", message)
+                extra?.invoke(this)
+            }.toString()
+        }
+
+        fun errJson(message: String, extra: (org.json.JSONObject.() -> Unit)? = null): String {
+            return org.json.JSONObject().apply {
+                put("status", "error")
+                put("category", category)
+                put("action", action)
+                put("message", message)
+                extra?.invoke(this)
+            }.toString()
+        }
+
+        return when (action) {
+            // ===== RECORDING =====
+            "start_recording", "start_lecture_recording" -> {
+                if (!PermissionUtils.isMicrophonePermissionGranted(applicationContext)) {
+                    AgentRuntimeState.requestUiNavigation(AppNavigationTarget.NOTES_PDF)
+                    launchMainAppToForeground()
+                    return errJson("Microphone permission allow nahi hai. Notes PDF tab khol diya hai — wahan mic permission allow karein.")
+                }
+                if (lectureRecorder.isRecording) {
+                    return okJson("Lecture recording pehle se chal rahi hai (${AgentRuntimeState.state.value.lectureRecordingSeconds}s).")
+                }
+                withContext(Dispatchers.Main) {
+                    startLectureRecordingInService(AgentRuntimeState.state.value.lectureMicSource)
+                }
+                okJson("Lecture recording start ho gayi hai (${AgentRuntimeState.state.value.lectureMicSource.label}).")
+            }
+
+            "stop_recording_make_pdf", "stop_lecture_recording" -> {
+                if (!lectureRecorder.isRecording) {
+                    return errJson("Abhi koi active lecture recording nahi chal rahi hai.")
+                }
+                withContext(Dispatchers.Main) {
+                    stopLectureRecordingAndGeneratePdf()
+                }
+                okJson("Recording band kar di gayi hai aur Smart Notes PDF generation shuru ho gaya hai.")
+            }
+
+            "get_recording_status" -> {
+                val st = AgentRuntimeState.state.value
+                okJson("Recording status fetched") {
+                    put("isRecording", st.isRecordingLecture)
+                    put("elapsedSeconds", st.lectureRecordingSeconds)
+                    put("isGeneratingPdf", st.isProcessingLecturePdf)
+                    put("micSource", st.lectureMicSource.name)
+                }
+            }
+
+            "set_lecture_mic" -> {
+                val rawMic = params.optString("mic_source").ifBlank { query }.trim().uppercase()
+                val source = if (rawMic.contains("BAND")) LectureMicSource.BAND_MIC else LectureMicSource.PHONE_MIC
+                AgentRuntimeState.setLectureMicSource(applicationContext, source)
+                okJson("Lecture microphone set to ${source.label}.")
+            }
+
+            // ===== NOTES PDF =====
+            "list_notes_pdfs" -> {
+                val notes = chatRepository.getAllLectureNotesList()
+                val arr = org.json.JSONArray()
+                notes.forEach { n ->
+                    arr.put(
+                        org.json.JSONObject()
+                            .put("id", n.id)
+                            .put("title", n.title)
+                            .put("subject", n.subject)
+                            .put("durationSeconds", n.durationSeconds)
+                            .put("pdfExists", java.io.File(n.pdfFilePath).exists())
+                    )
+                }
+                okJson("Found ${notes.size} saved Notes PDFs.") {
+                    put("count", notes.size)
+                    put("notes", arr)
+                }
+            }
+
+            "open_note_pdf" -> {
+                val note = chatRepository.findLectureNoteByQuery(query)
+                    ?: return errJson("Notes PDF library me '$query' naam ka koi PDF nahi mila.")
+                val intent = NotesPdfGenerator.buildOpenPdfIntent(applicationContext, note.pdfFilePath)
+                    ?: return errJson("PDF file storage par missing hai: ${note.title}")
+                val opened = runCatching { applicationContext.startActivity(intent); true }.getOrDefault(false)
+                if (opened) {
+                    okJson("Notes PDF '${note.title}' open kar diya gaya hai.")
+                } else {
+                    errJson("Device par PDF viewer app launch nahi ho saka.")
+                }
+            }
+
+            "share_note_pdf" -> {
+                val note = chatRepository.findLectureNoteByQuery(query)
+                    ?: return errJson("Notes PDF library me '$query' naam ka koi PDF nahi mila.")
+                val intent = NotesPdfGenerator.buildSharePdfIntent(applicationContext, note.pdfFilePath, note.title)
+                    ?: return errJson("PDF file storage par missing hai: ${note.title}")
+                val launched = runCatching { applicationContext.startActivity(intent); true }.getOrDefault(false)
+                if (launched) {
+                    okJson("Notes PDF '${note.title}' ke liye Share sheet khol di gayi hai.")
+                } else {
+                    errJson("PDF share chooser open nahi ho saka.")
+                }
+            }
+
+            "delete_note_pdf" -> {
+                val note = chatRepository.findLectureNoteByQuery(query)
+                    ?: return errJson("Delete karne ke liye '$query' naam ka koi Notes PDF nahi mila.")
+                chatRepository.deleteLectureNote(note.id)
+                okJson("Notes PDF '${note.title}' successfully delete kar diya gaya hai.")
+            }
+
+            "read_note_aloud" -> {
+                val note = chatRepository.findLectureNoteByQuery(query)
+                    ?: return errJson("'$query' naam ka koi Notes PDF nahi mila.")
+                okJson("Fetched note summary for reading aloud.") {
+                    put("title", note.title)
+                    put("subject", note.subject)
+                    put("spokenSummaryHindi", note.spokenSummaryHindi)
+                    put("preview", note.summaryMarkdown.take(1500))
+                }
+            }
+
+            // ===== EMERGENCY SOS =====
+            "list_sos_contacts" -> {
+                val contacts = TapMindUtilityEngine.getSosContacts(applicationContext)
+                val arr = org.json.JSONArray()
+                contacts.forEachIndexed { index, c ->
+                    arr.put(
+                        org.json.JSONObject()
+                            .put("name", c.name)
+                            .put("phone", c.phone)
+                            .put("isPrimary", index == 0)
+                    )
+                }
+                okJson("Found ${contacts.size} SOS contacts.") {
+                    put("count", contacts.size)
+                    put("contacts", arr)
+                }
+            }
+
+            "save_sos_contact" -> {
+                val name = params.optString("name").trim().ifBlank { "Guardian" }
+                val phone = params.optString("phone").trim().ifBlank { query }
+                val outcome = TapMindUtilityEngine.saveSosContact(applicationContext, name, phone)
+                when (outcome.status) {
+                    com.example.band.SosSaveStatus.SAVED ->
+                        okJson("SOS contact saved: ${outcome.targetContact?.name} (${outcome.targetContact?.phone}). Total: ${outcome.contacts.size}.")
+                    com.example.band.SosSaveStatus.ALREADY_SAVED ->
+                        okJson("${outcome.targetContact?.name} (${outcome.targetContact?.phone}) pehle se SOS list me saved hai.")
+                    com.example.band.SosSaveStatus.INVALID ->
+                        errJson("Valid phone number dijiye jise SOS contact me save karna hai.")
+                }
+            }
+
+            "delete_sos_contact" -> {
+                val targetQuery = query.ifBlank { params.optString("phone").ifBlank { params.optString("name") } }.trim()
+                if (targetQuery.isBlank()) {
+                    return errJson("Kis SOS contact ka naam ya number delete/unsave karna hai, wo batayein.")
+                }
+                val (removed, remaining) = TapMindUtilityEngine.removeSosContactByQuery(applicationContext, targetQuery)
+                if (removed == null) {
+                    errJson("SOS list me '$targetQuery' se match karta koi contact nahi mila.")
+                } else {
+                    okJson("SOS contact removed/unsaved: ${removed.name} (${removed.phone}). Remaining: ${remaining.size}.")
+                }
+            }
+
+            "set_primary_sos_contact" -> {
+                val targetQuery = query.ifBlank { params.optString("phone").ifBlank { params.optString("name") } }.trim()
+                if (targetQuery.isBlank()) {
+                    return errJson("Kis SOS contact ko primary banana hai?")
+                }
+                val (promoted, _) = TapMindUtilityEngine.setPrimarySosContactByQuery(applicationContext, targetQuery)
+                if (promoted == null) {
+                    errJson("SOS list me '$targetQuery' nahi mila.")
+                } else {
+                    okJson("Primary SOS contact set: ${promoted.name} (${promoted.phone}).")
+                }
+            }
+
+            "trigger_sos" -> {
+                val rawChannel = params.optString("channel").trim().uppercase()
+                val channel = if (rawChannel.contains("WHATSAPP")) {
+                    com.example.band.SosChannel.WHATSAPP
+                } else {
+                    com.example.band.SosChannel.SMS
+                }
+                val matched = query.takeIf { it.isNotBlank() }?.let {
+                    TapMindUtilityEngine.findSosContactByQuery(applicationContext, it)
+                }
+                val res = TapMindUtilityEngine.dispatchEmergencySosSuspend(
+                    context = applicationContext,
+                    targetPhoneOverride = matched?.phone,
+                    channel = channel
+                )
+                if (res.guardianPhone.isNotBlank()) {
+                    postEmergencySosActionNotification(res)
+                }
+                AgentRuntimeState.update {
+                    it.copy(
+                        liveStatusLine = res.spokenHindi,
+                        activeActionBadge = "SOS 🚨",
+                        lastBandHubFeedback = res.displaySummary
+                    )
+                }
+                if (res.guardianPhone.isBlank()) {
+                    errJson(res.displaySummary)
+                } else {
+                    okJson(res.displaySummary) {
+                        put("guardianPhone", res.guardianPhone)
+                        put("channel", channel.name)
+                        put("launchedComposer", res.launchedSmsComposer)
+                    }
+                }
+            }
+
+            // ===== DOCUMENT VAULT =====
+            "list_documents" -> {
+                AgentRuntimeState.ensureVaultLoaded(applicationContext)
+                val docs = AgentRuntimeState.state.value.savedDocuments.values.toList()
+                val arr = org.json.JSONArray()
+                docs.forEach { d ->
+                    arr.put(
+                        org.json.JSONObject()
+                            .put("key", d.key)
+                            .put("label", d.labelHindi)
+                            .put("fileName", d.displayName)
+                            .put("mimeType", d.mimeType)
+                    )
+                }
+                okJson("Document Vault has ${docs.size} saved document(s).") {
+                    put("count", docs.size)
+                    put("documents", arr)
+                }
+            }
+
+            "save_text_document" -> {
+                val docKey = params.optString("key").ifBlank { params.optString("label").ifBlank { query } }.trim()
+                val docLabel = params.optString("label").ifBlank { docKey.ifBlank { "TapMind Note" } }.trim()
+                val content = params.optString("content").trim()
+                val ext = params.optString("extension").ifBlank { "txt" }.trim()
+                if (content.isBlank()) {
+                    return errJson("Text document save karne ke liye 'content' khali hai. Agar phone se photo/PDF file upload karni hai to `pick_document_from_phone` call karein.")
+                }
+                val saved = AgentRuntimeState.saveTextDocumentToVault(
+                    context = applicationContext,
+                    key = docKey,
+                    labelHindi = docLabel,
+                    content = content,
+                    extension = ext
+                ) ?: return errJson("Document save karne me truti aayi.")
+                okJson("Document permanently saved: ${saved.labelHindi} (${saved.displayName}) [key=${saved.key}].")
+            }
+
+            "pick_document_from_phone" -> {
+                val docKey = params.optString("key").ifBlank { params.optString("label").ifBlank { query } }
+                    .ifBlank { "custom_doc_${System.currentTimeMillis() % 10000}" }
+                val docLabel = params.optString("label").ifBlank { params.optString("key").ifBlank { query } }
+                    .ifBlank { "Saved Document" }
+                AgentRuntimeState.requestDocumentPickFromPhone(docKey, docLabel)
+                launchMainAppToForeground()
+                okJson("Phone ka real Document Picker khol diya gaya hai ('$docLabel') — user ab file/photo/PDF choose kar sakte hain aur wo permanent Vault me save ho jayegi.")
+            }
+
+            "open_document" -> {
+                val targetQ = query.ifBlank { params.optString("key").ifBlank { params.optString("label") } }.trim()
+                if (targetQ.isBlank()) return errJson("Kaun sa document open karna hai? Document list dekh kar naam batayein.")
+                val (ok, msg) = AgentRuntimeState.openSavedDocumentExternally(applicationContext, targetQ)
+                if (ok) okJson(msg) else errJson(msg)
+            }
+
+            "release_or_share_document" -> {
+                val targetQ = query.ifBlank { params.optString("key").ifBlank { params.optString("label") } }.trim()
+                if (targetQ.isBlank()) return errJson("Kaun sa document release/export ya share karna hai?")
+                val (ok, msg) = AgentRuntimeState.releaseOrShareSavedDocument(applicationContext, targetQ)
+                if (ok) okJson(msg) else errJson(msg)
+            }
+
+            "delete_document" -> {
+                val targetQ = query.ifBlank { params.optString("key").ifBlank { params.optString("label") } }.trim()
+                if (targetQ.isBlank()) return errJson("Kaun sa document delete/unsave karna hai?")
+                val matched = AgentRuntimeState.findDocumentByQuery(applicationContext, targetQ)
+                    ?: return errJson("Document Vault me '$targetQ' naam ka koi document nahi mila.")
+                AgentRuntimeState.removeDocumentFromVault(applicationContext, matched.key)
+                okJson("Document '${matched.labelHindi}' (${matched.displayName}) Vault se remove/unsave kar diya gaya hai.")
+            }
+
+            // ===== SMART BAND / BLUETOOTH =====
+            "band_status", "list_paired_bands" -> {
+                val st = bandManager.refreshState()
+                val arr = org.json.JSONArray()
+                st.pairedDevices.forEach { d ->
+                    arr.put(
+                        org.json.JSONObject()
+                            .put("name", d.name)
+                            .put("address", d.address)
+                            .put("isConnectedNow", d.isConnectedNow)
+                            .put("isAuthorized", d.isAuthorized)
+                    )
+                }
+                okJson(st.statusSummary) {
+                    put("isBluetoothOn", st.isBluetoothOn)
+                    put("hasBluetoothPermission", st.hasBluetoothPermission)
+                    put("hardwareLockEnabled", st.hardwareLockEnabled)
+                    put("authorizedBandName", st.authorizedBandName)
+                    put("authorizedBandAddress", st.authorizedBandAddress)
+                    put("connectedDeviceName", st.connectedAudioDeviceName)
+                    put("connectedDeviceAddress", st.connectedAudioDeviceAddress)
+                    put("isAuthorizedBandConnected", st.isAuthorizedBandConnected)
+                    put("pairedDevices", arr)
+                }
+            }
+
+            "connect_band" -> {
+                val outcome = bandManager.connectBandDevice(query.ifBlank { params.optString("name") }.ifBlank { null })
+                AgentRuntimeState.update { it.copy(lastBandHubFeedback = outcome.message) }
+                if (outcome.success) {
+                    okJson(outcome.message) {
+                        put("deviceName", outcome.deviceName)
+                        put("deviceAddress", outcome.deviceAddress)
+                    }
+                } else {
+                    org.json.JSONObject()
+                        .put("status", "needs_user_action")
+                        .put("openedBluetoothSettings", outcome.openedBluetoothSettings)
+                        .put("message", outcome.message)
+                        .toString()
+                }
+            }
+
+            "disconnect_band" -> {
+                val outcome = bandManager.disconnectBandDevice(query.ifBlank { params.optString("name") }.ifBlank { null })
+                AgentRuntimeState.update { it.copy(lastBandHubFeedback = outcome.message) }
+                if (outcome.success) {
+                    okJson(outcome.message) {
+                        put("deviceName", outcome.deviceName)
+                        put("deviceAddress", outcome.deviceAddress)
+                    }
+                } else {
+                    org.json.JSONObject()
+                        .put("status", "needs_user_action")
+                        .put("openedBluetoothSettings", outcome.openedBluetoothSettings)
+                        .put("message", outcome.message)
+                        .toString()
+                }
+            }
+
+            "bind_band" -> {
+                val st = bandManager.refreshState()
+                val q = query.ifBlank { params.optString("name") }.trim().lowercase()
+                val chosen = if (q.isNotBlank()) {
+                    st.pairedDevices.firstOrNull {
+                        it.name.lowercase().contains(q) || it.address.lowercase().contains(q)
+                    }
+                } else {
+                    st.pairedDevices.firstOrNull { it.isConnectedNow } ?: st.pairedDevices.firstOrNull()
+                }
+                if (chosen == null) {
+                    return errJson("Koi paired Bluetooth device match nahi hua. Paired list: ${st.pairedDevices.joinToString { it.name }.ifBlank { "None" }}")
+                }
+                bandManager.bindAuthorizedBand(chosen.name, chosen.address)
+                val feedback = "🔒 Authorized Smart Band bound: ${chosen.name} (${chosen.address})"
+                AgentRuntimeState.update { it.copy(lastBandHubFeedback = feedback) }
+                okJson(feedback)
+            }
+
+            "unbind_band" -> {
+                bandManager.clearAuthorizedBand()
+                val feedback = "🔓 Smart Band unbound."
+                AgentRuntimeState.update { it.copy(lastBandHubFeedback = feedback) }
+                okJson(feedback)
+            }
+
+            "set_hardware_lock" -> {
+                val lockOn = params.optBoolean("enabled", true)
+                bandManager.setHardwareLockEnabled(lockOn)
+                val feedback = if (lockOn) {
+                    "🔒 Hardware Lock ON kar diya gaya hai."
+                } else {
+                    "🔓 Hardware Lock OFF kar diya gaya hai."
+                }
+                AgentRuntimeState.update { it.copy(lastBandHubFeedback = feedback) }
+                okJson(feedback)
+            }
+
+            "test_band_audio" -> {
+                val st = bandManager.refreshState()
+                if (!st.isAuthorizedBandConnected) {
+                    return errJson("Smart Band abhi Bluetooth se connected nahi hai — pehle Band connect karein (phone speaker par test audio block hai).")
+                }
+                voiceController.speakSmartBandTextNonBlocking(
+                    "टैपमाइंड स्मार्ट बैंड ऑडियो टेस्ट सफल।",
+                    languageTag = "hi-IN",
+                    flushQueue = true
+                )
+                okJson("Test audio aapke Bluetooth Band (${st.connectedAudioDeviceName}) par bhej diya gaya hai.")
+            }
+
+            "mute_voice" -> {
+                AgentRuntimeState.update { it.copy(isVoiceMuted = true) }
+                voiceController.stopSpeaking()
+                okJson("Voice mute kar di gayi hai.")
+            }
+
+            "unmute_voice" -> {
+                AgentRuntimeState.update { it.copy(isVoiceMuted = false) }
+                okJson("Voice unmute kar di gayi hai.")
+            }
+
+            // ===== MEMORIES & SAVED USER FIELDS =====
+            "list_memories" -> {
+                val items = chatRepository.getAllMemoriesList(50)
+                val arr = org.json.JSONArray()
+                items.forEach { m ->
+                    arr.put(
+                        org.json.JSONObject()
+                            .put("key", m.factKey)
+                            .put("value", m.factValue)
+                            .put("category", m.category)
+                    )
+                }
+                okJson("Found ${items.size} saved long-term memories.") {
+                    put("count", items.size)
+                    put("memories", arr)
+                }
+            }
+
+            "save_memory" -> {
+                val k = params.optString("key").ifBlank { params.optString("label") }.trim()
+                val v = params.optString("content").ifBlank { query }.trim()
+                if (k.isBlank() || v.isBlank()) return errJson("Memory save karne ke liye key aur content dono chahiye.")
+                chatRepository.savePersonalMemory(factKey = k, factValue = v, category = "Normal AI")
+                okJson("Memory saved: $k = $v")
+            }
+
+            "delete_memory" -> {
+                val deleted = chatRepository.deletePersonalMemoryByQuery(query.ifBlank { params.optString("key") })
+                    ?: return errJson("'$query' se match karti koi memory nahi mili.")
+                okJson("Memory deleted: ${deleted.factKey}")
+            }
+
+            "list_saved_fields" -> {
+                AgentRuntimeState.ensureVaultLoaded(applicationContext)
+                val fields = AgentRuntimeState.state.value.savedUserFields
+                okJson("Found ${fields.size} saved user fields.") {
+                    put("fields", org.json.JSONObject(fields))
+                }
+            }
+
+            "save_user_field" -> {
+                val k = params.optString("key").ifBlank { params.optString("label") }.trim()
+                val v = params.optString("content").ifBlank { query }.trim()
+                if (k.isBlank() || v.isBlank()) return errJson("Field save karne ke liye key aur content dono chahiye.")
+                AgentRuntimeState.saveUserFieldsToVault(applicationContext, mapOf(k to v))
+                okJson("Saved user field: $k = $v")
+            }
+
+            "delete_user_field" -> {
+                val removedKey = AgentRuntimeState.removeSavedUserField(
+                    applicationContext,
+                    query.ifBlank { params.optString("key") }
+                ) ?: return errJson("Saved fields me '$query' nahi mila.")
+                okJson("Deleted user field: $removedKey")
+            }
+
+            // ===== MODE / NAVIGATION / SETTINGS =====
+            "switch_to_task_mode" -> {
+                AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.TASK_MODE)
+                AgentRuntimeState.requestUiNavigation(AppNavigationTarget.TASK_AGENT)
+                normalLiveVoiceLoopJob?.cancel()
+                normalLiveVoiceLoopJob = null
+                launchMainAppToForeground()
+                okJson("Switched to Task Mode successfully. Tell user in Hindi that Task Mode is now active.")
+            }
+
+            "open_app_tab" -> {
+                val rawTab = params.optString("target_tab").ifBlank { query }.trim().uppercase()
+                val target = when {
+                    rawTab.contains("TASK") -> AppNavigationTarget.TASK_AGENT
+                    rawTab.contains("NOTE") || rawTab.contains("PDF") -> AppNavigationTarget.NOTES_PDF
+                    rawTab.contains("BAND") || rawTab.contains("SOS") || rawTab.contains("DOC") -> AppNavigationTarget.BAND_HUB
+                    rawTab.contains("SET") || rawTab.contains("KEY") || rawTab.contains("PROVIDER") -> AppNavigationTarget.SETTINGS
+                    else -> AppNavigationTarget.NORMAL_AI
+                }
+                if (target == AppNavigationTarget.TASK_AGENT) {
+                    AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.TASK_MODE)
+                } else if (target == AppNavigationTarget.NORMAL_AI) {
+                    AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.NORMAL_MODE)
+                }
+                AgentRuntimeState.requestUiNavigation(target)
+                launchMainAppToForeground()
+                okJson("Opened ${target.name} screen in TapMind.")
+            }
+
+            "switch_translator" -> {
+                val dirUpper = params.optString("direction").ifBlank { query }.trim().uppercase()
+                val dir = when {
+                    dirUpper.contains("OFF") || dirUpper.contains("BAND") -> TranslatorDirection.OFF
+                    dirUpper.contains("EN_TO_HI") || dirUpper.contains("ENGLISH") -> TranslatorDirection.EN_TO_HI
+                    else -> TranslatorDirection.HI_TO_EN
+                }
+                AgentRuntimeState.setTranslatorMode(applicationContext, dir)
+                okJson("Translator mode set to ${dir.label}.")
+            }
+
+            "set_activation_mode" -> {
+                val rawMode = params.optString("mode").ifBlank { query }.trim().uppercase()
+                val actMode = when {
+                    rawMode.contains("ALWAYS") || rawMode.contains("LIVE") -> BandActivationMode.ALWAYS_ON_LIVE
+                    rawMode.contains("BUTTON") || rawMode.contains("CLICK") -> BandActivationMode.BAND_BUTTON
+                    else -> BandActivationMode.WAKE_WORD
+                }
+                AgentRuntimeState.setActivationMode(applicationContext, actMode)
+                withContext(Dispatchers.Main) { syncActivationModeEngine() }
+                okJson("Activation mode changed to ${actMode.title}.")
+            }
+
+            "set_wake_word" -> {
+                val enabled = params.optBoolean("enabled", true)
+                AgentRuntimeState.setHeyMindWakeWordEnabled(applicationContext, enabled)
+                withContext(Dispatchers.Main) { syncActivationModeEngine() }
+                okJson(if (enabled) "Hey Remind wake word ON kar diya gaya hai." else "Hey Remind wake word OFF kar diya gaya hai.")
+            }
+
+            "new_normal_chat" -> {
+                chatRepository.startNewNormalChatSession("New Normal AI Chat")
+                okJson("Naya Normal AI chat session start ho gaya hai.")
+            }
+
+            // ===== UTILITIES =====
+            "get_time_date_battery_band" -> {
+                val report = TapMindUtilityEngine.buildOfflineStatusReport(applicationContext)
+                okJson(report.displayText)
+            }
+
+            "set_study_timer" -> {
+                val mins = params.optInt("minutes", 10).coerceAtLeast(1)
+                val lbl = params.optString("label").trim().ifBlank { "Study Timer" }
+                withContext(Dispatchers.Main) { startStudyTimer(mins * 60, lbl) }
+                okJson("Started '$lbl' timer for $mins minutes.")
+            }
+
+            "cancel_study_timer" -> {
+                withContext(Dispatchers.Main) { cancelStudyTimer(speakConfirmation = false) }
+                okJson("Timer/alarm cancelled.")
+            }
+
+            "stop_alarm" -> {
+                withContext(Dispatchers.Main) { stopAlarmRinging(speakConfirmation = false, addStopChatMessage = false) }
+                okJson("Ringing alarm stopped.")
+            }
+
+            else -> errJson("Unknown app_control action: $action (category=$category)")
+        }
+    }
+
     private fun stopLectureRecordingAndGeneratePdf() {
         lectureTickerJob?.cancel()
         lectureTickerJob = null
@@ -1980,7 +2543,6 @@ class TapMindAgentService : Service() {
             syncActivationModeEngine()
             return
         }
-        // Keep wake lock active while long multi-part recordings transcribe & render to PDF
         acquireLongTaskWakeLock()
         serviceScope.launch {
             AgentRuntimeState.update {
@@ -1998,11 +2560,10 @@ class TapMindAgentService : Service() {
                 val savedEntity = NotesPdfGenerator.generateNotesAndPdfFromAudio(
                     context = applicationContext,
                     recorded = recorded,
-                    onProgress = { progressText ->
+                    onProgress = { progressStatus ->
                         AgentRuntimeState.update {
                             it.copy(
-                                isProcessingLecturePdf = true,
-                                liveStatusLine = progressText,
+                                liveStatusLine = progressStatus,
                                 activeActionBadge = "NOTES PDF 📄"
                             )
                         }

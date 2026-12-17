@@ -2,11 +2,13 @@ package com.example.agent
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
 import com.example.ai.UpfrontInputFieldSpec
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,6 +20,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 enum class AgentRunStatus {
     IDLE,
@@ -61,6 +64,25 @@ data class SavedDocumentRecord(
     val localFilePath: String = "",
     val backupFilePath: String = "",
     val savedAtMs: Long = System.currentTimeMillis()
+)
+
+enum class AppNavigationTarget {
+    TASK_AGENT,
+    NORMAL_AI,
+    NOTES_PDF,
+    BAND_HUB,
+    SETTINGS
+}
+
+data class PendingDocumentPickRequest(
+    val key: String,
+    val labelHindi: String,
+    val requestId: Long = System.currentTimeMillis()
+)
+
+data class PendingNavigationRequest(
+    val target: AppNavigationTarget,
+    val requestId: Long = System.currentTimeMillis()
 )
 
 data class PendingUpfrontInputPrompt(
@@ -140,6 +162,40 @@ object AgentRuntimeState {
 
     private val _state = MutableStateFlow(AgentLiveState())
     val state: StateFlow<AgentLiveState> = _state.asStateFlow()
+
+    private val _pendingDocumentPickRequest = MutableStateFlow<PendingDocumentPickRequest?>(null)
+    val pendingDocumentPickRequest: StateFlow<PendingDocumentPickRequest?> = _pendingDocumentPickRequest.asStateFlow()
+
+    private val _pendingNavigationRequest = MutableStateFlow<PendingNavigationRequest?>(null)
+    val pendingNavigationRequest: StateFlow<PendingNavigationRequest?> = _pendingNavigationRequest.asStateFlow()
+
+    fun requestDocumentPickFromPhone(key: String, labelHindi: String) {
+        val cleanLabel = labelHindi.trim().ifBlank { "Saved Document" }
+        val cleanKey = key.trim()
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9_]+"), "_")
+            .trim('_')
+            .ifBlank {
+                cleanLabel.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "_").trim('_')
+                    .ifBlank { "doc_${System.currentTimeMillis()}" }
+            }
+        _pendingDocumentPickRequest.value = PendingDocumentPickRequest(
+            key = cleanKey,
+            labelHindi = cleanLabel
+        )
+    }
+
+    fun clearPendingDocumentPickRequest() {
+        _pendingDocumentPickRequest.value = null
+    }
+
+    fun requestUiNavigation(target: AppNavigationTarget) {
+        _pendingNavigationRequest.value = PendingNavigationRequest(target = target)
+    }
+
+    fun clearPendingUiNavigation() {
+        _pendingNavigationRequest.value = null
+    }
 
     @Volatile
     private var vaultLoaded = false
@@ -599,7 +655,11 @@ object AgentRuntimeState {
     fun removeDocumentFromVault(context: Context, key: String) {
         ensureVaultLoaded(context)
         val appCtx = context.applicationContext
-        val existing = _state.value.savedDocuments[key]
+        val trimmedKey = key.trim()
+        val matchedKey = _state.value.savedDocuments.keys.firstOrNull {
+            it.equals(trimmedKey, ignoreCase = true)
+        } ?: trimmedKey
+        val existing = _state.value.savedDocuments[matchedKey]
         if (existing != null) {
             if (existing.localFilePath.isNotBlank()) {
                 runCatching { File(existing.localFilePath).delete() }
@@ -608,13 +668,201 @@ object AgentRuntimeState {
                 runCatching { File(existing.backupFilePath).delete() }
             }
         }
-        val updatedDocs = _state.value.savedDocuments - key
-        val updatedFields = _state.value.savedUserFields - key
+        val updatedDocs = _state.value.savedDocuments - matchedKey
+        val updatedFields = _state.value.savedUserFields - matchedKey
         _state.value = _state.value.copy(
             savedDocuments = updatedDocs,
             savedUserFields = updatedFields
         )
         persistDocumentsAndFieldsLocked(appCtx, updatedDocs, updatedFields)
+    }
+
+    fun removeSavedUserField(context: Context, keyOrQuery: String): String? {
+        ensureVaultLoaded(context)
+        val appCtx = context.applicationContext
+        val q = keyOrQuery.trim().lowercase(Locale.ROOT)
+        val matchedKey = _state.value.savedUserFields.keys.firstOrNull { it.lowercase(Locale.ROOT) == q }
+            ?: _state.value.savedUserFields.keys.firstOrNull { it.lowercase(Locale.ROOT).contains(q) }
+            ?: return null
+        val updatedFields = _state.value.savedUserFields - matchedKey
+        _state.value = _state.value.copy(savedUserFields = updatedFields)
+        persistDocumentsAndFieldsLocked(appCtx, _state.value.savedDocuments, updatedFields)
+        return matchedKey
+    }
+
+    fun findDocumentByQuery(context: Context, query: String): SavedDocumentRecord? {
+        ensureVaultLoaded(context)
+        val docs = _state.value.savedDocuments.values.toList()
+        if (docs.isEmpty()) return null
+        val q = query.trim().lowercase(Locale.ROOT)
+        if (q.isBlank()) return docs.maxByOrNull { it.savedAtMs }
+        return docs.firstOrNull { it.key.lowercase(Locale.ROOT) == q }
+            ?: docs.firstOrNull { it.labelHindi.lowercase(Locale.ROOT) == q }
+            ?: docs.firstOrNull {
+                it.key.lowercase(Locale.ROOT).contains(q) ||
+                    it.labelHindi.lowercase(Locale.ROOT).contains(q) ||
+                    it.displayName.lowercase(Locale.ROOT).contains(q)
+            }
+    }
+
+    fun saveTextDocumentToVault(
+        context: Context,
+        key: String,
+        labelHindi: String,
+        content: String,
+        extension: String = "txt"
+    ): SavedDocumentRecord? {
+        ensureVaultLoaded(context)
+        val cleanText = content.trim()
+        if (cleanText.isBlank()) return null
+        val appCtx = context.applicationContext
+        val safeLabel = labelHindi.trim().ifBlank { "TapMind Document" }
+        val cleanKey = key.trim()
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9_]+"), "_")
+            .trim('_')
+            .ifBlank {
+                safeLabel.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "_").trim('_')
+                    .ifBlank { "doc_${System.currentTimeMillis()}" }
+            }
+        val safeExt = extension.trim().lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "").ifBlank { "txt" }
+        val displayName = "${cleanKey}.$safeExt"
+        val mime = when (safeExt) {
+            "md" -> "text/markdown"
+            "json" -> "application/json"
+            else -> "text/plain"
+        }
+
+        val internalDir = File(appCtx.filesDir, DOC_VAULT_INTERNAL_DIR).apply { mkdirs() }
+        val targetFile = File(internalDir, "${cleanKey}_$displayName")
+        val backupFile = externalDocVaultDir(appCtx)?.let { File(it, "${cleanKey}_$displayName") }
+
+        return runCatching {
+            targetFile.writeText(cleanText, Charsets.UTF_8)
+            if (backupFile != null) {
+                runCatching { backupFile.writeText(cleanText, Charsets.UTF_8) }
+            }
+            val record = SavedDocumentRecord(
+                key = cleanKey,
+                labelHindi = safeLabel,
+                displayName = displayName,
+                mimeType = mime,
+                localFilePath = targetFile.absolutePath,
+                backupFilePath = backupFile?.takeIf { it.exists() }?.absolutePath.orEmpty(),
+                savedAtMs = System.currentTimeMillis()
+            )
+            val mergedDocs = _state.value.savedDocuments + (cleanKey to record)
+            val mergedFields = _state.value.savedUserFields + (cleanKey to "${record.labelHindi} (${record.displayName})")
+            _state.value = _state.value.copy(
+                savedDocuments = mergedDocs,
+                savedUserFields = mergedFields
+            )
+            persistDocumentsAndFieldsLocked(appCtx, mergedDocs, mergedFields)
+            record
+        }.getOrNull()
+    }
+
+    private fun resolveExistingDocFile(doc: SavedDocumentRecord): File? {
+        val primary = doc.localFilePath.takeIf { it.isNotBlank() }?.let { File(it) }
+        val backup = doc.backupFilePath.takeIf { it.isNotBlank() }?.let { File(it) }
+        return when {
+            primary != null && primary.exists() -> primary
+            backup != null && backup.exists() -> backup
+            else -> null
+        }
+    }
+
+    fun openSavedDocumentExternally(context: Context, query: String): Pair<Boolean, String> {
+        val doc = findDocumentByQuery(context, query)
+            ?: return false to "Document Vault me '$query' naam ka koi document nahi mila."
+        val file = resolveExistingDocFile(doc)
+            ?: return false to "'${doc.labelHindi}' ki file phone storage par missing hai."
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }.getOrNull() ?: return false to "FileProvider URI generate nahi ho saka."
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, doc.mimeType.ifBlank { "*/*" })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val launched = runCatching {
+            context.startActivity(
+                Intent.createChooser(viewIntent, "Open ${doc.labelHindi}").apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+            true
+        }.getOrDefault(false)
+        return if (launched) {
+            true to "📄 '${doc.labelHindi}' (${doc.displayName}) open kar diya gaya hai."
+        } else {
+            false to "Is file type (${doc.mimeType}) ko kholne wala app device par nahi mila."
+        }
+    }
+
+    /**
+     * Releases/Exports a vaulted document out to public Downloads/TapMind AND opens the system Share Sheet
+     * so user can save a public copy or send to WhatsApp/Email/Drive cleanly.
+     */
+    fun releaseOrShareSavedDocument(context: Context, query: String): Pair<Boolean, String> {
+        val doc = findDocumentByQuery(context, query)
+            ?: return false to "Document Vault me '$query' naam ka koi document nahi mila."
+        val file = resolveExistingDocFile(doc)
+            ?: return false to "'${doc.labelHindi}' ki file phone storage par missing hai."
+
+        var exportedDownloadPath = ""
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, doc.displayName)
+                    put(MediaStore.Downloads.MIME_TYPE, doc.mimeType.ifBlank { "application/octet-stream" })
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TapMind")
+                }
+                val resolver = context.contentResolver
+                val outUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (outUri != null) {
+                    resolver.openOutputStream(outUri)?.use { out ->
+                        file.inputStream().use { input -> input.copyTo(out) }
+                    }
+                    exportedDownloadPath = "Downloads/TapMind/${doc.displayName}"
+                }
+            }
+        }
+
+        val shareUri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }.getOrNull()
+        val launchedShare = if (shareUri != null) {
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = doc.mimeType.ifBlank { "*/*" }
+                putExtra(Intent.EXTRA_STREAM, shareUri)
+                putExtra(Intent.EXTRA_SUBJECT, doc.labelHindi)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching {
+                context.startActivity(
+                    Intent.createChooser(shareIntent, "Release / Share ${doc.labelHindi}").apply {
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+                true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        return when {
+            exportedDownloadPath.isNotBlank() && launchedShare ->
+                true to "📤 '${doc.labelHindi}' ko '$exportedDownloadPath' me release/export kar diya aur Share sheet bhi khol di gayi."
+            exportedDownloadPath.isNotBlank() ->
+                true to "📤 '${doc.labelHindi}' ko '$exportedDownloadPath' me release/export kar diya gaya."
+            launchedShare ->
+                true to "📤 '${doc.labelHindi}' ke liye Share sheet khol di gayi hai."
+            else ->
+                false to "'${doc.labelHindi}' ko release/share nahi kiya ja saka."
+        }
     }
 
     fun getSavedUserFieldsFormatted(): String {

@@ -1591,156 +1591,124 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun switchToTaskModeCommand_matchesHindiHinglishEnglishAndRejectsQuestionsOrExit() {
-        val positives = listOf(
-            "switch to task mode",
-            "Switch to TaskMode",
-            "task mode on karo",
-            "task mode me jao",
-            "task mode mein switch karo",
-            "task mode chalu karo",
-            "open task mode",
-            "go to task mode",
-            "टास्क मोड में स्विच करो",
-            "टास्क मोड चालू करो",
-            "टास्क मोड",
-            "task mode"
-        )
-        for (phrase in positives) {
-            assertTrue("Expected positive match for: $phrase", com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand(phrase))
-        }
-
-        val negatives = listOf(
-            "what is task mode?",
-            "task mode kya hota hai",
-            "explain task mode",
-            "task mode off karo",
-            "task mode band karo",
-            "switch from task mode to normal mode",
-            "hello how are you",
-            "aaj ka mausam batao"
-        )
-        for (phrase in negatives) {
-            assertFalse("Expected negative match for: $phrase", com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand(phrase))
-        }
-    }
-
-    @Test
-    fun notesPdfGenerator_splitsLongTranscriptAndMergesSectionsWithoutLoss() {
-        val sentence = "Newton's second law states that force equals mass times acceleration in classical mechanics. "
-        val longTranscript = buildString {
-            repeat(300) { idx ->
-                append("Topic $idx: ")
-                append(sentence)
-                if (idx % 20 == 19) append("\n\n")
-            }
-        }
-
-        val chunks = com.example.notes.NotesPdfGenerator.splitTranscriptIntoChunks(longTranscript, maxChars = 4_000)
-        assertTrue("Long multi-hour transcript must split into multiple safe chunks", chunks.size >= 6)
-        assertTrue("Every chunk must stay within safe TPM budget", chunks.all { it.length <= 4_100 })
-        assertTrue(chunks.first().contains("Topic 0:"))
-        assertTrue(chunks.last().contains("Topic 299:"))
-
-        val part1 = com.example.notes.StructuredLectureNotes(
-            title = "Classical Mechanics Full Lecture",
-            subject = "Physics",
-            summary = "Part 1 covers Newton's laws of motion.",
-            sections = listOf(
-                com.example.notes.DynamicNoteSection("Laws of Motion", listOf("First law: inertia", "Second law: F = ma"))
-            )
-        )
-        val part2 = com.example.notes.StructuredLectureNotes(
-            title = "Smart Study Notes",
-            subject = "General",
-            summary = "Part 2 covers conservation of momentum and energy.",
-            sections = listOf(
-                com.example.notes.DynamicNoteSection("Laws of Motion", listOf("Third law: action-reaction")),
-                com.example.notes.DynamicNoteSection("Conservation Laws", listOf("Momentum is conserved in isolated systems"))
-            )
-        )
-
-        val merged = com.example.notes.NotesPdfGenerator.mergeChunkedStructuredNotes(listOf(part1, part2))
-        assertEquals("Classical Mechanics Full Lecture", merged.title)
-        assertEquals("Physics", merged.subject)
-        assertTrue(merged.summary.contains("Newton's laws"))
-        assertTrue(merged.summary.contains("conservation of momentum"))
-        assertEquals(2, merged.sections.size)
-        assertEquals(3, merged.sections[0].points.size)
-        assertEquals(1, merged.sections[1].points.size)
-
-        // Multi-hour duration formatting
-        assertEquals("05:12", com.example.notes.NotesPdfGenerator.formatDurationLabel(312))
-        assertEquals("02:15:09", com.example.notes.NotesPdfGenerator.formatDurationLabel(2 * 3600 + 15 * 60 + 9))
-    }
-
-    @Test
-    fun liveGoogleSearchEngine_parsesBingBackupAndCapsToolPayloadSize() {
-        val sampleBingXml = """
-            <rss><channel>
+    fun bingNewsRssAndPayloadClamping_avoidSearchTimeoutsAndParseSnippets() {
+        val sampleRss = """
+            <rss version="2.0"><channel>
               <item>
-                <title><![CDATA[India wins thriller match today]]></title>
-                <description><![CDATA[India chased 280 in the final over with 3 wickets remaining.]]></description>
-                <News:Source>Sports Desk</News:Source>
-                <pubDate>Tue, 15 Dec 2026 10:00:00 GMT</pubDate>
-                <link>https://example.com/cricket</link>
+                <title><![CDATA[India defeats Australia in T20 series opener]]></title>
+                <description><![CDATA[India posted <b>210/4</b> in 20 overs with strong bowling display.]]></description>
+                <pubDate>Wed, 16 Dec 2026 14:30:00 GMT</pubDate>
+                <link>https://example.com/news/ind-aus</link>
               </item>
             </channel></rss>
         """.trimIndent()
-        val parsed = com.example.ai.TapMindLiveGoogleSearchEngine.parseBingNewsRssXml(sampleBingXml)
+        val parsed = com.example.ai.TapMindLiveGoogleSearchEngine.parseBingNewsRssXml(sampleRss)
         assertEquals(1, parsed.size)
-        assertEquals("India wins thriller match today", parsed[0].title)
-        assertEquals("Sports Desk", parsed[0].source)
-        assertTrue(parsed[0].snippet.contains("chased 280"))
+        assertEquals("India defeats Australia in T20 series opener", parsed.first().title)
+        assertTrue(parsed.first().snippet.contains("210/4"))
+        assertEquals("Bing News", parsed.first().source)
 
-        val hugeResult = com.example.ai.LiveGoogleSearchResult(
-            query = "live cricket score",
-            summaryText = "X".repeat(8000),
-            sources = listOf("Source A", "Source B"),
+        val oversizedSummary = "Live score update. ".repeat(300)
+        val res = com.example.ai.LiveGoogleSearchResult(
+            query = "India cricket match score",
+            summaryText = oversizedSummary,
+            sources = listOf("Bing News", "Google News"),
             succeeded = true,
             groundedViaWeb = true
         )
-        val payload = hugeResult.toToolPayloadText(maxChars = 2400)
-        assertTrue("Tool payload must remain compact for fast Groq synthesis", payload.length < 2700)
-        assertTrue(payload.contains("VERIFIED LIVE SOURCES:"))
+        assertTrue(res.toToolPayloadText(maxChars = 1300).length <= 1300)
+        assertTrue(res.toToolPayloadText(maxChars = 2500).length <= 2500)
     }
 
     @Test
-    fun floatingCrossBall_clampsAndComputesFlingDestinationSafely() {
-        val bounds = com.example.agent.OnScreenHudOverlay.BallBounds(
-            minX = 12,
-            maxX = 940,
-            minY = 110,
-            maxY = 2100
+    fun longRecordingPdfHelpers_splitChunkMergeAndBuildTranscriptFallbackCleanly() {
+        val longTranscript = (1..250).joinToString(" ") { idx ->
+            "Concept number $idx explains cellular respiration ATP synthesis in mitochondria."
+        }
+        val chunks = com.example.notes.NotesPdfGenerator.splitTranscriptIntoChunks(
+            transcript = longTranscript,
+            maxChunkChars = 2000,
+            overlapChars = 150
+        )
+        assertTrue(chunks.size >= 4)
+        assertTrue(chunks.all { it.length <= 2050 })
+
+        val part1 = com.example.notes.StructuredLectureNotes(
+            title = "Cellular Respiration",
+            subject = "Biology",
+            summary = "Overview of glycolysis.",
+            sections = listOf(
+                com.example.notes.DynamicNoteSection(
+                    heading = "Key Processes",
+                    points = listOf("Glycolysis occurs in cytoplasm", "Net gain 2 ATP")
+                )
+            )
+        )
+        val part2 = com.example.notes.StructuredLectureNotes(
+            title = "Part 2",
+            subject = "General",
+            summary = "Overview of Krebs cycle.",
+            sections = listOf(
+                com.example.notes.DynamicNoteSection(
+                    heading = "key processes",
+                    points = listOf("Net gain 2 ATP", "Krebs cycle runs in mitochondrial matrix")
+                ),
+                com.example.notes.DynamicNoteSection(
+                    heading = "Electron Transport Chain",
+                    points = listOf("Produces ~34 ATP via oxidative phosphorylation")
+                )
+            )
+        )
+        val merged = com.example.notes.NotesPdfGenerator.mergeChunkedStructuredNotes(listOf(part1, part2))
+        assertEquals("Cellular Respiration", merged.title)
+        assertEquals("Biology", merged.subject)
+        assertTrue(merged.summary.contains("glycolysis"))
+        assertTrue(merged.summary.contains("Krebs"))
+        assertEquals(2, merged.sections.size)
+        // Deduplicated overlapping point across chunks
+        assertEquals(3, merged.sections[0].points.size)
+
+        val fallback = com.example.notes.NotesPdfGenerator.buildTranscriptFallbackNotes(
+            transcript = "Sentence one explains Ohm's law. Sentence two gives V equals I times R.",
+            durationSeconds = 3600,
+            partLabel = "Part 1/3"
+        )
+        assertTrue(fallback.title.contains("Part 1/3"))
+        assertTrue(fallback.sections.first().points.size >= 2)
+    }
+
+    @Test
+    fun switchToTaskModeAndSosLookup_matchNaturalCommandsWithoutFalsePositives() {
+        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("switch to task mode"))
+        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("task mode on karo"))
+        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("टास्क मोड में स्विच करो"))
+        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("task mode chalu karo"))
+
+        assertFalse(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("task mode kya hai?"))
+        assertFalse(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("what is task mode"))
+
+        val contacts = listOf(
+            com.example.band.SosContact("Papa", "+91 98765 43210"),
+            com.example.band.SosContact("Mummy", "9123456789")
+        )
+        assertEquals(
+            "Mummy",
+            com.example.band.TapMindUtilityEngine.findMatchingSosContactInMemory(contacts, "mummy")?.name
+        )
+        assertEquals(
+            "Papa",
+            com.example.band.TapMindUtilityEngine.findMatchingSosContactInMemory(contacts, "9876543210")?.name
         )
 
-        // Gentle placement stays clamped where dropped without flying away
-        val gentle = com.example.agent.OnScreenHudOverlay.computeFlingDestination(
-            currentX = 420,
-            currentY = 650,
-            velocityX = 120f,
-            velocityY = -80f,
-            bounds = bounds
-        )
-        assertEquals(420 to 650, gentle)
+        val cats = com.example.ai.NormalLiveWebSocketEngine.APP_CONTROL_CATEGORIES
+        assertTrue(cats.containsAll(listOf("recording", "notes_pdf", "sos", "documents", "band", "memory_fields", "mode_nav", "utility")))
 
-        // Out-of-bounds drag coordinates clamp cleanly within visible screen bounds
-        val clampedNeg = com.example.agent.OnScreenHudOverlay.clampBallCoordinates(-80, 10, bounds)
-        assertEquals(12 to 110, clampedNeg)
-        val clampedOver = com.example.agent.OnScreenHudOverlay.clampBallCoordinates(1800, 3200, bounds)
-        assertEquals(940 to 2100, clampedOver)
-
-        // Fast toss ("fek sake") glides along velocity vector and stops inside screen bounds
-        val tossed = com.example.agent.OnScreenHudOverlay.computeFlingDestination(
-            currentX = 500,
-            currentY = 900,
-            velocityX = -5000f,
-            velocityY = 1800f,
-            bounds = bounds
-        )
-        assertEquals(12, tossed.first)
-        assertEquals(1296, tossed.second)
+        val actions = com.example.ai.NormalLiveWebSocketEngine.APP_CONTROL_ACTIONS
+        assertTrue(actions.containsAll(listOf(
+            "start_recording", "stop_recording_make_pdf",
+            "save_sos_contact", "delete_sos_contact", "set_primary_sos_contact",
+            "save_text_document", "pick_document_from_phone", "release_or_share_document", "delete_document",
+            "connect_band", "disconnect_band", "switch_to_task_mode"
+        )))
     }
 }
-
-

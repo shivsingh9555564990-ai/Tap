@@ -10,6 +10,8 @@ import com.example.agent.AgentLiveState
 import com.example.agent.AgentRuntimeState
 import com.example.agent.BandActivationMode
 import com.example.agent.LectureMicSource
+import com.example.agent.PendingDocumentPickRequest
+import com.example.agent.PendingNavigationRequest
 import com.example.agent.SavedDocumentRecord
 import com.example.agent.PermissionStatusReport
 import com.example.agent.PermissionUtils
@@ -102,6 +104,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         )
 
     val agentLiveState: StateFlow<AgentLiveState> = AgentRuntimeState.state
+    val pendingDocumentPickRequest: StateFlow<PendingDocumentPickRequest?> = AgentRuntimeState.pendingDocumentPickRequest
+    val pendingNavigationRequest: StateFlow<PendingNavigationRequest?> = AgentRuntimeState.pendingNavigationRequest
 
     val bandState: StateFlow<BluetoothBandState> = bandManager.state
 
@@ -158,6 +162,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         AgentRuntimeState.ensureVaultLoaded(application)
         bandManager.startMonitoring()
         bandManager.refreshState()
+        viewModelScope.launch {
+            TapMindUtilityEngine.sosContactsFlow.collect { updated ->
+                _sosContacts.value = updated
+                val primary = updated.firstOrNull()
+                _guardianName.value = primary?.name.orEmpty()
+                _guardianPhone.value = primary?.phone.orEmpty()
+            }
+        }
         refreshPermissions()
         if (AgentRuntimeState.state.value.isHeyMindWakeWordEnabled &&
             PermissionUtils.isMicrophonePermissionGranted(application)
@@ -316,6 +328,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearBandHubFeedback() {
         AgentRuntimeState.update { it.copy(lastBandHubFeedback = "") }
+    }
+
+    fun clearPendingDocumentPickRequest() {
+        AgentRuntimeState.clearPendingDocumentPickRequest()
+    }
+
+    fun clearPendingUiNavigation() {
+        AgentRuntimeState.clearPendingUiNavigation()
     }
 
     // Long-Term Memory CRUD

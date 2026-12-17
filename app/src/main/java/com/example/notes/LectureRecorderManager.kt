@@ -110,7 +110,7 @@ class LectureRecorderManager(
                     outputFormat = MediaRecorder.OutputFormat.MPEG_4,
                     audioEncoder = MediaRecorder.AudioEncoder.AAC,
                     sampleRate = 44_100,
-                    bitRate = 48_000,
+                    bitRate = 64_000,
                     fileExt = "m4a"
                 )
             )
