@@ -65,6 +65,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Settings
@@ -419,7 +420,29 @@ fun TapMindChatScreen(
                     viewModel.clearProviderStatusMessage()
                     showProviderSheet = true
                 },
-                onToggleMute = { viewModel.toggleVoiceMute() }
+                onToggleMute = { viewModel.toggleVoiceMute() },
+                onMinimizeToFloatingOrb = {
+                    val canDrawOrb = com.example.agent.TapMindAccessibilityService.instance.value != null ||
+                        PermissionUtils.isOverlayPermissionGranted(context)
+                    if (!canDrawOrb) {
+                        android.widget.Toast.makeText(
+                            context,
+                            "Floating AI Orb ke liye Display Over Other Apps permission Allow karein.",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                        PermissionUtils.openOverlaySettingsDirect(context)
+                    } else {
+                        com.example.agent.TapMindAgentService.enterFloatingSkydiveMode(context)
+                        val moved = (context as? Activity)?.moveTaskToBack(true) == true
+                        if (!moved) {
+                            val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                                addCategory(Intent.CATEGORY_HOME)
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                            }
+                            runCatching { context.startActivity(homeIntent) }
+                        }
+                    }
+                }
             )
         },
         bottomBar = {
@@ -935,6 +958,8 @@ fun TapMindChatScreen(
             fetchedModelsByProvider = fetchedModelsByProvider,
             isFetchingModels = isFetchingModels,
             statusMessage = providerStatusMessage,
+            isFloatingTtsModeEnabled = liveState.isFloatingTtsModeEnabled,
+            onToggleFloatingTtsMode = { enabled -> viewModel.setFloatingTtsModeEnabled(enabled) },
             onFetchModels = { draft, targetMode -> viewModel.fetchModelsForDraft(draft, targetMode) },
             onSaveAndRunDirect = { updated -> viewModel.saveProviderConfigAndRunDirect(updated) },
             onReloadPreloadedKey = { viewModel.reloadPreloadedGroqKey() },
@@ -977,7 +1002,8 @@ private fun TapMindTopHeader(
     onNewChat: () -> Unit,
     onOpenChatSessions: () -> Unit,
     onOpenProviderSettings: () -> Unit,
-    onToggleMute: () -> Unit
+    onToggleMute: () -> Unit,
+    onMinimizeToFloatingOrb: () -> Unit
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -1112,6 +1138,17 @@ private fun TapMindTopHeader(
                         },
                         contentDescription = if (liveState.isVoiceMuted) "Unmute Voice" else "Mute Voice",
                         tint = if (liveState.isVoiceMuted) TapMindWarningAmber else TapMindCyan
+                    )
+                }
+
+                IconButton(
+                    onClick = onMinimizeToFloatingOrb,
+                    modifier = Modifier.testTag("minimize_floating_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PictureInPictureAlt,
+                        contentDescription = stringResource(R.string.minimize_floating_desc),
+                        tint = TapMindCyan
                     )
                 }
             }

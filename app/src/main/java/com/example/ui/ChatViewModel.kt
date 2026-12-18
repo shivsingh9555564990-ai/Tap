@@ -155,10 +155,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     init {
         AiProviderConfigStore.init(application)
         val initialCfg = AiProviderConfigStore.current()
-        val initialModels = initialCfg.groqProfile.cachedFetchedModels.ifEmpty {
-            listOfNotNull(initialCfg.selectedModel.takeIf { it.isNotBlank() })
+        val initialGroqModels = initialCfg.groqProfile.cachedFetchedModels.ifEmpty {
+            listOfNotNull(initialCfg.groqProfile.selectedModel.takeIf { it.isNotBlank() })
         }
-        _fetchedModelsByProvider.value = mapOf(AiProviderMode.GROQ_API to initialModels)
+        val initialCustomModels = initialCfg.customBaseUrlProfile.cachedFetchedModels.ifEmpty {
+            listOfNotNull(initialCfg.customBaseUrlProfile.selectedModel.takeIf { it.isNotBlank() })
+        }
+        _fetchedModelsByProvider.value = mapOf(
+            AiProviderMode.GROQ_API to initialGroqModels,
+            AiProviderMode.CUSTOM_BASE_URL to initialCustomModels
+        )
         AgentRuntimeState.ensureVaultLoaded(application)
         bandManager.startMonitoring()
         bandManager.refreshState()
@@ -176,25 +182,42 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         ) {
             TapMindAgentService.sendControlAction(application, TapMindAgentService.ACTION_SYNC_WAKE_WORD)
         }
+        if (AgentRuntimeState.state.value.activeAppMode == TapMindAppMode.TASK_MODE) {
+            TapMindAgentService.prewarmTaskLiveSocket(application)
+        }
         AgentRuntimeState.update { it.copy(activeModel = initialCfg.shortBadgeLabel()) }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 repository.ensureActiveSessionInitialized()
                 repository.ensureActiveNormalSessionInitialized()
                 val cfg = AiProviderConfigStore.current()
-                if (cfg.groqProfile.primaryApiKey().isNotBlank()) {
-                    val fetchedResult = SuperAvonAiClient.fetchAvailableModelsForConfig(cfg)
+                val activeMode = if (cfg.mode == AiProviderMode.CUSTOM_BASE_URL) {
+                    AiProviderMode.CUSTOM_BASE_URL
+                } else {
+                    AiProviderMode.GROQ_API
+                }
+                val canAutoFetch = activeMode == AiProviderMode.CUSTOM_BASE_URL ||
+                    cfg.groqProfile.primaryApiKey().isNotBlank()
+                if (canAutoFetch) {
+                    val fetchedResult = SuperAvonAiClient.fetchAvailableModelsForConfig(cfg, activeMode)
                     val liveModels = fetchedResult.getOrNull().orEmpty()
                     if (liveModels.isNotEmpty()) {
-                        val chosenModel = cfg.selectedModel.takeIf { it.isNotBlank() && liveModels.contains(it) }
-                            ?: liveModels.first()
+                        val explicit = cfg.profileFor(activeMode).selectedModel.trim()
+                        val chosenModel = if (activeMode == AiProviderMode.CUSTOM_BASE_URL && explicit.isNotBlank()) {
+                            explicit
+                        } else {
+                            com.example.ai.TapMindDirectAiFallback.pickDefaultGroqModel(
+                                availableModels = liveModels,
+                                explicitSelection = explicit
+                            )
+                        }
                         AiProviderConfigStore.updateProfileCacheAndSave(
                             context = getApplication(),
-                            targetMode = AiProviderMode.GROQ_API,
+                            targetMode = activeMode,
                             fetchedModels = liveModels,
                             selectedModel = chosenModel
                         )
-                        _fetchedModelsByProvider.value = mapOf(AiProviderMode.GROQ_API to liveModels)
+                        _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (activeMode to liveModels)
                     }
                 }
                 AgentRuntimeState.update { it.copy(activeModel = AiProviderConfigStore.current().shortBadgeLabel()) }
@@ -202,9 +225,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setFloatingTtsModeEnabled(enabled: Boolean) {
+        AgentRuntimeState.setFloatingTtsModeEnabled(getApplication(), enabled)
+        if (!enabled) {
+            maleVoiceTtsEngine.stopSpeaking()
+        }
+    }
+
     // Dual-Mode, Auto-Routing & Persistent Normal Live WebSocket Controls
     fun selectAppMode(mode: TapMindAppMode) {
         AgentRuntimeState.setActiveAppMode(getApplication(), mode)
+        if (mode == TapMindAppMode.TASK_MODE) {
+            TapMindAgentService.prewarmTaskLiveSocket(getApplication())
+        }
     }
 
     fun setAutoIntentRoutingEnabled(enabled: Boolean) {
@@ -533,20 +566,82 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun normalizeDraftForGroq(draftConfig: AiProviderConfig): AiProviderConfig {
-        val cleanedGroq = draftConfig.groqProfile.sanitizedForPersistence(forGeminiTask = false)
+        val safeMode = if (draftConfig.mode == AiProviderMode.CUSTOM_BASE_URL) {
+            AiProviderMode.CUSTOM_BASE_URL
+        } else {
+            AiProviderMode.GROQ_API
+        }
+        val cleanedGroq = draftConfig.groqProfile
+            .sanitizedForPersistence(forGeminiTask = false)
+            .copy(baseUrl = AiProviderConfig.GROQ_BASE_URL)
+        val cleanedCustom = draftConfig.customBaseUrlProfile
+            .sanitizedForPersistence(forGeminiTask = false, allowGeminiModels = true)
+            .let { prof ->
+                prof.copy(
+                    baseUrl = AiProviderConfigStore.normalizeBaseUrl(
+                        prof.baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL },
+                        fallback = AiProviderConfig.CUSTOM_BASE_URL
+                    )
+                )
+            }
         val cleanedGemini = draftConfig.geminiTaskProfile.sanitizedForPersistence(forGeminiTask = true)
         return AiProviderConfig(
-            mode = AiProviderMode.GROQ_API,
+            mode = safeMode,
             groqProfile = cleanedGroq,
+            customBaseUrlProfile = cleanedCustom,
             geminiTaskProfile = cleanedGemini
         )
     }
 
     fun fetchModelsForDraft(
         draftConfig: AiProviderConfig,
-        @Suppress("UNUSED_PARAMETER") targetMode: AiProviderMode = AiProviderMode.GROQ_API
+        targetMode: AiProviderMode = draftConfig.mode
     ) {
         viewModelScope.launch {
+            val activeTarget = if (targetMode == AiProviderMode.CUSTOM_BASE_URL) {
+                AiProviderMode.CUSTOM_BASE_URL
+            } else {
+                AiProviderMode.GROQ_API
+            }
+            val normalizedDraft = normalizeDraftForGroq(draftConfig)
+
+            if (activeTarget == AiProviderMode.CUSTOM_BASE_URL) {
+                val baseUrl = normalizedDraft.customBaseUrlProfile.baseUrl
+                    .ifBlank { AiProviderConfig.CUSTOM_BASE_URL }
+                val keys = normalizedDraft.customBaseUrlProfile.apiKeys
+                _isFetchingModels.value = true
+                _providerStatusMessage.value = "Fetching live models from $baseUrl..."
+                val result = com.example.ai.TapMindDirectAiFallback.fetchModelsForEndpoint(
+                    baseUrl = baseUrl,
+                    apiKeys = keys,
+                    selectedKeyIndex = normalizedDraft.customBaseUrlProfile.selectedKeyIndex,
+                    filterGroqChatOnly = false
+                )
+                result.onSuccess { fetchRes ->
+                    val liveModels = fetchRes.models
+                    val chosenModel = normalizedDraft.customBaseUrlProfile.selectedModel.trim()
+                        .ifBlank { liveModels.firstOrNull().orEmpty() }
+                    _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (AiProviderMode.CUSTOM_BASE_URL to liveModels)
+                    AiProviderConfigStore.updateAndSave(
+                        getApplication(),
+                        normalizedDraft.copy(
+                            customBaseUrlProfile = normalizedDraft.customBaseUrlProfile.copy(
+                                baseUrl = baseUrl,
+                                cachedFetchedModels = liveModels,
+                                selectedModel = chosenModel,
+                                selectedKeyIndex = fetchRes.activeKeyIndex
+                            )
+                        )
+                    )
+                    AgentRuntimeState.update { it.copy(activeModel = AiProviderConfigStore.current().shortBadgeLabel()) }
+                    _providerStatusMessage.value = "✅ Loaded ${liveModels.size} live models from $baseUrl (${fetchRes.latencyMs}ms)"
+                }.onFailure { err ->
+                    _providerStatusMessage.value = "Could not fetch models from $baseUrl: ${err.message ?: "Check Base URL or internet"}"
+                }
+                _isFetchingModels.value = false
+                return@launch
+            }
+
             val rawKeys = draftConfig.groqProfile.apiKeys.map { it.trim() }.filter { it.isNotBlank() }
             if (rawKeys.isEmpty()) {
                 _providerStatusMessage.value = "⚠️ Add at least one Groq API Key (gsk_...) above."
@@ -556,7 +651,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 _providerStatusMessage.value = "⚠️ Gemini keys are removed — paste a Groq API key (gsk_...)."
                 return@launch
             }
-            val normalizedDraft = normalizeDraftForGroq(draftConfig)
             val keys = normalizedDraft.groqProfile.apiKeys
             _isFetchingModels.value = true
             _providerStatusMessage.value = "Fetching live Groq models (${keys.size} key(s))..."
@@ -566,9 +660,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
             result.onSuccess { fetchRes ->
                 val liveModels = fetchRes.models
-                val chosenModel = normalizedDraft.selectedModel.takeIf { it.isNotBlank() && liveModels.contains(it) }
+                val chosenModel = normalizedDraft.groqProfile.selectedModel.takeIf { it.isNotBlank() && liveModels.contains(it) }
                     ?: liveModels.firstOrNull().orEmpty()
-                _fetchedModelsByProvider.value = mapOf(AiProviderMode.GROQ_API to liveModels)
+                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (AiProviderMode.GROQ_API to liveModels)
                 AiProviderConfigStore.updateProfileCacheAndSave(
                     context = getApplication(),
                     targetMode = AiProviderMode.GROQ_API,
@@ -599,6 +693,44 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         val hasGeminiKey = savedCfg.geminiTaskProfile.primaryApiKey().isNotBlank()
         val hasGroqKey = savedCfg.groqProfile.primaryApiKey().isNotBlank()
+
+        if (savedCfg.mode == AiProviderMode.CUSTOM_BASE_URL) {
+            val baseUrl = savedCfg.customBaseUrlProfile.baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL }
+            _providerStatusMessage.value = if (activeModelId.isNotBlank()) {
+                "✅ Saved SuperAvon Base URL ($activeModelId) — refreshing live models..."
+            } else {
+                "✅ Saved SuperAvon Base URL — fetching live models..."
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                _isFetchingModels.value = true
+                val result = com.example.ai.TapMindDirectAiFallback.fetchModelsForEndpoint(
+                    baseUrl = baseUrl,
+                    apiKeys = savedCfg.customBaseUrlProfile.apiKeys,
+                    selectedKeyIndex = savedCfg.customBaseUrlProfile.selectedKeyIndex,
+                    filterGroqChatOnly = false
+                )
+                result.onSuccess { fetchRes ->
+                    val liveModels = fetchRes.models
+                    val finalModel = activeModelId.trim().ifBlank { liveModels.firstOrNull().orEmpty() }
+                    AiProviderConfigStore.updateProfileCacheAndSave(
+                        context = getApplication(),
+                        targetMode = AiProviderMode.CUSTOM_BASE_URL,
+                        fetchedModels = liveModels,
+                        selectedModel = finalModel,
+                        selectedKeyIndex = fetchRes.activeKeyIndex
+                    )
+                    _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (AiProviderMode.CUSTOM_BASE_URL to liveModels)
+                    val updatedNow = AiProviderConfigStore.current()
+                    AgentRuntimeState.update { it.copy(activeModel = updatedNow.shortBadgeLabel()) }
+                    val geminiNote = if (hasGeminiKey) "Task: Gemini 4 Live ✓ • " else ""
+                    _providerStatusMessage.value = "✅ ${geminiNote}Normal/Orb: ${updatedNow.selectedModel} (${liveModels.size} live models, ${fetchRes.latencyMs}ms)"
+                }.onFailure { err ->
+                    _providerStatusMessage.value = "Saved Base URL${if (activeModelId.isNotBlank()) " ($activeModelId)" else ""}, model fetch failed: ${err.message ?: "Check Base URL"}"
+                }
+                _isFetchingModels.value = false
+            }
+            return
+        }
 
         if (!hasGroqKey) {
             _providerStatusMessage.value = when {
@@ -631,7 +763,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     selectedModel = finalModel,
                     selectedKeyIndex = fetchRes.activeKeyIndex
                 )
-                _fetchedModelsByProvider.value = mapOf(AiProviderMode.GROQ_API to liveModels)
+                _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (AiProviderMode.GROQ_API to liveModels)
                 val updatedNow = AiProviderConfigStore.current()
                 AgentRuntimeState.update { it.copy(activeModel = updatedNow.shortBadgeLabel()) }
                 val geminiNote = if (hasGeminiKey) "Task: Gemini 4 Live ✓ • " else ""

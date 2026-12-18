@@ -54,10 +54,10 @@ object TapMindDirectAiFallback {
         OkHttpClient.Builder()
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(50, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
-            .callTimeout(60, TimeUnit.SECONDS)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(65, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .callTimeout(75, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -84,9 +84,20 @@ object TapMindDirectAiFallback {
     fun missingSetupGuidanceHindi(): String =
         "🔑 Groq API Key सेव नहीं है। Settings (⚙️) में अपनी Groq Key (gsk_...) डालें — TapMind तुरंत चलेगा!"
 
-    internal fun buildChatCompletionsUrl(): String = "${AiProviderConfig.GROQ_BASE_URL}/chat/completions"
+    internal fun buildChatCompletionsUrl(baseUrl: String = AiProviderConfig.GROQ_BASE_URL): String {
+        val clean = baseUrl.trim().trimEnd('/').ifBlank { AiProviderConfig.GROQ_BASE_URL }
+        return if (clean.endsWith("/chat/completions", ignoreCase = true)) clean else "$clean/chat/completions"
+    }
 
-    internal fun buildModelsUrl(): String = "${AiProviderConfig.GROQ_BASE_URL}/models"
+    internal fun buildModelsUrl(baseUrl: String = AiProviderConfig.GROQ_BASE_URL): String {
+        val clean = baseUrl.trim().trimEnd('/').ifBlank { AiProviderConfig.GROQ_BASE_URL }
+        return when {
+            clean.endsWith("/models", ignoreCase = true) -> clean
+            clean.endsWith("/chat/completions", ignoreCase = true) ->
+                clean.removeSuffix("/chat/completions") + "/models"
+            else -> "$clean/models"
+        }
+    }
 
     internal fun buildAudioTranscriptionsUrl(): String = "${AiProviderConfig.GROQ_BASE_URL}/audio/transcriptions"
 
@@ -99,14 +110,27 @@ object TapMindDirectAiFallback {
     private var cachedLiveWhisperModels: List<String> = emptyList()
 
     internal fun parseAllActiveGroqModelIds(rawJson: String): List<String> {
-        val root = runCatching { pureJson.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return emptyList()
-        val data = root["data"] as? JsonArray ?: return emptyList()
+        val trimmed = rawJson.trim()
+        if (trimmed.isBlank()) return emptyList()
+        val data = if (trimmed.startsWith("[")) {
+            runCatching { pureJson.parseToJsonElement(trimmed) as? JsonArray }.getOrNull()
+        } else {
+            val root = runCatching { pureJson.parseToJsonElement(trimmed).jsonObject }.getOrNull() ?: return emptyList()
+            (root["data"] as? JsonArray) ?: (root["models"] as? JsonArray)
+        } ?: return emptyList()
         val rawIds = mutableListOf<String>()
         for (el in data) {
+            if (el is JsonPrimitive) {
+                el.contentOrNull?.trim()?.takeIf { it.isNotBlank() }?.let { rawIds.add(it) }
+                continue
+            }
             val item = el as? JsonObject ?: continue
             val active = (item["active"] as? JsonPrimitive)?.booleanOrNull ?: true
             if (!active) continue
-            val id = (item["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val id = ((item["id"] as? JsonPrimitive)?.contentOrNull
+                ?: (item["name"] as? JsonPrimitive)?.contentOrNull)
+                ?.trim()
+                .orEmpty()
             if (id.isNotBlank()) rawIds.add(id)
         }
         return rawIds.distinct()
@@ -119,6 +143,18 @@ object TapMindDirectAiFallback {
             cachedLiveWhisperModels = whisperIds
         }
         return SuperAvonAiClient.rankModels(allIds)
+    }
+
+    internal fun parseEndpointModelsResponse(
+        rawJson: String,
+        filterGroqChatOnly: Boolean
+    ): List<String> {
+        if (filterGroqChatOnly) return parseGroqModelsResponse(rawJson)
+        return parseAllActiveGroqModelIds(rawJson)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .sorted()
     }
 
     internal fun isModelUnavailableError(httpErr: GroqHttpException): Boolean {
@@ -137,62 +173,156 @@ object TapMindDirectAiFallback {
      */
     suspend fun recoverLiveModelAfterModelNotFound(
         apiKey: String,
-        failedModelId: String
+        failedModelId: String,
+        baseUrl: String = AiProviderConfig.GROQ_BASE_URL
     ): String? = withContext(Dispatchers.IO) {
-        val fetched = fetchGroqModels(listOf(apiKey), 0).getOrNull() ?: return@withContext null
+        val keys = if (apiKey.isBlank()) emptyList() else listOf(apiKey)
+        val isGroq = baseUrl.trim().trimEnd('/').equals(AiProviderConfig.GROQ_BASE_URL, ignoreCase = true)
+        val fetched = fetchModelsForEndpoint(
+            baseUrl = baseUrl,
+            apiKeys = keys,
+            selectedKeyIndex = 0,
+            filterGroqChatOnly = isGroq
+        ).getOrNull() ?: return@withContext null
         val replacement = fetched.models.firstOrNull { !it.equals(failedModelId, ignoreCase = true) }
             ?: fetched.models.firstOrNull()
             ?: return@withContext null
+        val targetMode = if (isGroq) {
+            AiProviderMode.GROQ_API
+        } else {
+            AiProviderConfigStore.current().mode
+        }
         AiProviderConfigStore.updateInMemoryOnly(
             fetchedModels = fetched.models,
-            selectedModel = replacement
+            selectedModel = replacement,
+            targetMode = targetMode
         )
-        Log.w(TAG, "Recovered from unavailable Groq model '$failedModelId' -> live model '$replacement'")
+        Log.w(TAG, "Recovered from unavailable model '$failedModelId' -> live model '$replacement'")
         replacement
     }
 
+    internal fun pickDefaultGroqModel(
+        availableModels: List<String>,
+        explicitSelection: String
+    ): String {
+        val trimmedSel = explicitSelection.trim()
+        if (trimmedSel.isNotBlank() && (availableModels.isEmpty() || availableModels.contains(trimmedSel))) {
+            return trimmedSel
+        }
+        val preferred120B = availableModels.firstOrNull {
+            it.equals("openai/gpt-oss-120b", ignoreCase = true)
+        }
+        return preferred120B ?: availableModels.firstOrNull().orEmpty()
+    }
+
     /**
-     * Resolves the user's selected live Groq model. If none is selected yet (or the cached live list
-     * shows the saved model is no longer available), fetches live available models directly from
-     * `GET /openai/v1/models` with the active API key and picks an available live model.
+     * Resolves the active model for Normal AI & Floating Orb (either Custom Base URL or Groq API),
+     * fetching live models from `<baseUrl>/models` when needed.
      */
-    suspend fun resolveActiveGroqModelOrFetchLive(): String = withContext(Dispatchers.IO) {
+    suspend fun resolveActiveNormalEndpointModelOrFetchLive(): String = withContext(Dispatchers.IO) {
         val currentCfg = AiProviderConfigStore.current()
         val endpoint = AiProviderConfigStore.resolveEndpoint(currentCfg)
-        val cached = currentCfg.groqProfile.cachedFetchedModels
+        if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL && endpoint.selectedModel.isNotBlank()) {
+            return@withContext endpoint.selectedModel
+        }
+        val cached = currentCfg.profileFor(endpoint.mode).cachedFetchedModels
         if (endpoint.selectedModel.isNotBlank() &&
             (cached.isEmpty() || cached.contains(endpoint.selectedModel))
         ) {
             return@withContext endpoint.selectedModel
         }
         if (cached.isNotEmpty()) {
-            val firstCachedLive = cached.first()
+            val chosenCached = if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL) {
+                endpoint.selectedModel.ifBlank { cached.first() }
+            } else {
+                pickDefaultGroqModel(cached, endpoint.selectedModel)
+            }
             AiProviderConfigStore.updateInMemoryOnly(
                 fetchedModels = cached,
-                selectedModel = firstCachedLive
+                selectedModel = chosenCached,
+                targetMode = endpoint.mode
             )
-            return@withContext firstCachedLive
+            return@withContext chosenCached
         }
-        if (endpoint.apiKeys.isEmpty()) {
+        if (endpoint.mode == AiProviderMode.GROQ_API && endpoint.apiKeys.isEmpty()) {
+            throw IllegalStateException(missingSetupGuidanceHindi())
+        }
+        val fetched = fetchModelsForEndpoint(
+            baseUrl = endpoint.baseUrl,
+            apiKeys = endpoint.apiKeys,
+            selectedKeyIndex = endpoint.selectedKeyIndex,
+            filterGroqChatOnly = (endpoint.mode == AiProviderMode.GROQ_API)
+        ).getOrElse { err ->
+            throw IllegalStateException(
+                "Live models fetch failed (${endpoint.baseUrl}): ${err.message ?: "Check Base URL or internet"}",
+                err
+            )
+        }
+        val chosenLive = (
+            if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL) {
+                endpoint.selectedModel.ifBlank { fetched.models.firstOrNull().orEmpty() }
+            } else {
+                pickDefaultGroqModel(fetched.models, endpoint.selectedModel)
+            }
+        )
+            .takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("No live chat models available at ${endpoint.baseUrl}.")
+        AiProviderConfigStore.updateInMemoryOnly(
+            fetchedModels = fetched.models,
+            selectedModel = chosenLive,
+            selectedKeyIndex = fetched.activeKeyIndex,
+            targetMode = endpoint.mode
+        )
+        return@withContext chosenLive
+    }
+
+    /**
+     * Resolves the user's selected live Groq model. If none is selected yet (or the cached live list
+     * shows the saved model is no longer available), fetches live available models directly from
+     * `GET /openai/v1/models` with the active API key and picks `openai/gpt-oss-120b` by default if available.
+     */
+    suspend fun resolveActiveGroqModelOrFetchLive(): String = withContext(Dispatchers.IO) {
+        val currentCfg = AiProviderConfigStore.current()
+        val groqProfile = currentCfg.groqProfile.sanitizedForPersistence(forGeminiTask = false)
+        val cached = groqProfile.cachedFetchedModels
+        val selectedModel = groqProfile.selectedModel.trim()
+        if (selectedModel.isNotBlank() &&
+            (cached.isEmpty() || cached.contains(selectedModel))
+        ) {
+            return@withContext selectedModel
+        }
+        if (cached.isNotEmpty()) {
+            val chosenCached = pickDefaultGroqModel(cached, selectedModel)
+            AiProviderConfigStore.updateInMemoryOnly(
+                fetchedModels = cached,
+                selectedModel = chosenCached,
+                targetMode = AiProviderMode.GROQ_API
+            )
+            return@withContext chosenCached
+        }
+        val keys = groqProfile.apiKeys
+        if (keys.isEmpty()) {
             throw IllegalStateException(missingSetupGuidanceHindi())
         }
         val fetched = fetchGroqModels(
-            apiKeys = endpoint.apiKeys,
-            selectedKeyIndex = endpoint.selectedKeyIndex
+            apiKeys = keys,
+            selectedKeyIndex = groqProfile.selectedKeyIndex
         ).getOrElse { err ->
             throw IllegalStateException(
                 "Groq live models fetch failed: ${err.message ?: "Check Groq API key in Settings (⚙️)"}",
                 err
             )
         }
-        val firstLive = fetched.models.firstOrNull()
+        val chosenLive = pickDefaultGroqModel(fetched.models, selectedModel)
+            .takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("No live chat models available on this Groq API key.")
         AiProviderConfigStore.updateInMemoryOnly(
             fetchedModels = fetched.models,
-            selectedModel = firstLive,
-            selectedKeyIndex = fetched.activeKeyIndex
+            selectedModel = chosenLive,
+            selectedKeyIndex = fetched.activeKeyIndex,
+            targetMode = AiProviderMode.GROQ_API
         )
-        return@withContext firstLive
+        return@withContext chosenLive
     }
 
     /**
@@ -201,37 +331,60 @@ object TapMindDirectAiFallback {
     suspend fun fetchGroqModels(
         apiKeys: List<String>,
         selectedKeyIndex: Int = 0
-    ): Result<GroqFetchModelsResult> = withContext(Dispatchers.IO) {
+    ): Result<GroqFetchModelsResult> {
         val cleaned = apiKeys.map { it.trim() }.filter { it.isNotBlank() }
         if (cleaned.isEmpty()) {
-            return@withContext Result.failure(IllegalStateException(missingSetupGuidanceHindi()))
+            return Result.failure(IllegalStateException(missingSetupGuidanceHindi()))
         }
-        val safeIdx = selectedKeyIndex.coerceIn(0, cleaned.lastIndex)
-        val ordered = buildList {
-            add(safeIdx to cleaned[safeIdx])
-            cleaned.forEachIndexed { idx, k -> if (idx != safeIdx) add(idx to k) }
+        return fetchModelsForEndpoint(
+            baseUrl = AiProviderConfig.GROQ_BASE_URL,
+            apiKeys = cleaned,
+            selectedKeyIndex = selectedKeyIndex
+        )
+    }
+
+    /**
+     * Fetches live available models from `<baseUrl>/models` (supports both keyless Custom Base URL and keyed endpoints).
+     */
+    suspend fun fetchModelsForEndpoint(
+        baseUrl: String,
+        apiKeys: List<String> = emptyList(),
+        selectedKeyIndex: Int = 0,
+        filterGroqChatOnly: Boolean = true
+    ): Result<GroqFetchModelsResult> = withContext(Dispatchers.IO) {
+        val cleaned = apiKeys.map { it.trim() }.filter { it.isNotBlank() }
+        val ordered: List<Pair<Int, String>> = if (cleaned.isEmpty()) {
+            listOf(0 to "")
+        } else {
+            val safeIdx = selectedKeyIndex.coerceIn(0, cleaned.lastIndex)
+            buildList {
+                add(safeIdx to cleaned[safeIdx])
+                cleaned.forEachIndexed { idx, k -> if (idx != safeIdx) add(idx to k) }
+            }
         }
+        val modelsUrl = buildModelsUrl(baseUrl)
         var lastErr: Throwable? = null
         for ((slotIdx, key) in ordered) {
             currentCoroutineContext().ensureActive()
             val t0 = System.currentTimeMillis()
             try {
-                val req = Request.Builder()
-                    .url(buildModelsUrl())
-                    .header("Authorization", "Bearer $key")
+                val reqBuilder = Request.Builder()
+                    .url(modelsUrl)
                     .header("Accept", "application/json")
                     .get()
-                    .build()
+                if (key.isNotBlank()) {
+                    reqBuilder.header("Authorization", "Bearer $key")
+                }
 
-                restHttpClient.newCall(req).execute().use { resp ->
+                restHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                     val rawBody = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         val errMsg = extractGroqErrorMessage(rawBody)
                         throw IOException("HTTP ${resp.code}: ${errMsg.ifBlank { rawBody.take(160) }}")
                     }
-                    val models = parseGroqModelsResponse(rawBody)
+                    val models = parseEndpointModelsResponse(rawBody, filterGroqChatOnly = filterGroqChatOnly)
                     if (models.isEmpty()) {
-                        throw IOException("No chat models returned from Groq /models")
+                        throw IOException("No chat models returned from $modelsUrl")
                     }
                     val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                     return@withContext Result.success(
@@ -246,10 +399,10 @@ object TapMindDirectAiFallback {
                 throw ce
             } catch (t: Throwable) {
                 lastErr = t
-                Log.w(TAG, "Groq /models fetch failed on key#${slotIdx + 1}: ${t.message}")
+                Log.w(TAG, "/models fetch failed at $modelsUrl (slot#${slotIdx + 1}): ${t.message}")
             }
         }
-        Result.failure(lastErr ?: IOException("Failed to fetch Groq models"))
+        Result.failure(lastErr ?: IOException("Failed to fetch models from $modelsUrl"))
     }
 
     internal fun extractGroqErrorMessage(rawBody: String): String {
@@ -261,16 +414,19 @@ object TapMindDirectAiFallback {
     internal fun executeGroqChatCompletion(
         client: OkHttpClient,
         apiKey: String,
-        requestBodyJson: String
+        requestBodyJson: String,
+        baseUrl: String = AiProviderConfig.GROQ_BASE_URL
     ): JSONObject {
-        val req = Request.Builder()
-            .url(buildChatCompletionsUrl())
-            .header("Authorization", "Bearer ${apiKey.trim()}")
+        val reqBuilder = Request.Builder()
+            .url(buildChatCompletionsUrl(baseUrl))
             .header("Content-Type", "application/json")
             .post(requestBodyJson.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isNotBlank()) {
+            reqBuilder.header("Authorization", "Bearer $cleanKey")
+        }
 
-        client.newCall(req).execute().use { resp ->
+        client.newCall(reqBuilder.build()).execute().use { resp ->
             val rawBody = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val errMsg = extractGroqErrorMessage(rawBody)
@@ -300,10 +456,25 @@ object TapMindDirectAiFallback {
         val choices = root.optJSONArray("choices")
         val firstChoice = choices?.optJSONObject(0)
         val message = firstChoice?.optJSONObject("message")
-        val rawContent = if (message != null && !message.isNull("content")) {
-            message.optString("content").orEmpty()
-        } else {
-            ""
+        val rawContent = when {
+            message != null && !message.isNull("content") -> {
+                val contentVal = message.opt("content")
+                when (contentVal) {
+                    is JSONArray -> buildString {
+                        for (i in 0 until contentVal.length()) {
+                            val part = contentVal.opt(i)
+                            when (part) {
+                                is JSONObject -> append(part.optString("text").ifBlank { part.optString("content") })
+                                is String -> append(part)
+                            }
+                        }
+                    }
+                    is String -> contentVal
+                    else -> message.optString("content").orEmpty()
+                }
+            }
+            firstChoice != null && !firstChoice.isNull("text") -> firstChoice.optString("text").orEmpty()
+            else -> ""
         }
         val cleanText = stripReasoningThinkTags(rawContent)
         val calls = mutableListOf<JSONObject>()

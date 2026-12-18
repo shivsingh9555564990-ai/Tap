@@ -338,7 +338,7 @@ class ExampleUnitTest {
     @Test
     fun aiProviderConfigStore_exposesExclusiveGroqApiRootWithNoHardcodedModel() {
         assertEquals(
-            listOf(AiProviderMode.GROQ_API, AiProviderMode.GEMINI_TASK_LIVE),
+            listOf(AiProviderMode.GROQ_API, AiProviderMode.CUSTOM_BASE_URL, AiProviderMode.GEMINI_TASK_LIVE),
             AiProviderMode.entries
         )
 
@@ -356,6 +356,94 @@ class ExampleUnitTest {
         assertEquals("gsk_primary_key", groqEp.apiKey)
         assertEquals(AiProviderConfig.GROQ_BASE_URL, groqEp.baseUrl)
         assertEquals("openai/gpt-oss-120b", groqEp.selectedModel)
+
+        assertEquals("https://superavon-1.onrender.com/v1", AiProviderConfig.CUSTOM_BASE_URL)
+        val defaultCfg = AiProviderConfigStore.createDefaultInitialConfig()
+        assertEquals(AiProviderMode.GROQ_API, defaultCfg.mode)
+
+        val customEp = AiProviderConfigStore.resolveEndpoint(
+            defaultCfg.copy(
+                mode = AiProviderMode.CUSTOM_BASE_URL,
+                customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
+                    baseUrl = AiProviderConfig.CUSTOM_BASE_URL,
+                    selectedModel = "gemini-2.5-flash",
+                    cachedFetchedModels = listOf("claude-3.7", "gemini-2.5-flash", "gpt-4o")
+                )
+            )
+        )
+        assertFalse(customEp.useGroqApi)
+        assertEquals("", customEp.apiKey)
+        assertEquals(AiProviderConfig.CUSTOM_BASE_URL, customEp.baseUrl)
+        assertEquals("gemini-2.5-flash", customEp.selectedModel)
+
+        val roundTripCustom = AiProviderConfigStore.deserializeConfig(
+            AiProviderConfigStore.serializeConfig(
+                defaultCfg.copy(
+                    mode = AiProviderMode.CUSTOM_BASE_URL,
+                    customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
+                        baseUrl = AiProviderConfig.CUSTOM_BASE_URL,
+                        selectedModel = "gemini-2.5-flash",
+                        cachedFetchedModels = listOf("claude-3.7", "gemini-2.5-flash", "gpt-4o")
+                    )
+                )
+            )
+        )
+        assertEquals(AiProviderMode.CUSTOM_BASE_URL, roundTripCustom?.mode)
+        assertEquals("gemini-2.5-flash", roundTripCustom?.customBaseUrlProfile?.selectedModel)
+        assertTrue(roundTripCustom?.customBaseUrlProfile?.cachedFetchedModels?.contains("gemini-2.5-flash") == true)
+    }
+
+    @Test
+    fun strictHindiMaleTts_neverSelectsFemaleOrEnglishVoice() {
+        val candidates = listOf(
+            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
+                name = "hi-in-x-hia-local",
+                language = "hi",
+                isNetworkRequired = false
+            ),
+            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
+                name = "hi-in-x-hib-local",
+                language = "hi",
+                isNetworkRequired = false
+            ),
+            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
+                name = "en-in-x-ena-local",
+                language = "en",
+                isNetworkRequired = false
+            ),
+            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
+                name = "hi-in-x-hid-local",
+                language = "hi",
+                isNetworkRequired = false
+            ),
+            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
+                name = "hi-in-x-hif-local",
+                language = "hi",
+                isNetworkRequired = false
+            )
+        )
+        assertEquals(
+            "hi-in-x-hid-local",
+            com.example.ai.GeminiMaleVoiceTtsEngine.selectStrictHindiMaleVoiceName(candidates)
+        )
+
+        // When only female voices exist, must NEVER pick any female voice
+        val femaleOnly = listOf(
+            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
+                name = "hi-in-x-hia-local",
+                language = "hi",
+                isNetworkRequired = false
+            ),
+            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
+                name = "hi-in-x-hif-local",
+                language = "hi",
+                isNetworkRequired = false
+            )
+        )
+        assertEquals(
+            null,
+            com.example.ai.GeminiMaleVoiceTtsEngine.selectStrictHindiMaleVoiceName(femaleOnly)
+        )
     }
 
     @Test
@@ -1710,5 +1798,210 @@ class ExampleUnitTest {
             "save_text_document", "pick_document_from_phone", "release_or_share_document", "delete_document",
             "connect_band", "disconnect_band", "switch_to_task_mode"
         )))
+    }
+
+    @Test
+    fun fastBatchingAndDirectIntentOptimizations_parseMultiStepImeBatchCleanly() {
+        assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("20x HUMAN-SPEED BATCHING"))
+        assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("ACTION_IME_ENTER"))
+        assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("ZERO-SKIP SCROLL RULE"))
+
+        val batchTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "execute_actions",
+            args = mapOf(
+                "thought" to kotlinx.serialization.json.JsonPrimitive("Open Chrome, focus url bar, type search query with IME enter"),
+                "milestones" to kotlinx.serialization.json.JsonArray(
+                    listOf(
+                        kotlinx.serialization.json.JsonPrimitive("Open Chrome"),
+                        kotlinx.serialization.json.JsonPrimitive("Search weather directly with IME enter")
+                    )
+                ),
+                "successCriteria" to kotlinx.serialization.json.JsonPrimitive("Weather temperature card shown"),
+                "actions" to kotlinx.serialization.json.JsonArray(
+                    listOf(
+                        kotlinx.serialization.json.JsonObject(
+                            mapOf(
+                                "action" to kotlinx.serialization.json.JsonPrimitive("OPEN_APP"),
+                                "appNameOrPackage" to kotlinx.serialization.json.JsonPrimitive("Chrome")
+                            )
+                        ),
+                        kotlinx.serialization.json.JsonObject(
+                            mapOf(
+                                "action" to kotlinx.serialization.json.JsonPrimitive("TYPE"),
+                                "targetViewIdName" to kotlinx.serialization.json.JsonPrimitive("url_bar"),
+                                "text" to kotlinx.serialization.json.JsonPrimitive("Delhi weather today"),
+                                "pressEnter" to kotlinx.serialization.json.JsonPrimitive(true)
+                            )
+                        ),
+                        kotlinx.serialization.json.JsonObject(
+                            mapOf(
+                                "action" to kotlinx.serialization.json.JsonPrimitive("WAIT"),
+                                "waitSeconds" to kotlinx.serialization.json.JsonPrimitive(2),
+                                "waitUntilText" to kotlinx.serialization.json.JsonPrimitive("°C")
+                            )
+                        )
+                    )
+                )
+            ),
+            roundTripMs = 85L,
+            stepNumber = 1,
+            modelTag = "gemini-4-live",
+            batchPrefix = "Gemini4Live"
+        )
+        assertEquals(3, batchTurn.decision.chainedActions.size)
+        assertEquals(AgentActionType.OPEN_APP, batchTurn.decision.chainedActions[0].action)
+        assertEquals("Chrome", batchTurn.decision.chainedActions[0].appNameOrPackage)
+        assertEquals(AgentActionType.TYPE, batchTurn.decision.chainedActions[1].action)
+        assertEquals("url_bar", batchTurn.decision.chainedActions[1].targetViewIdName)
+        assertEquals("Delhi weather today", batchTurn.decision.chainedActions[1].text)
+        assertTrue(batchTurn.decision.chainedActions[1].pressEnter)
+        assertEquals(AgentActionType.WAIT, batchTurn.decision.chainedActions[2].action)
+        assertEquals("°C", batchTurn.decision.chainedActions[2].waitUntilText)
+    }
+
+    @Test
+    fun hudOverlay_resolvesLiveExecutionPhasesWithoutHardcoding() {
+        val thinking = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
+            badge = "THINKING • 2/4",
+            statusText = "Analyzing chrome (38 UI)",
+            isPaused = false,
+            isListeningMic = false
+        )
+        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.THINKING, thinking.phase)
+        assertEquals("THINKING • 2/4", thinking.phaseLabel)
+        assertEquals("Analyzing chrome (38 UI)", thinking.detailText)
+        assertTrue(thinking.shouldPulse)
+
+        val skill = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
+            badge = "SKILL • SEARCH",
+            statusText = "Delhi weather today",
+            isPaused = false,
+            isListeningMic = false
+        )
+        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.SKILL, skill.phase)
+        assertEquals("Delhi weather today", skill.detailText)
+        assertTrue(skill.shouldPulse)
+
+        val action = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
+            badge = "ACTION • CLICK",
+            statusText = "Click Search",
+            isPaused = false,
+            isListeningMic = false
+        )
+        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.ACTION, action.phase)
+        assertEquals("Click Search", action.detailText)
+        assertTrue(action.shouldPulse)
+
+        val waiting = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
+            badge = "WAIT 8s ⏳",
+            statusText = "Waiting for download",
+            isPaused = false,
+            isListeningMic = false
+        )
+        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.WAITING, waiting.phase)
+        assertTrue(waiting.shouldPulse)
+
+        val paused = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
+            badge = "DONE • PAUSED ⏸️",
+            statusText = "Verified on screen",
+            isPaused = true,
+            isListeningMic = false
+        )
+        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.PAUSED, paused.phase)
+        assertFalse(paused.shouldPulse)
+
+        val listening = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
+            badge = "LISTENING 🎙️",
+            statusText = "Speak command",
+            isPaused = false,
+            isListeningMic = true
+        )
+        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.LISTENING, listening.phase)
+        assertTrue(listening.shouldPulse)
+    }
+
+    @Test
+    fun floatingSkydiveDualBrain_resolvesStandbyListeningDispatchAndMidTaskInjection() {
+        // 1. Standby T/ON orb in floating mode has NO pulse animation
+        val standby = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
+            badge = "IDLE",
+            statusText = "",
+            isPaused = false,
+            isListeningMic = false,
+            isFloatingSkydiveMode = true
+        )
+        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.IDLE, standby.phase)
+        assertTrue(standby.showOrbStandbyLogo)
+        assertFalse(standby.shouldPulse)
+
+        // 2. Listening state shows T/MIC with animated blue glow pulse
+        val floatListening = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
+            badge = "LISTENING 🎙️",
+            statusText = "Listening",
+            isPaused = false,
+            isListeningMic = true,
+            isFloatingSkydiveMode = true
+        )
+        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.LISTENING, floatListening.phase)
+        assertTrue(floatListening.showOrbStandbyLogo)
+        assertTrue(floatListening.shouldPulse)
+
+        // 3. Dispatched task execution updates orb to live action phase
+        val floatExecuting = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
+            badge = "THINKING • 1/3",
+            statusText = "Opening Chrome",
+            isPaused = false,
+            isListeningMic = false,
+            isFloatingSkydiveMode = true
+        )
+        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.THINKING, floatExecuting.phase)
+        assertFalse(floatExecuting.showOrbStandbyLogo)
+        assertTrue(floatExecuting.shouldPulse)
+
+        // 4. Default Groq model preference picks openai/gpt-oss-120b when blank while preserving explicit selection
+        val models = listOf("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "qwen/qwen3-32b")
+        assertEquals(
+            "openai/gpt-oss-120b",
+            com.example.ai.TapMindDirectAiFallback.pickDefaultGroqModel(models, "")
+        )
+        assertEquals(
+            "qwen/qwen3-32b",
+            com.example.ai.TapMindDirectAiFallback.pickDefaultGroqModel(models, "qwen/qwen3-32b")
+        )
+
+        // 5. Dual-Brain dispatch & follow-up task queue actions are registered in Normal AI
+        val actions = com.example.ai.NormalLiveWebSocketEngine.APP_CONTROL_ACTIONS
+        assertTrue(actions.contains("dispatch_to_task_mode"))
+        assertTrue(actions.contains("update_running_task"))
+
+        // 6. Sequential follow-up queue banner formats queued tasks cleanly without mid-run interleaving
+        val queueBanner = com.example.agent.TapMindAgentService.formatSequentialQueueBanner(
+            queuePosition = 2,
+            taskLabel = "YouTube par lofi study beats search karo"
+        )
+        assertTrue(queueBanner.contains("#2"))
+        assertTrue(queueBanner.contains("after current task finishes"))
+        assertTrue(queueBanner.contains("lofi study beats"))
+        assertEquals("", com.example.agent.TapMindAgentService.formatSequentialQueueBanner(1, "   "))
+
+        // 7. Transparent floating typewriter calculates progressive typing speed & bounded auto-dismiss hold delay
+        assertEquals(1, com.example.agent.OnScreenHudOverlay.computeTypewriterCharsPerTick(45))
+        assertEquals(2, com.example.agent.OnScreenHudOverlay.computeTypewriterCharsPerTick(120))
+        assertEquals(3, com.example.agent.OnScreenHudOverlay.computeTypewriterCharsPerTick(240))
+        val shortHold = com.example.agent.OnScreenHudOverlay.computeReplyHoldDurationMs(30)
+        val longHold = com.example.agent.OnScreenHudOverlay.computeReplyHoldDurationMs(300)
+        assertTrue(shortHold in 2800L..5200L)
+        assertEquals(5200L, longHold)
+
+        // 8. Custom Base URL builder & Floating Orb TTS Mode default OFF
+        assertEquals(
+            "https://superavon-1.onrender.com/v1/models",
+            com.example.ai.TapMindDirectAiFallback.buildModelsUrl(AiProviderConfig.CUSTOM_BASE_URL)
+        )
+        assertEquals(
+            "https://superavon-1.onrender.com/v1/chat/completions",
+            com.example.ai.TapMindDirectAiFallback.buildChatCompletionsUrl(AiProviderConfig.CUSTOM_BASE_URL)
+        )
+        assertFalse(com.example.agent.AgentLiveState().isFloatingTtsModeEnabled)
     }
 }

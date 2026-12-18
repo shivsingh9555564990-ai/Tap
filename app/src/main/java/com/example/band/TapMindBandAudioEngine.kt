@@ -147,56 +147,45 @@ class TapMindBandAudioEngine(
     }
 
     private fun configureVoices(engine: TextToSpeech) {
-        val hindiLocale = Locale("hi", "IN")
-        val enInLocale = Locale("en", "IN")
-        val langResult = engine.setLanguage(hindiLocale)
-        if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-            engine.setLanguage(enInLocale)
-        }
-        val maleVoiceTokens = listOf("hi-in-x-hid", "hi-in-x-hie", "hi-in-x-hib", "male", "en-in-x-end", "en-in-x-ene")
         val voices = runCatching { engine.voices ?: emptySet() }.getOrDefault(emptySet())
+        val resolvedHindiMale = com.example.ai.GeminiMaleVoiceTtsEngine.findStrictHindiMaleVoice(voices)
+        selectedHindiMaleVoice = resolvedHindiMale
+        selectedEnglishVoice = resolvedHindiMale
 
-        selectedHindiMaleVoice = voices
-            .filter { v ->
-                val lang = v.locale?.language?.lowercase().orEmpty()
-                val country = v.locale?.country?.uppercase().orEmpty()
-                (lang == "hi" || (lang == "en" && country == "IN")) && !v.isNetworkConnectionRequired
+        if (resolvedHindiMale != null) {
+            runCatching { engine.voice = resolvedHindiMale }
+        } else {
+            val hindiLocale = Locale("hi", "IN")
+            val langResult = engine.setLanguage(hindiLocale)
+            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.setLanguage(Locale("en", "IN"))
             }
-            .firstOrNull { v -> maleVoiceTokens.any { token -> v.name.lowercase().contains(token) } }
-            ?: voices.firstOrNull { v -> maleVoiceTokens.any { token -> v.name.lowercase().contains(token) } }
-
-        selectedEnglishVoice = voices.firstOrNull { v ->
-            v.locale?.language?.equals("en", ignoreCase = true) == true &&
-                !v.isNetworkConnectionRequired &&
-                (v.name.lowercase().contains("en-in") || v.name.lowercase().contains("en-us"))
         }
-
-        selectedHindiMaleVoice?.let { runCatching { engine.voice = it } }
         engine.setPitch(0.88f)
         engine.setSpeechRate(1.06f)
     }
 
-    private fun applyVoiceForLanguage(engine: TextToSpeech, languageTag: String) {
+    private fun applyVoiceForLanguage(engine: TextToSpeech, @Suppress("UNUSED_PARAMETER") languageTag: String) {
         runCatching {
-            if (languageTag.startsWith("en", ignoreCase = true)) {
-                val enVoice = selectedEnglishVoice
-                if (enVoice != null) {
-                    engine.voice = enVoice
-                } else {
-                    engine.setLanguage(Locale("en", "IN"))
+            val hiVoice = selectedHindiMaleVoice ?: run {
+                val refreshed = com.example.ai.GeminiMaleVoiceTtsEngine.findStrictHindiMaleVoice(
+                    runCatching { engine.voices ?: emptySet() }.getOrDefault(emptySet())
+                )
+                if (refreshed != null) {
+                    selectedHindiMaleVoice = refreshed
                 }
-                engine.setPitch(0.95f)
-                engine.setSpeechRate(1.03f)
-            } else {
-                val hiVoice = selectedHindiMaleVoice
-                if (hiVoice != null) {
-                    if (engine.voice != hiVoice) engine.voice = hiVoice
-                } else {
-                    engine.setLanguage(Locale("hi", "IN"))
+                refreshed
+            }
+            if (hiVoice != null) {
+                if (engine.voice != hiVoice) {
+                    engine.voice = hiVoice
                 }
                 engine.setPitch(0.88f)
-                engine.setSpeechRate(1.06f)
+            } else {
+                engine.setLanguage(Locale("hi", "IN"))
+                engine.setPitch(0.82f)
             }
+            engine.setSpeechRate(1.06f)
         }
     }
 

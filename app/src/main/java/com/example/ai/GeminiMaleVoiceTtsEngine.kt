@@ -142,65 +142,45 @@ class GeminiMaleVoiceTtsEngine private constructor(
     }
 
     private fun configureMaleVoices(engine: TextToSpeech) {
-        val hindiLocale = Locale("hi", "IN")
-        val enInLocale = Locale("en", "IN")
-        val langRes = engine.setLanguage(hindiLocale)
-        if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-            engine.setLanguage(enInLocale)
-        }
-
         val voices = runCatching { engine.voices ?: emptySet() }.getOrDefault(emptySet())
-        val hindiMaleTokens = listOf("hi-in-x-hid", "hi-in-x-hie", "hi-in-x-hib", "male")
-        val englishMaleTokens = listOf("en-in-x-end", "en-in-x-ene", "en-us-x-iom", "en-us-x-tpd", "male")
+        val resolvedHindiMale = findStrictHindiMaleVoice(voices)
+        selectedHindiMaleVoice = resolvedHindiMale
+        selectedEnglishMaleVoice = resolvedHindiMale
 
-        selectedHindiMaleVoice = voices
-            .filter { v ->
-                val lang = v.locale?.language?.lowercase().orEmpty()
-                val country = v.locale?.country?.uppercase().orEmpty()
-                (lang == "hi" || (lang == "en" && country == "IN")) && !v.isNetworkConnectionRequired
+        if (resolvedHindiMale != null) {
+            runCatching { engine.voice = resolvedHindiMale }
+        } else {
+            val hindiLocale = Locale("hi", "IN")
+            val langRes = engine.setLanguage(hindiLocale)
+            if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.setLanguage(Locale("en", "IN"))
             }
-            .firstOrNull { v -> hindiMaleTokens.any { token -> v.name.lowercase().contains(token) } }
-            ?: voices.firstOrNull { v -> hindiMaleTokens.any { token -> v.name.lowercase().contains(token) } }
-
-        selectedEnglishMaleVoice = voices
-            .filter { v ->
-                v.locale?.language?.equals("en", ignoreCase = true) == true && !v.isNetworkConnectionRequired
-            }
-            .firstOrNull { v -> englishMaleTokens.any { token -> v.name.lowercase().contains(token) } }
-            ?: voices.firstOrNull { v ->
-                v.locale?.language?.equals("en", ignoreCase = true) == true &&
-                    !v.isNetworkConnectionRequired &&
-                    (v.name.lowercase().contains("en-in") || v.name.lowercase().contains("en-us"))
-            }
-
-        selectedHindiMaleVoice?.let { runCatching { engine.voice = it } }
+        }
         engine.setPitch(0.88f)
         engine.setSpeechRate(1.04f)
     }
 
-    private fun applyMaleVoiceForText(engine: TextToSpeech, text: String) {
-        val letters = text.filter { it.isLetter() }
-        val isEnglish = letters.isNotEmpty() && letters.none { it in '\u0900'..'\u097F' }
+    private fun applyMaleVoiceForText(engine: TextToSpeech, @Suppress("UNUSED_PARAMETER") text: String) {
         runCatching {
-            if (isEnglish) {
-                val enVoice = selectedEnglishMaleVoice
-                if (enVoice != null) {
-                    engine.voice = enVoice
-                } else {
-                    engine.setLanguage(Locale("en", "IN"))
+            val hiVoice = selectedHindiMaleVoice ?: run {
+                val refreshed = findStrictHindiMaleVoice(
+                    runCatching { engine.voices ?: emptySet() }.getOrDefault(emptySet())
+                )
+                if (refreshed != null) {
+                    selectedHindiMaleVoice = refreshed
                 }
-                engine.setPitch(0.90f)
-                engine.setSpeechRate(1.03f)
-            } else {
-                val hiVoice = selectedHindiMaleVoice
-                if (hiVoice != null) {
-                    if (engine.voice != hiVoice) engine.voice = hiVoice
-                } else {
-                    engine.setLanguage(Locale("hi", "IN"))
+                refreshed
+            }
+            if (hiVoice != null) {
+                if (engine.voice != hiVoice) {
+                    engine.voice = hiVoice
                 }
                 engine.setPitch(0.88f)
-                engine.setSpeechRate(1.04f)
+            } else {
+                engine.setLanguage(Locale("hi", "IN"))
+                engine.setPitch(0.82f)
             }
+            engine.setSpeechRate(1.04f)
         }
     }
 
@@ -322,6 +302,69 @@ class GeminiMaleVoiceTtsEngine private constructor(
                 activeTrack = null
             }
         }
+    }
+
+    suspend fun speakFloatingOrbReplyAndWait(rawText: String): Boolean {
+        val cleaned = cleanTextForNaturalSpeech(rawText)
+        if (cleaned.isBlank()) return false
+
+        stopSpeaking()
+        val myEpoch = playbackEpoch.incrementAndGet()
+
+        var ticks = 0
+        while (!isTtsReady && ticks < 30 && playbackEpoch.get() == myEpoch) {
+            delay(80L)
+            ticks++
+        }
+        val engine = tts
+        if (!isTtsReady || engine == null || playbackEpoch.get() != myEpoch) {
+            return false
+        }
+
+        val preferredBtDevice = bandManager.findAuthorizedBluetoothOutputDevice()
+        if (preferredBtDevice != null) {
+            bandManager.stopBandScoMic()
+        }
+
+        val chunks = chunkTextForSeamlessSpeech(cleaned)
+        var playedAnyChunk = false
+        try {
+            for (chunk in chunks) {
+                currentCoroutineContext().ensureActive()
+                if (playbackEpoch.get() != myEpoch) break
+
+                val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: preferredBtDevice
+                val ok = if (liveBt != null) {
+                    speakChunkViaBandAudioTrack(
+                        engine = engine,
+                        messageId = -1L,
+                        chunkText = chunk,
+                        btDevice = liveBt,
+                        hardwareLocked = false,
+                        myEpoch = myEpoch
+                    )
+                } else {
+                    speakChunkViaPhoneAndroidTts(
+                        engine = engine,
+                        messageId = -1L,
+                        chunkText = chunk,
+                        myEpoch = myEpoch
+                    )
+                }
+                if (ok) {
+                    playedAnyChunk = true
+                } else if (playbackEpoch.get() != myEpoch) {
+                    break
+                }
+            }
+        } finally {
+            releaseTrackSafely(activeTrack)
+            activeTrack = null
+            if (playbackEpoch.get() == myEpoch) {
+                _state.value = MaleVoicePlaybackState()
+            }
+        }
+        return playedAnyChunk
     }
 
     fun stopSpeaking() {
@@ -536,6 +579,13 @@ class GeminiMaleVoiceTtsEngine private constructor(
         }
     }
 
+    internal data class TtsVoiceDescriptor(
+        val name: String,
+        val language: String,
+        val isNetworkRequired: Boolean,
+        val featuresJoined: String = ""
+    )
+
     companion object {
         private const val TAG = "AndroidMaleVoiceTTS"
         private const val DEFAULT_PCM_SAMPLE_RATE = 24_000
@@ -549,6 +599,74 @@ class GeminiMaleVoiceTtsEngine private constructor(
                     instance = it
                 }
             }
+        }
+
+        private val KNOWN_FEMALE_VOICE_TOKENS = listOf(
+            "female",
+            "woman",
+            "girl",
+            "hi-in-x-hia",
+            "hi-in-x-hib",
+            "hi-in-x-hic",
+            "hi-in-x-hif",
+            "smtf",
+            "kalpana",
+            "heera",
+            "swara",
+            "lekha",
+            "neerja",
+            "aditi",
+            "raveena",
+            "kajal",
+            "asha",
+            "priya"
+        )
+
+        private val MALE_GENDER_REGEX = Regex("(^|[^a-z])male([^a-z]|$)|\\bsmtm|\\bhemant\\b|\\bprabhat\\b|\\bmadhur\\b")
+
+        internal fun isKnownFemaleTtsVoice(name: String, featuresJoined: String = ""): Boolean {
+            val combined = "${name.lowercase()} ${featuresJoined.lowercase()}"
+            return KNOWN_FEMALE_VOICE_TOKENS.any { token -> combined.contains(token) }
+        }
+
+        internal fun isKnownHindiMaleTtsVoice(name: String, featuresJoined: String = ""): Boolean {
+            if (isKnownFemaleTtsVoice(name, featuresJoined)) return false
+            val lower = name.lowercase()
+            val featLower = featuresJoined.lowercase()
+            if (lower.contains("hi-in-x-hid") || lower.contains("hi-in-x-hie")) return true
+            return MALE_GENDER_REGEX.containsMatchIn("$lower $featLower")
+        }
+
+        internal fun selectStrictHindiMaleVoiceName(candidates: List<TtsVoiceDescriptor>): String? {
+            val hindiNonFemale = candidates.filter { c ->
+                c.language.equals("hi", ignoreCase = true) &&
+                    !isKnownFemaleTtsVoice(c.name, c.featuresJoined)
+            }
+            if (hindiNonFemale.isEmpty()) return null
+
+            val offline = hindiNonFemale.filter { !it.isNetworkRequired }
+            return offline.firstOrNull { it.name.lowercase().contains("hi-in-x-hid") }?.name
+                ?: offline.firstOrNull { it.name.lowercase().contains("hi-in-x-hie") }?.name
+                ?: offline.firstOrNull { isKnownHindiMaleTtsVoice(it.name, it.featuresJoined) }?.name
+                ?: hindiNonFemale.firstOrNull { it.name.lowercase().contains("hi-in-x-hid") }?.name
+                ?: hindiNonFemale.firstOrNull { it.name.lowercase().contains("hi-in-x-hie") }?.name
+                ?: hindiNonFemale.firstOrNull { isKnownHindiMaleTtsVoice(it.name, it.featuresJoined) }?.name
+                ?: offline.firstOrNull()?.name
+        }
+
+        internal fun findStrictHindiMaleVoice(voices: Set<Voice>): Voice? {
+            if (voices.isEmpty()) return null
+            val descriptors = voices.map { v ->
+                val featuresStr = runCatching { v.features?.joinToString(" ").orEmpty() }.getOrDefault("")
+                TtsVoiceDescriptor(
+                    name = v.name.orEmpty(),
+                    language = v.locale?.language.orEmpty(),
+                    isNetworkRequired = v.isNetworkConnectionRequired,
+                    featuresJoined = featuresStr
+                )
+            }
+            val chosenName = selectStrictHindiMaleVoiceName(descriptors) ?: return null
+            return voices.firstOrNull { it.name == chosenName }
         }
 
         internal fun parseSampleRateFromMime(mimeType: String): Int {

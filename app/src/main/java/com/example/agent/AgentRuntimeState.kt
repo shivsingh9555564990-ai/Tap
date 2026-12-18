@@ -137,7 +137,13 @@ data class AgentLiveState(
     val taskLiveWsLatencyMs: Long = 0L,
     val liveGoogleSearchStatus: String = "",
     val lastBandAudioBlockedNotice: String = "",
-    val lastBandHubFeedback: String = ""
+    val lastBandHubFeedback: String = "",
+    val isFloatingSkydiveActive: Boolean = false,
+    val isFloatingListeningGlow: Boolean = false,
+    val floatingReplyText: String = "",
+    val floatingReplySeq: Long = 0L,
+    val floatingStatusSummary: String = "",
+    val isFloatingTtsModeEnabled: Boolean = false
 ) {
     val isActiveOrPaused: Boolean
         get() = status == AgentRunStatus.PLANNING ||
@@ -157,6 +163,7 @@ object AgentRuntimeState {
     private const val KEY_ACTIVATION_MODE = "tapmind_band_activation_mode"
     private const val KEY_TRANSLATOR_MODE = "tapmind_translator_mode"
     private const val KEY_LECTURE_MIC_SOURCE = "tapmind_lecture_mic_source"
+    private const val KEY_FLOATING_TTS_MODE = "tapmind_floating_tts_mode_enabled"
 
     private val vaultJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -352,6 +359,7 @@ object AgentRuntimeState {
             val savedLectureMic = runCatching {
                 LectureMicSource.valueOf(prefs.getString(KEY_LECTURE_MIC_SOURCE, LectureMicSource.BAND_MIC.name).orEmpty())
             }.getOrDefault(LectureMicSource.BAND_MIC)
+            val savedFloatingTts = prefs.getBoolean(KEY_FLOATING_TTS_MODE, false)
 
             val map = linkedMapOf<String, String>()
             runCatching {
@@ -449,7 +457,8 @@ object AgentRuntimeState {
                 activeAppMode = savedAppMode,
                 activationMode = savedActivation,
                 translatorMode = savedTranslator,
-                lectureMicSource = savedLectureMic
+                lectureMicSource = savedLectureMic,
+                isFloatingTtsModeEnabled = savedFloatingTts
             )
             vaultLoaded = true
         }
@@ -518,6 +527,18 @@ object AgentRuntimeState {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_LECTURE_MIC_SOURCE, source.name)
+                .apply()
+        }
+    }
+
+    fun setFloatingTtsModeEnabled(context: Context, enabled: Boolean) {
+        ensureVaultLoaded(context)
+        _state.value = _state.value.copy(isFloatingTtsModeEnabled = enabled)
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_FLOATING_TTS_MODE, enabled)
                 .apply()
         }
     }
@@ -894,7 +915,10 @@ object AgentRuntimeState {
         return nextMuted
     }
 
-    fun resetToIdle(message: String = "TapMind Agent Ready") {
+    fun resetToIdle(
+        message: String = "TapMind Agent Ready",
+        clearFloatingMode: Boolean = false
+    ) {
         _state.value = _state.value.copy(
             status = AgentRunStatus.IDLE,
             currentStep = 0,
@@ -902,8 +926,12 @@ object AgentRuntimeState {
             activeActionBadge = "IDLE",
             isSpeaking = false,
             isListeningVoice = false,
+            isFloatingListeningGlow = false,
             pendingUpfrontInputs = null,
-            isTaskCompletedPaused = false
+            isTaskCompletedPaused = false,
+            isFloatingSkydiveActive = if (clearFloatingMode) false else _state.value.isFloatingSkydiveActive,
+            floatingReplyText = if (clearFloatingMode) "" else _state.value.floatingReplyText,
+            floatingStatusSummary = if (clearFloatingMode) "" else _state.value.floatingStatusSummary
         )
     }
 }
