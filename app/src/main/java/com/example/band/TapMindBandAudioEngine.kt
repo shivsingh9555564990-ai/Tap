@@ -96,49 +96,82 @@ class TapMindBandAudioEngine(
         startQueueWorker()
     }
 
-    private fun initOffSpeakerTtsSynthesizer() {
+    private fun initOffSpeakerTtsSynthesizer(preferredPackage: String? = null) {
         engineScope.launch {
             runCatching {
-                tts = TextToSpeech(context.applicationContext) { status ->
+                val ttsListener = object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) = Unit
+
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId != null) {
+                            synthesisWaiters.remove(utteranceId)?.complete(true)
+                        }
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        if (utteranceId != null) {
+                            synthesisWaiters.remove(utteranceId)?.complete(false)
+                        }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        if (utteranceId != null) {
+                            synthesisWaiters.remove(utteranceId)?.complete(false)
+                        }
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        if (utteranceId != null) {
+                            synthesisWaiters.remove(utteranceId)?.complete(false)
+                        }
+                    }
+                }
+                val initCallback = TextToSpeech.OnInitListener { status ->
                     if (status == TextToSpeech.SUCCESS) {
-                        val engine = tts ?: return@TextToSpeech
+                        val engine = tts ?: return@OnInitListener
                         engineScope.launch {
                             runCatching {
+                                var voices = runCatching { engine.voices ?: emptySet() }.getOrDefault(emptySet())
+                                var maleList = com.example.ai.GeminiMaleVoiceTtsEngine.findAllStrictHindiMaleVoices(voices)
+                                if (maleList.isEmpty()) {
+                                    delay(250L)
+                                    voices = runCatching { engine.voices ?: emptySet() }.getOrDefault(emptySet())
+                                    maleList = com.example.ai.GeminiMaleVoiceTtsEngine.findAllStrictHindiMaleVoices(voices)
+                                }
+
+                                val currentPkg = runCatching { engine.defaultEngine }.getOrDefault("")
+                                val googlePkg = com.example.ai.GeminiMaleVoiceTtsEngine.GOOGLE_TTS_PACKAGE
+                                val hasGoogleTts = runCatching {
+                                    engine.engines?.any { it.name == googlePkg } == true
+                                }.getOrDefault(false)
+                                if (maleList.isEmpty() &&
+                                    preferredPackage == null &&
+                                    hasGoogleTts &&
+                                    !currentPkg.equals(googlePkg, ignoreCase = true)
+                                ) {
+                                    runCatching { engine.shutdown() }
+                                    tts = null
+                                    isTtsReady = false
+                                    initOffSpeakerTtsSynthesizer(preferredPackage = googlePkg)
+                                    return@runCatching
+                                }
+
                                 configureVoices(engine)
-                                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                                    override fun onStart(utteranceId: String?) = Unit
-
-                                    override fun onDone(utteranceId: String?) {
-                                        if (utteranceId != null) {
-                                            synthesisWaiters.remove(utteranceId)?.complete(true)
-                                        }
-                                    }
-
-                                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                                        if (utteranceId != null) {
-                                            synthesisWaiters.remove(utteranceId)?.complete(false)
-                                        }
-                                    }
-
-                                    @Deprecated("Deprecated in Java")
-                                    override fun onError(utteranceId: String?) {
-                                        if (utteranceId != null) {
-                                            synthesisWaiters.remove(utteranceId)?.complete(false)
-                                        }
-                                    }
-
-                                    override fun onError(utteranceId: String?, errorCode: Int) {
-                                        if (utteranceId != null) {
-                                            synthesisWaiters.remove(utteranceId)?.complete(false)
-                                        }
-                                    }
-                                })
+                                engine.setOnUtteranceProgressListener(ttsListener)
                                 isTtsReady = true
                             }
                         }
+                    } else if (preferredPackage != null) {
+                        initOffSpeakerTtsSynthesizer(preferredPackage = null)
                     } else {
                         Log.w(TAG, "Off-speaker TTS init failed with status=$status")
                     }
+                }
+                tts = if (preferredPackage.isNullOrBlank()) {
+                    TextToSpeech(context.applicationContext, initCallback)
+                } else {
+                    TextToSpeech(context.applicationContext, initCallback, preferredPackage)
                 }
             }.onFailure { e ->
                 Log.e(TAG, "Off-speaker TTS creation error: ${e.message}")
@@ -154,39 +187,45 @@ class TapMindBandAudioEngine(
 
         if (resolvedHindiMale != null) {
             runCatching { engine.voice = resolvedHindiMale }
-        } else {
-            val hindiLocale = Locale("hi", "IN")
-            val langResult = engine.setLanguage(hindiLocale)
-            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-                engine.setLanguage(Locale("en", "IN"))
-            }
         }
         engine.setPitch(0.88f)
         engine.setSpeechRate(1.06f)
     }
 
-    private fun applyVoiceForLanguage(engine: TextToSpeech, @Suppress("UNUSED_PARAMETER") languageTag: String) {
-        runCatching {
-            val hiVoice = selectedHindiMaleVoice ?: run {
-                val refreshed = com.example.ai.GeminiMaleVoiceTtsEngine.findStrictHindiMaleVoice(
-                    runCatching { engine.voices ?: emptySet() }.getOrDefault(emptySet())
-                )
-                if (refreshed != null) {
-                    selectedHindiMaleVoice = refreshed
-                }
-                refreshed
-            }
-            if (hiVoice != null) {
-                if (engine.voice != hiVoice) {
-                    engine.voice = hiVoice
-                }
-                engine.setPitch(0.88f)
+    private fun resolveStrictHindiMaleCandidates(engine: TextToSpeech): List<Voice> {
+        val voices = runCatching { engine.voices ?: emptySet() }.getOrDefault(emptySet())
+        val all = com.example.ai.GeminiMaleVoiceTtsEngine.findAllStrictHindiMaleVoices(voices)
+        val cached = selectedHindiMaleVoice
+        return if (all.isNotEmpty()) {
+            selectedHindiMaleVoice = all.first()
+            selectedEnglishVoice = all.first()
+            if (cached != null && all.any { it.name == cached.name }) {
+                listOf(cached) + all.filterNot { it.name == cached.name }
             } else {
-                engine.setLanguage(Locale("hi", "IN"))
-                engine.setPitch(0.82f)
+                all
             }
-            engine.setSpeechRate(1.06f)
+        } else {
+            listOfNotNull(
+                cached?.takeIf {
+                    !com.example.ai.GeminiMaleVoiceTtsEngine.isKnownFemaleTtsVoice(it.name.orEmpty())
+                }
+            )
         }
+    }
+
+    private fun applyStrictHindiMaleVoice(engine: TextToSpeech, maleVoice: Voice): Boolean {
+        return runCatching {
+            engine.voice = maleVoice
+            val activeName = engine.voice?.name.orEmpty()
+            if (activeName.isNotBlank() &&
+                com.example.ai.GeminiMaleVoiceTtsEngine.isKnownFemaleTtsVoice(activeName)
+            ) {
+                return@runCatching false
+            }
+            engine.setPitch(0.88f)
+            engine.setSpeechRate(1.06f)
+            true
+        }.getOrDefault(false)
     }
 
     private fun startQueueWorker() {
@@ -319,41 +358,64 @@ class TapMindBandAudioEngine(
             return false
         }
 
+        var maleVoices = resolveStrictHindiMaleCandidates(engine)
+        if (maleVoices.isEmpty()) {
+            delay(200L)
+            maleVoices = resolveStrictHindiMaleCandidates(engine)
+        }
+        if (maleVoices.isEmpty()) {
+            AgentRuntimeState.update {
+                it.copy(
+                    isSpeaking = false,
+                    lastBandAudioBlockedNotice = "🔇 केवल हिंदी Male Voice उपलब्ध है — फ़ोन TTS Settings में Google Hindi Male voice ऑन करें।"
+                )
+            }
+            return false
+        }
+
         val tempWav = File(context.cacheDir, "${request.id}.wav")
         try {
-            applyVoiceForLanguage(engine, request.languageTag)
-            val synthDeferred = CompletableDeferred<Boolean>()
-            synthesisWaiters[request.id] = synthDeferred
+            for (maleVoice in maleVoices) {
+                if (cancelEpoch.get() != startEpoch) return false
+                if (!applyStrictHindiMaleVoice(engine, maleVoice)) continue
 
-            val params = Bundle().apply {
-                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, request.id)
-            }
-            val synthStatus = runCatching {
-                engine.synthesizeToFile(request.text, params, tempWav, request.id)
-            }.getOrDefault(TextToSpeech.ERROR)
+                runCatching { if (tempWav.exists()) tempWav.delete() }
+                val synthDeferred = CompletableDeferred<Boolean>()
+                synthesisWaiters[request.id] = synthDeferred
 
-            if (synthStatus == TextToSpeech.ERROR) {
+                val params = Bundle().apply {
+                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, request.id)
+                }
+                val synthStatus = runCatching {
+                    engine.synthesizeToFile(request.text, params, tempWav, request.id)
+                }.getOrDefault(TextToSpeech.ERROR)
+
+                if (synthStatus == TextToSpeech.ERROR) {
+                    synthesisWaiters.remove(request.id)
+                    continue
+                }
+
+                val synthSuccess = withTimeoutOrNull(18_000L) { synthDeferred.await() } ?: false
                 synthesisWaiters.remove(request.id)
-                return false
+                if (!synthSuccess || !tempWav.exists() || tempWav.length() < 48L || cancelEpoch.get() != startEpoch) {
+                    continue
+                }
+
+                // Re-verify Bluetooth Band right before playback!
+                val liveBtDevice = bandManager.findAuthorizedBluetoothOutputDevice() ?: return false
+                val wavBytes = tempWav.readBytes()
+                val wavInfo = parseWavHeader(wavBytes) ?: continue
+
+                selectedHindiMaleVoice = maleVoice
+                selectedEnglishVoice = maleVoice
+                return playPcmStrictlyOnBluetoothDevice(
+                    wavBytes = wavBytes,
+                    wavInfo = wavInfo,
+                    btDevice = liveBtDevice,
+                    startEpoch = startEpoch
+                )
             }
-
-            val synthSuccess = withTimeoutOrNull(18_000L) { synthDeferred.await() } ?: false
-            synthesisWaiters.remove(request.id)
-            if (!synthSuccess || !tempWav.exists() || tempWav.length() < 48L || cancelEpoch.get() != startEpoch) {
-                return false
-            }
-
-            // Re-verify Bluetooth Band right before playback!
-            val liveBtDevice = bandManager.findAuthorizedBluetoothOutputDevice() ?: return false
-            val wavBytes = tempWav.readBytes()
-            val wavInfo = parseWavHeader(wavBytes) ?: return false
-
-            return playPcmStrictlyOnBluetoothDevice(
-                wavBytes = wavBytes,
-                wavInfo = wavInfo,
-                btDevice = liveBtDevice,
-                startEpoch = startEpoch
-            )
+            return false
         } finally {
             runCatching { tempWav.delete() }
         }

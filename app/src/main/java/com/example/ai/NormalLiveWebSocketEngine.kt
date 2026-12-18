@@ -266,6 +266,7 @@ class NormalLiveWebSocketEngine(
 
                     var finalRawText = ""
                     var allowTools = toolsArray != null
+                    var includeTemperature = true
                     var lastSearchRes: LiveGoogleSearchResult? = null
                     var compactSearchRetried = false
                     val searchToolMessageIndices = mutableListOf<Int>()
@@ -274,7 +275,9 @@ class NormalLiveWebSocketEngine(
                         val reqBody = JSONObject().apply {
                             put("model", modelId)
                             put("messages", messages)
-                            put("temperature", temperature)
+                            if (includeTemperature) {
+                                put("temperature", temperature)
+                            }
                             put("stream", false)
                             if (allowTools && toolsArray != null) {
                                 put("tools", toolsArray)
@@ -313,13 +316,24 @@ class NormalLiveWebSocketEngine(
                             // If a model rejects tool_use_failed / tool_choice / OpenAI tools schema, retry cleanly without tools
                             if (allowTools &&
                                 (httpErr.statusCode == 422 ||
+                                    (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL &&
+                                        httpErr.statusCode in setOf(400, 422, 500, 502, 503)) ||
                                     (httpErr.statusCode == 400 &&
-                                        (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL ||
-                                            httpErr.rawBody.contains("tool", ignoreCase = true) ||
+                                        (httpErr.rawBody.contains("tool", ignoreCase = true) ||
                                             httpErr.rawBody.contains("function", ignoreCase = true))))
                             ) {
                                 Log.w(TAG, "$activeProviderName model $modelId rejected tool call (HTTP ${httpErr.statusCode}); retrying cleanly without tools")
                                 allowTools = false
+                                continue
+                            }
+                            // Some reasoning models/proxies on Custom Base URL reject custom temperature values
+                            if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL &&
+                                !allowTools &&
+                                includeTemperature &&
+                                httpErr.statusCode == 400
+                            ) {
+                                Log.w(TAG, "$activeProviderName model $modelId rejected temperature (HTTP 400); retrying cleanly without temperature")
+                                includeTemperature = false
                                 continue
                             }
                             if ((httpErr.statusCode == 413 || httpErr.statusCode == 429) &&
@@ -493,7 +507,7 @@ class NormalLiveWebSocketEngine(
                         if (lastSearchRes != null && lastSearchRes.succeeded && lastSearchRes.summaryText.isNotBlank()) {
                             finalRawText = lastSearchRes.summaryText
                         } else {
-                            throw IOException("Empty response from Groq ($modelId)")
+                            throw IOException("Empty response from $activeProviderName ($modelId)")
                         }
                     }
 

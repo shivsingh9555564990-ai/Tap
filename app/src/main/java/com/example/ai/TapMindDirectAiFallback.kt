@@ -128,6 +128,7 @@ object TapMindDirectAiFallback {
             val active = (item["active"] as? JsonPrimitive)?.booleanOrNull ?: true
             if (!active) continue
             val id = ((item["id"] as? JsonPrimitive)?.contentOrNull
+                ?: (item["model"] as? JsonPrimitive)?.contentOrNull
                 ?: (item["name"] as? JsonPrimitive)?.contentOrNull)
                 ?.trim()
                 .orEmpty()
@@ -411,6 +412,82 @@ object TapMindDirectAiFallback {
         }.getOrDefault("")
     }
 
+    internal fun parseChatCompletionPayload(rawBody: String): JSONObject {
+        val trimmed = rawBody.trim().trimStart('\uFEFF')
+        if (trimmed.isBlank()) {
+            throw IOException("Empty response body from AI server")
+        }
+        if (trimmed.startsWith("{")) {
+            return JSONObject(trimmed)
+        }
+        if (trimmed.startsWith("data:", ignoreCase = true) || trimmed.contains("\ndata:", ignoreCase = true)) {
+            val contentBuf = StringBuilder()
+            val toolCallDeltas = linkedMapOf<Int, JSONObject>()
+            var lastChunkObj: JSONObject? = null
+            for (line in trimmed.lineSequence()) {
+                val cleanLine = line.trim()
+                if (!cleanLine.startsWith("data:", ignoreCase = true)) continue
+                val payload = cleanLine.removePrefix("data:").removePrefix("DATA:").trim()
+                if (payload.isBlank() || payload == "[DONE]") continue
+                val chunk = runCatching { JSONObject(payload) }.getOrNull() ?: continue
+                lastChunkObj = chunk
+                val choice = chunk.optJSONArray("choices")?.optJSONObject(0) ?: continue
+                val msg = choice.optJSONObject("message")
+                if (msg != null) {
+                    val mContent = msg.optString("content").orEmpty()
+                    if (mContent.isNotEmpty()) contentBuf.append(mContent)
+                }
+                val delta = choice.optJSONObject("delta")
+                if (delta != null) {
+                    val dContent = delta.optString("content").orEmpty()
+                    if (dContent.isNotEmpty()) contentBuf.append(dContent)
+                    val tcArr = delta.optJSONArray("tool_calls")
+                    if (tcArr != null) {
+                        for (i in 0 until tcArr.length()) {
+                            val tcDelta = tcArr.optJSONObject(i) ?: continue
+                            val idx = tcDelta.optInt("index", i)
+                            val acc = toolCallDeltas.getOrPut(idx) {
+                                JSONObject()
+                                    .put("type", "function")
+                                    .put("function", JSONObject().put("name", "").put("arguments", ""))
+                            }
+                            val idStr = tcDelta.optString("id")
+                            if (idStr.isNotBlank()) acc.put("id", idStr)
+                            val fnDelta = tcDelta.optJSONObject("function")
+                            if (fnDelta != null) {
+                                val accFn = acc.getJSONObject("function")
+                                val fnName = fnDelta.optString("name")
+                                if (fnName.isNotBlank()) {
+                                    accFn.put("name", accFn.optString("name") + fnName)
+                                }
+                                val fnArgs = fnDelta.optString("arguments")
+                                if (fnArgs.isNotEmpty()) {
+                                    accFn.put("arguments", accFn.optString("arguments") + fnArgs)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (contentBuf.isNotEmpty() || toolCallDeltas.isNotEmpty()) {
+                val msgObj = JSONObject()
+                    .put("role", "assistant")
+                    .put("content", contentBuf.toString())
+                if (toolCallDeltas.isNotEmpty()) {
+                    msgObj.put("tool_calls", JSONArray().apply {
+                        toolCallDeltas.values.forEach { put(it) }
+                    })
+                }
+                return JSONObject().put(
+                    "choices",
+                    JSONArray().put(JSONObject().put("index", 0).put("message", msgObj))
+                )
+            }
+            if (lastChunkObj != null) return lastChunkObj
+        }
+        return JSONObject(trimmed)
+    }
+
     internal fun executeGroqChatCompletion(
         client: OkHttpClient,
         apiKey: String,
@@ -436,7 +513,7 @@ object TapMindDirectAiFallback {
                     message = "HTTP ${resp.code}${if (errMsg.isNotBlank()) ": ${errMsg.take(220)}" else ": ${rawBody.take(180)}"}"
                 )
             }
-            return JSONObject(rawBody)
+            return parseChatCompletionPayload(rawBody)
         }
     }
 
@@ -455,7 +532,7 @@ object TapMindDirectAiFallback {
     internal fun parseGroqChatResponse(root: JSONObject): ParsedGroqChoice {
         val choices = root.optJSONArray("choices")
         val firstChoice = choices?.optJSONObject(0)
-        val message = firstChoice?.optJSONObject("message")
+        val message = firstChoice?.optJSONObject("message") ?: firstChoice?.optJSONObject("delta")
         val rawContent = when {
             message != null && !message.isNull("content") -> {
                 val contentVal = message.opt("content")
@@ -475,6 +552,8 @@ object TapMindDirectAiFallback {
             }
             firstChoice != null && !firstChoice.isNull("text") -> firstChoice.optString("text").orEmpty()
             else -> ""
+        }.ifBlank {
+            message?.optString("reasoning_content").orEmpty()
         }
         val cleanText = stripReasoningThinkTags(rawContent)
         val calls = mutableListOf<JSONObject>()

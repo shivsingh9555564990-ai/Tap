@@ -1012,13 +1012,14 @@ class TapMindAgentService : Service() {
         }
 
         val canUseMic = startVoiceLoop && PermissionUtils.isMicrophonePermissionGranted(applicationContext)
-        val chosenModelShort = com.example.ai.AiProviderConfig.shortModelDisplayName(
-            AiProviderConfigStore.resolveEndpoint().selectedModel
-        )
+        val endpointNow = AiProviderConfigStore.resolveEndpoint()
+        val providerTag = if (endpointNow.mode == com.example.ai.AiProviderMode.CUSTOM_BASE_URL) "SuperAvon" else "Groq"
+        val badgeTag = if (endpointNow.mode == com.example.ai.AiProviderMode.CUSTOM_BASE_URL) "SUPERAVON ⚡" else "GROQ ⚡"
+        val chosenModelShort = com.example.ai.AiProviderConfig.shortModelDisplayName(endpointNow.selectedModel)
         promoteToForeground(
             title = "TapMind Normal AI ⚡",
-            body = if (canUseMic) "Groq ($chosenModelShort) तैयार हो रहा है (Voice-First)..." else "Groq ($chosenModelShort) तैयार हो रहा है...",
-            badge = "GROQ ⚡",
+            body = if (canUseMic) "$providerTag ($chosenModelShort) तैयार हो रहा है (Voice-First)..." else "$providerTag ($chosenModelShort) तैयार हो रहा है...",
+            badge = badgeTag,
             isPaused = false,
             isRunning = true,
             showHud = false,
@@ -1029,11 +1030,14 @@ class TapMindAgentService : Service() {
             AgentRuntimeState.update {
                 it.copy(
                     isNormalLiveWsConnecting = true,
-                    liveStatusLine = "⚡ Groq ($chosenModelShort) शुरू हो रहा है...",
-                    activeActionBadge = "GROQ ⚡"
+                    liveStatusLine = "⚡ $providerTag ($chosenModelShort) शुरू हो रहा है...",
+                    activeActionBadge = badgeTag
                 )
             }
             val info = normalLiveWsEngine.connect(forceReconnect = false, forceLiveWebSocket = false)
+            val resolvedNow = AiProviderConfigStore.resolveEndpoint()
+            val finalProviderTag = if (resolvedNow.mode == com.example.ai.AiProviderMode.CUSTOM_BASE_URL) "SuperAvon" else "Groq"
+            val finalBadgeTag = if (resolvedNow.mode == com.example.ai.AiProviderMode.CUSTOM_BASE_URL) "SUPERAVON ⚡" else "GROQ ⚡"
             val modelShort = com.example.ai.AiProviderConfig.shortModelDisplayName(info.modelName)
             val searchTag = if (info.googleSearchEnabled) " • Live Search" else ""
             AgentRuntimeState.update {
@@ -1042,22 +1046,22 @@ class TapMindAgentService : Service() {
                     isNormalLiveWsConnected = info.connected,
                     normalLiveWsModel = info.modelName,
                     normalLiveWsLatencyMs = info.latencyMs,
-                    activeModel = "Groq ⚡ $modelShort$searchTag",
+                    activeModel = "$finalProviderTag ⚡ $modelShort$searchTag",
                     liveStatusLine = if (canUseMic) {
-                        "🎙️ Voice Ready (Groq $modelShort) • सीधे बोलिए"
+                        "🎙️ Voice Ready ($finalProviderTag $modelShort) • सीधे बोलिए"
                     } else {
-                        "⚡ Ready (Groq $modelShort) • एक बार में पूरा जवाब"
+                        "⚡ Ready ($finalProviderTag $modelShort) • एक बार में पूरा जवाब"
                     },
-                    activeActionBadge = "GROQ ⚡"
+                    activeActionBadge = finalBadgeTag
                 )
             }
             chatRepository.addNormalSystemMessage(
                 text = if (info.connected) {
-                    "⚡ Normal AI तैयार (Groq • $modelShort)$searchTag। एक बार में पूरा जवाब मिलेगा!"
+                    "⚡ Normal AI तैयार ($finalProviderTag • $modelShort)$searchTag। एक बार में पूरा जवाब मिलेगा!"
                 } else {
                     info.fallbackNote.ifBlank { com.example.ai.TapMindDirectAiFallback.missingSetupGuidanceHindi() }
                 },
-                badge = if (info.connected) "GROQ ⚡" else "KEY NEEDED 🔑"
+                badge = if (info.connected) finalBadgeTag else "KEY NEEDED 🔑"
             )
             if (info.connected && canUseMic) {
                 startNormalLiveVoiceLoop()

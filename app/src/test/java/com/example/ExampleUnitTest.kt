@@ -427,7 +427,7 @@ class ExampleUnitTest {
             com.example.ai.GeminiMaleVoiceTtsEngine.selectStrictHindiMaleVoiceName(candidates)
         )
 
-        // When only female voices exist, must NEVER pick any female voice
+        // When only female voices / default language aliases exist, must NEVER pick any female voice
         val femaleOnly = listOf(
             com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
                 name = "hi-in-x-hia-local",
@@ -438,12 +438,25 @@ class ExampleUnitTest {
                 name = "hi-in-x-hif-local",
                 language = "hi",
                 isNetworkRequired = false
+            ),
+            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
+                name = "hi-IN-language",
+                language = "hi",
+                isNetworkRequired = false
+            ),
+            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
+                name = "hi-in-x-cfn-local",
+                language = "hi",
+                isNetworkRequired = false
             )
         )
         assertEquals(
             null,
             com.example.ai.GeminiMaleVoiceTtsEngine.selectStrictHindiMaleVoiceName(femaleOnly)
         )
+        assertTrue(com.example.ai.GeminiMaleVoiceTtsEngine.isKnownFemaleTtsVoice("hi-IN-language"))
+        assertTrue(com.example.ai.GeminiMaleVoiceTtsEngine.isKnownFemaleTtsVoice("hi-in-x-cfn-local"))
+        assertTrue(com.example.ai.GeminiMaleVoiceTtsEngine.isKnownHindiMaleTtsVoice("hi-in-x-hie-local"))
     }
 
     @Test
@@ -2003,5 +2016,27 @@ class ExampleUnitTest {
             com.example.ai.TapMindDirectAiFallback.buildChatCompletionsUrl(AiProviderConfig.CUSTOM_BASE_URL)
         )
         assertFalse(com.example.agent.AgentLiveState().isFloatingTtsModeEnabled)
+
+        // 9. Custom Base URL model discovery supports id/model/name & resolveEndpoint preserves exact model
+        val parsedModels = com.example.ai.TapMindDirectAiFallback.parseEndpointModelsResponse(
+            rawJson = """{"data":[{"id":"gpt-4o-mini"},{"model":"deepseek-r1"},{"name":"qwen-2.5-72b"}]}""",
+            filterGroqChatOnly = false
+        )
+        assertEquals(listOf("deepseek-r1", "gpt-4o-mini", "qwen-2.5-72b"), parsedModels)
+
+        val customCfg = AiProviderConfig(
+            mode = AiProviderMode.CUSTOM_BASE_URL,
+            customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
+                baseUrl = AiProviderConfig.CUSTOM_BASE_URL,
+                selectedModel = "deepseek-r1",
+                cachedFetchedModels = listOf("gpt-4o-mini", "deepseek-r1")
+            )
+        )
+        val resolvedCustom = AiProviderConfigStore.resolveEndpoint(customCfg)
+        assertEquals(AiProviderMode.CUSTOM_BASE_URL, resolvedCustom.mode)
+        assertEquals("deepseek-r1", resolvedCustom.selectedModel)
+        val roundTripped = AiProviderConfigStore.deserializeConfig(AiProviderConfigStore.serializeConfig(customCfg))
+        assertEquals(AiProviderMode.CUSTOM_BASE_URL, roundTripped?.mode)
+        assertEquals("deepseek-r1", roundTripped?.customBaseUrlProfile?.selectedModel)
     }
 }

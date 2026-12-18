@@ -385,15 +385,65 @@ object AiProviderConfigStore {
         }
     }
 
-    fun updateAndSave(context: Context, newConfig: AiProviderConfig) {
-        appContext = context.applicationContext
-        val sanitized = sanitizeConfig(newConfig)
-        _config.value = sanitized
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .putString(KEY_PROFILES_JSON_V4, serializeConfig(sanitized))
-            .putString(KEY_MODE, sanitized.mode.name)
-            .apply()
+    fun updateAndSave(
+        context: Context,
+        newConfig: AiProviderConfig,
+        synchronousCommit: Boolean = false
+    ) {
+        synchronized(this) {
+            appContext = context.applicationContext
+            val sanitized = sanitizeConfig(newConfig)
+            _config.value = sanitized
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val editor = prefs.edit()
+                .putString(KEY_PROFILES_JSON_V4, serializeConfig(sanitized))
+                .putString(KEY_MODE, sanitized.mode.name)
+            if (synchronousCommit) {
+                editor.commit()
+            } else {
+                editor.apply()
+            }
+        }
+    }
+
+    /**
+     * Updates cached live models for [targetMode] without EVER clobbering `mode` or an
+     * already-chosen non-blank `selectedModel`.
+     */
+    fun updateFetchedModelsCacheSafely(
+        context: Context,
+        targetMode: AiProviderMode,
+        fetchedModels: List<String>,
+        activeKeyIndex: Int? = null,
+        preferredSelectedModelIfBlank: String? = null
+    ) {
+        synchronized(this) {
+            appContext = context.applicationContext
+            val currentCfg = _config.value
+            val existingProfile = currentCfg.profileFor(targetMode)
+            val existingSelected = existingProfile.selectedModel.trim()
+            val cleanFetched = fetchedModels.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            val resolvedSelected = existingSelected.ifBlank {
+                preferredSelectedModelIfBlank?.trim()?.takeIf { it.isNotBlank() }
+                    ?: cleanFetched.firstOrNull().orEmpty()
+            }
+            val mergedModels = if (resolvedSelected.isNotBlank() && cleanFetched.none { it == resolvedSelected }) {
+                listOf(resolvedSelected) + cleanFetched
+            } else {
+                cleanFetched.ifEmpty { existingProfile.cachedFetchedModels }
+            }
+            val updatedProfile = existingProfile.copy(
+                cachedFetchedModels = mergedModels,
+                selectedModel = resolvedSelected,
+                selectedKeyIndex = activeKeyIndex ?: existingProfile.selectedKeyIndex
+            )
+            val nextCfg = when (targetMode) {
+                AiProviderMode.CUSTOM_BASE_URL -> currentCfg.copy(customBaseUrlProfile = updatedProfile)
+                AiProviderMode.GROQ_API -> currentCfg.copy(groqProfile = updatedProfile)
+                AiProviderMode.GEMINI_TASK_LIVE -> currentCfg.copy(geminiTaskProfile = updatedProfile)
+            }
+            updateAndSave(context, nextCfg, synchronousCommit = true)
+        }
     }
 
     fun updateInMemoryOnly(

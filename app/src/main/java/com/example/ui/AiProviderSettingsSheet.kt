@@ -52,6 +52,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -141,13 +142,19 @@ fun AiProviderSettingsSheet(
         mutableStateOf(currentConfig.customBaseUrlProfile.selectedModel)
     }
 
+    var userPickedGroqModel by remember { mutableStateOf(false) }
+    var userPickedCustomModel by remember { mutableStateOf(false) }
+
     val isCustomUrlSelected = selectedNormalProviderMode == AiProviderMode.CUSTOM_BASE_URL
     val selectedModelId = if (isCustomUrlSelected) customSelectedModelId else groqSelectedModelId
     fun updateSelectedModelId(newId: String) {
+        val clean = newId.trim()
         if (isCustomUrlSelected) {
-            customSelectedModelId = newId
+            customSelectedModelId = clean
+            userPickedCustomModel = true
         } else {
-            groqSelectedModelId = newId
+            groqSelectedModelId = clean
+            userPickedGroqModel = true
         }
     }
 
@@ -163,10 +170,11 @@ fun AiProviderSettingsSheet(
     ) {
         val live = fetchedModelsByProvider[AiProviderMode.GROQ_API].orEmpty()
         val cached = currentConfig.groqProfile.cachedFetchedModels
-        val base = live.ifEmpty { cached }
+        val base = live.ifEmpty { cached }.map { it.trim() }.filter { it.isNotBlank() }
+        val cleanSel = groqSelectedModelId.trim()
         buildList {
-            if (groqSelectedModelId.isNotBlank() && base.none { it == groqSelectedModelId }) {
-                add(groqSelectedModelId)
+            if (cleanSel.isNotBlank() && base.none { it == cleanSel }) {
+                add(cleanSel)
             }
             addAll(base)
         }.distinct()
@@ -179,10 +187,11 @@ fun AiProviderSettingsSheet(
     ) {
         val live = fetchedModelsByProvider[AiProviderMode.CUSTOM_BASE_URL].orEmpty()
         val cached = currentConfig.customBaseUrlProfile.cachedFetchedModels
-        val base = live.ifEmpty { cached }
+        val base = live.ifEmpty { cached }.map { it.trim() }.filter { it.isNotBlank() }
+        val cleanSel = customSelectedModelId.trim()
         buildList {
-            if (customSelectedModelId.isNotBlank() && base.none { it == customSelectedModelId }) {
-                add(customSelectedModelId)
+            if (cleanSel.isNotBlank() && base.none { it == cleanSel }) {
+                add(cleanSel)
             }
             addAll(base)
         }.distinct()
@@ -200,11 +209,30 @@ fun AiProviderSettingsSheet(
         val safeGroqIdx = if (rawGroqKeys.isEmpty()) 0 else groqSelectedKeyIdx.coerceIn(0, rawGroqKeys.lastIndex)
         val rawGeminiKeys = geminiTaskKeys.toList()
         val safeGeminiIdx = if (rawGeminiKeys.isEmpty()) 0 else geminiSelectedKeyIdx.coerceIn(0, rawGeminiKeys.lastIndex)
-        val chosenGroq = groqSelectedModelId.trim().ifBlank {
+        val pendingCustomTyped = if (showCustomModelBox) customModelInput.trim() else ""
+        val chosenGroq = (if (!isCustomUrlSelected && pendingCustomTyped.isNotBlank()) {
+            pendingCustomTyped
+        } else {
+            groqSelectedModelId.trim()
+        }).ifBlank {
             availableGroqModels.firstOrNull().orEmpty()
         }
-        val chosenCustom = customSelectedModelId.trim().ifBlank {
+        val chosenCustom = (if (isCustomUrlSelected && pendingCustomTyped.isNotBlank()) {
+            pendingCustomTyped
+        } else {
+            customSelectedModelId.trim()
+        }).ifBlank {
             availableCustomModels.firstOrNull().orEmpty()
+        }
+        val mergedGroqList = if (chosenGroq.isNotBlank() && availableGroqModels.none { it == chosenGroq }) {
+            listOf(chosenGroq) + availableGroqModels
+        } else {
+            availableGroqModels
+        }
+        val mergedCustomList = if (chosenCustom.isNotBlank() && availableCustomModels.none { it == chosenCustom }) {
+            listOf(chosenCustom) + availableCustomModels
+        } else {
+            availableCustomModels
         }
         val normalizedCustomUrl = AiProviderConfigStore.normalizeBaseUrl(
             customBaseUrlInput,
@@ -216,14 +244,14 @@ fun AiProviderSettingsSheet(
                 apiKeys = rawGroqKeys,
                 selectedKeyIndex = safeGroqIdx,
                 selectedModel = chosenGroq,
-                cachedFetchedModels = availableGroqModels,
+                cachedFetchedModels = mergedGroqList,
                 baseUrl = AiProviderConfig.GROQ_BASE_URL
             ),
             customBaseUrlProfile = ProviderProfileConfig(
                 apiKeys = listOfNotNull(customApiKeyInput.trim().takeIf { it.isNotBlank() }),
                 selectedKeyIndex = 0,
                 selectedModel = chosenCustom,
-                cachedFetchedModels = availableCustomModels,
+                cachedFetchedModels = mergedCustomList,
                 baseUrl = normalizedCustomUrl
             ),
             geminiTaskProfile = ProviderProfileConfig(
@@ -239,13 +267,13 @@ fun AiProviderSettingsSheet(
     val validGeminiKeyCount = geminiTaskKeys.count { it.isNotBlank() }
 
     LaunchedEffect(availableGroqModels) {
-        if (groqSelectedModelId.isBlank() && availableGroqModels.isNotEmpty()) {
+        if (!userPickedGroqModel && groqSelectedModelId.isBlank() && availableGroqModels.isNotEmpty()) {
             groqSelectedModelId = availableGroqModels.first()
         }
     }
 
     LaunchedEffect(availableCustomModels) {
-        if (customSelectedModelId.isBlank() && availableCustomModels.isNotEmpty()) {
+        if (!userPickedCustomModel && customSelectedModelId.isBlank() && availableCustomModels.isNotEmpty()) {
             customSelectedModelId = availableCustomModels.first()
         }
     }
@@ -1315,67 +1343,69 @@ fun AiProviderSettingsSheet(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             filteredModels.forEach { modelId ->
-                            val isSelected = modelId == selectedModelId
-                            val isVision = TaskAgentGroqEngine.isVisionCapableGroqModel(modelId)
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = if (isSelected) TapMindCyan.copy(alpha = 0.14f)
-                                else MaterialTheme.colorScheme.surface,
-                                border = BorderStroke(
-                                    width = if (isSelected) 1.4.dp else 1.dp,
-                                    color = if (isSelected) TapMindCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { updateSelectedModelId(modelId) }
-                                    .testTag("select_model_${modelId.replace('/', '_')}")
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    RadioButton(
-                                        selected = isSelected,
-                                        onClick = { updateSelectedModelId(modelId) },
-                                        colors = RadioButtonDefaults.colors(selectedColor = TapMindCyan)
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = modelId,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        if (isVision) {
-                                            Text(
-                                                text = "👁️ Native Vision + Text + Tools",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = TapMindSuccessGreen
-                                            )
-                                        }
-                                    }
-                                    if (isSelected) {
-                                        Surface(
-                                            shape = RoundedCornerShape(999.dp),
-                                            color = TapMindSuccessGreen.copy(alpha = 0.18f)
+                                key(modelId) {
+                                    val isSelected = modelId.trim() == selectedModelId.trim()
+                                    val isVision = TaskAgentGroqEngine.isVisionCapableGroqModel(modelId)
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (isSelected) TapMindCyan.copy(alpha = 0.14f)
+                                        else MaterialTheme.colorScheme.surface,
+                                        border = BorderStroke(
+                                            width = if (isSelected) 1.4.dp else 1.dp,
+                                            color = if (isSelected) TapMindCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { updateSelectedModelId(modelId) }
+                                            .testTag("select_model_${modelId.replace('/', '_')}")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Text(
-                                                text = "SELECTED",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.Bold,
-                                                color = TapMindSuccessGreen,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                            RadioButton(
+                                                selected = isSelected,
+                                                onClick = { updateSelectedModelId(modelId) },
+                                                colors = RadioButtonDefaults.colors(selectedColor = TapMindCyan)
                                             )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = modelId,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (isVision) {
+                                                    Text(
+                                                        text = "👁️ Native Vision + Text + Tools",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = TapMindSuccessGreen
+                                                    )
+                                                }
+                                            }
+                                            if (isSelected) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = TapMindSuccessGreen.copy(alpha = 0.18f)
+                                                ) {
+                                                    Text(
+                                                        text = "SELECTED",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = TapMindSuccessGreen,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
                     }
                     }
                 }
