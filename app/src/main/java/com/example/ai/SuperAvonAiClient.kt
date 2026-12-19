@@ -34,31 +34,17 @@ object SuperAvonAiClient {
     }
 
     suspend fun discoverAndSelectBestModel(@Suppress("UNUSED_PARAMETER") forceRefresh: Boolean = false): String =
-        TapMindDirectAiFallback.resolveActiveNormalEndpointModelOrFetchLive()
+        TapMindDirectAiFallback.resolveActiveGroqModelOrFetchLive()
 
-    suspend fun fetchAvailableModelsForConfig(
-        config: AiProviderConfig,
-        targetMode: AiProviderMode = config.mode
-    ): Result<List<String>> = withContext(Dispatchers.IO) {
-        if (targetMode == AiProviderMode.CUSTOM_BASE_URL) {
-            val baseUrl = AiProviderConfigStore.normalizeBaseUrl(
-                config.customBaseUrlProfile.baseUrl,
-                fallback = AiProviderConfig.CUSTOM_BASE_URL
-            )
-            TapMindDirectAiFallback.fetchModelsForEndpoint(
-                baseUrl = baseUrl,
-                apiKeys = config.customBaseUrlProfile.apiKeys,
-                selectedKeyIndex = config.customBaseUrlProfile.selectedKeyIndex,
-                filterGroqChatOnly = false
-            ).map { it.models }
-        } else {
+    suspend fun fetchAvailableModelsForConfig(config: AiProviderConfig): Result<List<String>> =
+        withContext(Dispatchers.IO) {
             val keys = config.groqProfile.apiKeys
-            TapMindDirectAiFallback.fetchGroqModels(
+            val res = TapMindDirectAiFallback.fetchGroqModels(
                 apiKeys = keys,
                 selectedKeyIndex = config.groqProfile.selectedKeyIndex
-            ).map { it.models }
+            )
+            res.map { it.models }
         }
-    }
 
     internal fun rankModels(rawModels: List<String>): List<String> {
         return rawModels

@@ -32,13 +32,13 @@ data class LiveGoogleSearchResult(
     val groundedViaWeb: Boolean = false
 ) {
     fun toToolPayloadText(maxChars: Int = 2600): String = buildString {
-        appendLine("LIVE WEB RESULTS: \"$query\"")
-        appendLine(summaryText.trim())
+        appendLine("LIVE WEB SEARCH RESULTS FOR: \"$query\"")
+        appendLine(summaryText.trim().take(maxChars))
         if (sources.isNotEmpty()) {
-            appendLine("SOURCES:")
-            sources.take(4).forEach { src -> appendLine("- $src") }
+            appendLine("\nVERIFIED LIVE SOURCES:")
+            sources.take(5).forEach { src -> appendLine("- $src") }
         }
-    }.trim().take(maxChars)
+    }.trim()
 }
 
 data class LiveSearchRescueEvaluation(
@@ -56,10 +56,11 @@ data class FetchedWebSnippet(
 )
 
 /**
- * Dual-Tier Guaranteed Live Google & Web Search Engine for BOTH Normal AI Mode and Task Mode.
+ * Fast, Timeout-Proof Live Google & Web Search Engine for Normal AI Mode and Task Mode.
  *
- * Uses Direct Real-Time HTTPS Web Search (`Google News Live RSS` + `DuckDuckGo HTML Web Search`)
- * paired with `gemini-4-live` WebSocket synthesis — zero Firebase, zero Groq.
+ * Uses Direct Real-Time HTTPS Web Search (`Google News Live RSS` + `DuckDuckGo HTML` +
+ * `Bing News RSS` backup) with hard per-call OkHttp & coroutine timeouts so a single slow
+ * source never stalls Groq tool calling.
  */
 object TapMindLiveGoogleSearchEngine {
     private const val TAG = "TapMindLiveSearch"
@@ -67,10 +68,10 @@ object TapMindLiveGoogleSearchEngine {
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .callTimeout(8, TimeUnit.SECONDS)
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(6, TimeUnit.SECONDS)
             .writeTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .followRedirects(true)
             .build()
@@ -109,7 +110,8 @@ object TapMindLiveGoogleSearchEngine {
     }
 
     /**
-     * Executes guaranteed live Google/Web search via HTTPS Google News RSS + DuckDuckGo HTML + Gemini 4 Live synthesis.
+     * Executes guaranteed fast live Google/Web search with hard overall timeout budget (~7.5s max)
+     * so mobile network hiccups or DuckDuckGo throttling NEVER hang Groq tool calls.
      */
     suspend fun searchLiveGoogle(query: String): LiveGoogleSearchResult = withContext(Dispatchers.IO) {
         val cleanQuery = query.trim()
@@ -130,7 +132,7 @@ object TapMindLiveGoogleSearchEngine {
 
         LiveGoogleSearchResult(
             query = cleanQuery,
-            summaryText = "Could not reach live web search right now. Please check internet connection.",
+            summaryText = "Live web search timed out or returned no results right now. Answer with best available knowledge and briefly mention live search was temporarily unavailable.",
             succeeded = false,
             groundedViaWeb = false
         )
@@ -143,17 +145,27 @@ object TapMindLiveGoogleSearchEngine {
         val webDeferred = async(Dispatchers.IO) {
             withTimeoutOrNull(5_000L) { fetchDuckDuckGoHtml(cleanQuery) } ?: emptyList()
         }
-
-        val (newsSnippets, serverDate) = newsDeferred.await()
-        val webSnippets = webDeferred.await()
-
-        var combined = (newsSnippets.take(5) + webSnippets.take(5)).distinctBy { it.title.lowercase() }
-        if (combined.isEmpty()) {
-            val bingFallback = withTimeoutOrNull(4_000L) { fetchBingNewsRss(cleanQuery) }.orEmpty()
-            if (bingFallback.isNotEmpty()) {
-                combined = bingFallback.take(6).distinctBy { it.title.lowercase() }
-            }
+        val bingDeferred = async(Dispatchers.IO) {
+            withTimeoutOrNull(5_000L) { fetchBingNewsRss(cleanQuery) } ?: (emptyList<FetchedWebSnippet>() to "")
         }
+
+        // Wait for Google News first (typically <1.2s on mobile); cap extra wait for DDG/Bing so slow sources never stall!
+        val (newsSnippets, newsServerDate) = newsDeferred.await()
+        val extraWaitMs = if (newsSnippets.isNotEmpty()) 2_200L else 4_800L
+        val webSnippets = withTimeoutOrNull(extraWaitMs) { webDeferred.await() }.orEmpty()
+        val (bingSnippets, bingServerDate) = if (newsSnippets.size + webSnippets.size < 4) {
+            withTimeoutOrNull(2_200L) { bingDeferred.await() } ?: (emptyList<FetchedWebSnippet>() to "")
+        } else {
+            bingDeferred.cancel()
+            emptyList<FetchedWebSnippet>() to ""
+        }
+        webDeferred.cancel()
+        bingDeferred.cancel()
+
+        val serverDate = newsServerDate.ifBlank { bingServerDate }
+        val combined = (newsSnippets.take(5) + webSnippets.take(5) + bingSnippets.take(4))
+            .distinctBy { it.title.lowercase() }
+            .take(8)
         if (combined.isEmpty()) {
             Log.w(TAG, "Direct Live Web returned 0 snippets for '$cleanQuery'")
             return@coroutineScope null
@@ -161,28 +173,29 @@ object TapMindLiveGoogleSearchEngine {
 
         val sources = combined.mapNotNull { item ->
             when {
-                item.source.isNotBlank() && item.title.isNotBlank() -> "${item.source}: ${item.title.take(75)}"
-                item.title.isNotBlank() -> item.title.take(80)
+                item.source.isNotBlank() && item.title.isNotBlank() -> "${item.source}: ${item.title.take(80)}"
+                item.title.isNotBlank() -> item.title.take(90)
                 else -> null
             }
         }.distinct().take(5)
 
         val rawDigest = buildString {
             if (serverDate.isNotBlank()) {
-                appendLine("DATE: $serverDate")
+                appendLine("REAL LIVE INTERNET DATE (HTTP Server): $serverDate")
             }
+            appendLine("LIVE FETCHED WEB & GOOGLE NEWS RESULTS FOR: \"$cleanQuery\"")
             combined.forEachIndexed { idx, item ->
-                append("${idx + 1}. ${item.title.take(120)}")
-                if (item.source.isNotBlank()) append(" [${item.source.take(28)}]")
-                if (item.publishedAt.isNotBlank()) append(" (${item.publishedAt.take(22)})")
+                append("${idx + 1}. ${item.title}")
+                if (item.source.isNotBlank()) append(" [${item.source}]")
+                if (item.publishedAt.isNotBlank()) append(" (${item.publishedAt})")
                 appendLine()
                 if (item.snippet.isNotBlank()) {
-                    appendLine("   ${item.snippet.take(180)}")
+                    appendLine("   ${item.snippet.take(190)}")
                 }
             }
         }.trim()
 
-        Log.i(TAG, "Direct Live Web Search OK for '$cleanQuery' (${combined.size} snippets, ${rawDigest.length} chars)")
+        Log.i(TAG, "Direct Live Web Search OK for '$cleanQuery' (${combined.size} live snippets, serverDate='$serverDate', zero extra AI digest call)")
         LiveGoogleSearchResult(
             query = cleanQuery,
             summaryText = rawDigest,
@@ -413,7 +426,7 @@ REMAINING_STEPS: ${remainingMilestones.take(4).joinToString(" -> ").ifBlank { "N
         return items
     }
 
-    internal fun fetchBingNewsRss(query: String): List<FetchedWebSnippet> {
+    internal fun fetchBingNewsRss(query: String): Pair<List<FetchedWebSnippet>, String> {
         return runCatching {
             val encoded = URLEncoder.encode(query, "UTF-8")
             val url = "https://www.bing.com/news/search?q=$encoded&format=rss"
@@ -422,11 +435,12 @@ REMAINING_STEPS: ${remainingMilestones.take(4).joinToString(" -> ").ifBlank { "N
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
                 .build()
             httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching emptyList()
+                if (!resp.isSuccessful) return@runCatching emptyList<FetchedWebSnippet>() to ""
+                val serverDate = resp.header("Date").orEmpty().trim()
                 val xml = resp.body?.string().orEmpty()
-                parseBingNewsRssXml(xml)
+                parseBingNewsRssXml(xml) to serverDate
             }
-        }.getOrDefault(emptyList())
+        }.getOrDefault(emptyList<FetchedWebSnippet>() to "")
     }
 
     internal fun parseBingNewsRssXml(xml: String): List<FetchedWebSnippet> {
@@ -436,20 +450,22 @@ REMAINING_STEPS: ${remainingMilestones.take(4).joinToString(" -> ").ifBlank { "N
         val titleRegex = Regex("<title>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</title>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
         val descRegex = Regex("<description>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</description>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
         val pubDateRegex = Regex("<pubDate>(.*?)</pubDate>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val sourceRegex = Regex("<News:Source>(.*?)</News:Source>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
         val linkRegex = Regex("<link>(.*?)</link>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
 
-        for (match in itemRegex.findAll(xml).take(8)) {
+        for (match in itemRegex.findAll(xml).take(6)) {
             val block = match.groupValues[1]
-            val title = decodeHtmlEntities(titleRegex.find(block)?.groupValues?.get(1).orEmpty()).trim()
+            val title = stripHtmlTags(titleRegex.find(block)?.groupValues?.get(1).orEmpty()).trim()
             if (title.isBlank()) continue
             val desc = stripHtmlTags(descRegex.find(block)?.groupValues?.get(1).orEmpty()).trim()
             val pubDate = decodeHtmlEntities(pubDateRegex.find(block)?.groupValues?.get(1).orEmpty()).trim()
+            val source = stripHtmlTags(sourceRegex.find(block)?.groupValues?.get(1).orEmpty()).trim()
             val link = linkRegex.find(block)?.groupValues?.get(1).orEmpty().trim()
             items.add(
                 FetchedWebSnippet(
                     title = title,
                     snippet = desc,
-                    source = "Bing News",
+                    source = source.ifBlank { "Bing News" },
                     publishedAt = pubDate,
                     url = link
                 )

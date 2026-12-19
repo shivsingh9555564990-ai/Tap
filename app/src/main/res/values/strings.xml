@@ -25,6 +25,4 @@
     <string name="stop_alarm_action">Stop Alarm</string>
     <string name="reload_preloaded_key">Preload Key</string>
     <string name="reload_preloaded_gemini_key">Preload Gemini Key</string>
-    <string name="minimize_floating_desc">Minimize to Floating AI Orb</string>
-    <string name="floating_orb_input_hint">Ask AI or send task command…</string>
 </resources>

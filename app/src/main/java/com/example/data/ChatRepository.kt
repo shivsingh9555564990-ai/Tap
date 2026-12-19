@@ -335,23 +335,6 @@ class ChatRepository(private val chatDao: ChatDao) {
         return chatDao.upsertMemory(entity)
     }
 
-    suspend fun getAllMemoriesList(limit: Int = 50): List<NormalMemoryEntity> {
-        return chatDao.getRecentMemories(limit)
-    }
-
-    suspend fun deletePersonalMemoryByQuery(query: String): NormalMemoryEntity? {
-        val clean = query.trim().lowercase()
-        if (clean.isBlank()) return null
-        val all = chatDao.getRecentMemories(100)
-        val match = all.firstOrNull { it.factKey.trim().lowercase() == clean }
-            ?: all.firstOrNull {
-                it.factKey.lowercase().contains(clean) ||
-                    it.factValue.lowercase().contains(clean)
-            } ?: return null
-        chatDao.deleteMemoryById(match.id)
-        return match
-    }
-
     suspend fun deletePersonalMemory(id: Long) {
         chatDao.deleteMemoryById(id)
     }
@@ -368,26 +351,6 @@ class ChatRepository(private val chatDao: ChatDao) {
 
     // Class / Meeting AI Short Notes PDF
     val allLectureNotes: Flow<List<LectureNoteEntity>> = chatDao.observeLectureNotes()
-
-    suspend fun getAllLectureNotesList(): List<LectureNoteEntity> {
-        return chatDao.getAllLectureNotesList()
-    }
-
-    suspend fun findLectureNoteByQuery(query: String): LectureNoteEntity? {
-        val all = chatDao.getAllLectureNotesList()
-        if (all.isEmpty()) return null
-        val trimmed = query.trim()
-        if (trimmed.isBlank()) return all.firstOrNull()
-        val idNum = trimmed.toLongOrNull()
-        if (idNum != null) {
-            all.firstOrNull { it.id == idNum }?.let { return it }
-        }
-        val lower = trimmed.lowercase()
-        return all.firstOrNull { it.title.trim().lowercase() == lower }
-            ?: all.firstOrNull {
-                it.title.lowercase().contains(lower) || it.subject.lowercase().contains(lower)
-            }
-    }
 
     suspend fun saveLectureNote(note: LectureNoteEntity): Long {
         return chatDao.insertLectureNote(note)

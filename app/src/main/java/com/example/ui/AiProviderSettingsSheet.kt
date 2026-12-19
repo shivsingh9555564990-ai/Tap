@@ -24,8 +24,6 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Visibility
@@ -44,15 +42,12 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -84,8 +79,6 @@ fun AiProviderSettingsSheet(
     fetchedModelsByProvider: Map<AiProviderMode, List<String>>,
     isFetchingModels: Boolean,
     statusMessage: String,
-    isFloatingTtsModeEnabled: Boolean = false,
-    onToggleFloatingTtsMode: (Boolean) -> Unit = {},
     onFetchModels: (AiProviderConfig, AiProviderMode) -> Unit,
     onSaveAndRunDirect: (AiProviderConfig) -> Unit,
     onReloadPreloadedKey: () -> String?,
@@ -94,110 +87,46 @@ fun AiProviderSettingsSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var selectedNormalProviderMode by remember {
-        mutableStateOf(
-            if (currentConfig.mode == AiProviderMode.CUSTOM_BASE_URL) {
-                AiProviderMode.CUSTOM_BASE_URL
-            } else {
-                AiProviderMode.GROQ_API
-            }
-        )
-    }
-
     // Dedicated Task Mode Gemini 4 Live Key Vault state
-    val geminiTaskKeys = remember {
+    val geminiTaskKeys = remember(currentConfig) {
         mutableStateListOf<String>().apply {
             val saved = currentConfig.geminiTaskProfile.apiKeys
             if (saved.isEmpty()) add("") else addAll(saved)
         }
     }
-    var geminiSelectedKeyIdx by remember {
+    var geminiSelectedKeyIdx by remember(currentConfig) {
         mutableIntStateOf(currentConfig.geminiTaskProfile.selectedKeyIndex.coerceAtLeast(0))
     }
 
     // Dedicated Normal AI & Notes PDF Groq Key Vault state
-    val groqKeys = remember {
+    val groqKeys = remember(currentConfig) {
         mutableStateListOf<String>().apply {
             val saved = currentConfig.groqProfile.apiKeys
             if (saved.isEmpty()) add("") else addAll(saved)
         }
     }
-    var groqSelectedKeyIdx by remember {
+    var groqSelectedKeyIdx by remember(currentConfig) {
         mutableIntStateOf(currentConfig.groqProfile.selectedKeyIndex.coerceAtLeast(0))
     }
-    var groqSelectedModelId by remember {
-        mutableStateOf(currentConfig.groqProfile.selectedModel)
+    var selectedModelId by remember(currentConfig) {
+        mutableStateOf(currentConfig.selectedModel)
     }
-
-    // Dedicated Custom Base URL profile state (for Normal AI & Floating Orb)
-    var customBaseUrlInput by remember {
-        mutableStateOf(
-            currentConfig.customBaseUrlProfile.baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL }
-        )
-    }
-    var customApiKeyInput by remember {
-        mutableStateOf(currentConfig.customBaseUrlProfile.primaryApiKey())
-    }
-    var customSelectedModelId by remember {
-        mutableStateOf(currentConfig.customBaseUrlProfile.selectedModel)
-    }
-
-    var userPickedGroqModel by remember { mutableStateOf(false) }
-    var userPickedCustomModel by remember { mutableStateOf(false) }
-
-    val isCustomUrlSelected = selectedNormalProviderMode == AiProviderMode.CUSTOM_BASE_URL
-    val selectedModelId = if (isCustomUrlSelected) customSelectedModelId else groqSelectedModelId
-    fun updateSelectedModelId(newId: String) {
-        val clean = newId.trim()
-        if (isCustomUrlSelected) {
-            customSelectedModelId = clean
-            userPickedCustomModel = true
-        } else {
-            groqSelectedModelId = clean
-            userPickedGroqModel = true
-        }
-    }
-
     var modelSearchQuery by remember { mutableStateOf("") }
     var showCustomModelBox by remember { mutableStateOf(false) }
     var customModelInput by remember { mutableStateOf("") }
     var showKeysPlaintext by remember { mutableStateOf(false) }
 
-    val availableGroqModels = remember(
-        fetchedModelsByProvider,
-        currentConfig.groqProfile.cachedFetchedModels,
-        groqSelectedModelId
-    ) {
+    val availableModels = remember(fetchedModelsByProvider, currentConfig.groqProfile.cachedFetchedModels, selectedModelId) {
         val live = fetchedModelsByProvider[AiProviderMode.GROQ_API].orEmpty()
         val cached = currentConfig.groqProfile.cachedFetchedModels
-        val base = live.ifEmpty { cached }.map { it.trim() }.filter { it.isNotBlank() }
-        val cleanSel = groqSelectedModelId.trim()
+        val base = live.ifEmpty { cached }
         buildList {
-            if (cleanSel.isNotBlank() && base.none { it == cleanSel }) {
-                add(cleanSel)
+            if (selectedModelId.isNotBlank() && base.none { it == selectedModelId }) {
+                add(selectedModelId)
             }
             addAll(base)
         }.distinct()
     }
-
-    val availableCustomModels = remember(
-        fetchedModelsByProvider,
-        currentConfig.customBaseUrlProfile.cachedFetchedModels,
-        customSelectedModelId
-    ) {
-        val live = fetchedModelsByProvider[AiProviderMode.CUSTOM_BASE_URL].orEmpty()
-        val cached = currentConfig.customBaseUrlProfile.cachedFetchedModels
-        val base = live.ifEmpty { cached }.map { it.trim() }.filter { it.isNotBlank() }
-        val cleanSel = customSelectedModelId.trim()
-        buildList {
-            if (cleanSel.isNotBlank() && base.none { it == cleanSel }) {
-                add(cleanSel)
-            }
-            addAll(base)
-        }.distinct()
-    }
-
-    val availableModels = if (isCustomUrlSelected) availableCustomModels else availableGroqModels
 
     val filteredModels = remember(availableModels, modelSearchQuery) {
         val q = modelSearchQuery.trim().lowercase()
@@ -209,50 +138,16 @@ fun AiProviderSettingsSheet(
         val safeGroqIdx = if (rawGroqKeys.isEmpty()) 0 else groqSelectedKeyIdx.coerceIn(0, rawGroqKeys.lastIndex)
         val rawGeminiKeys = geminiTaskKeys.toList()
         val safeGeminiIdx = if (rawGeminiKeys.isEmpty()) 0 else geminiSelectedKeyIdx.coerceIn(0, rawGeminiKeys.lastIndex)
-        val pendingCustomTyped = if (showCustomModelBox) customModelInput.trim() else ""
-        val chosenGroq = (if (!isCustomUrlSelected && pendingCustomTyped.isNotBlank()) {
-            pendingCustomTyped
-        } else {
-            groqSelectedModelId.trim()
-        }).ifBlank {
-            availableGroqModels.firstOrNull().orEmpty()
+        val chosen = selectedModelId.trim().ifBlank {
+            availableModels.firstOrNull().orEmpty()
         }
-        val chosenCustom = (if (isCustomUrlSelected && pendingCustomTyped.isNotBlank()) {
-            pendingCustomTyped
-        } else {
-            customSelectedModelId.trim()
-        }).ifBlank {
-            availableCustomModels.firstOrNull().orEmpty()
-        }
-        val mergedGroqList = if (chosenGroq.isNotBlank() && availableGroqModels.none { it == chosenGroq }) {
-            listOf(chosenGroq) + availableGroqModels
-        } else {
-            availableGroqModels
-        }
-        val mergedCustomList = if (chosenCustom.isNotBlank() && availableCustomModels.none { it == chosenCustom }) {
-            listOf(chosenCustom) + availableCustomModels
-        } else {
-            availableCustomModels
-        }
-        val normalizedCustomUrl = AiProviderConfigStore.normalizeBaseUrl(
-            customBaseUrlInput,
-            fallback = AiProviderConfig.CUSTOM_BASE_URL
-        )
         return AiProviderConfig(
-            mode = selectedNormalProviderMode,
+            mode = AiProviderMode.GROQ_API,
             groqProfile = ProviderProfileConfig(
                 apiKeys = rawGroqKeys,
                 selectedKeyIndex = safeGroqIdx,
-                selectedModel = chosenGroq,
-                cachedFetchedModels = mergedGroqList,
-                baseUrl = AiProviderConfig.GROQ_BASE_URL
-            ),
-            customBaseUrlProfile = ProviderProfileConfig(
-                apiKeys = listOfNotNull(customApiKeyInput.trim().takeIf { it.isNotBlank() }),
-                selectedKeyIndex = 0,
-                selectedModel = chosenCustom,
-                cachedFetchedModels = mergedCustomList,
-                baseUrl = normalizedCustomUrl
+                selectedModel = chosen,
+                cachedFetchedModels = availableModels
             ),
             geminiTaskProfile = ProviderProfileConfig(
                 apiKeys = rawGeminiKeys,
@@ -266,22 +161,14 @@ fun AiProviderSettingsSheet(
     val validKeyCount = groqKeys.count { it.isNotBlank() }
     val validGeminiKeyCount = geminiTaskKeys.count { it.isNotBlank() }
 
-    LaunchedEffect(availableGroqModels) {
-        if (!userPickedGroqModel && groqSelectedModelId.isBlank() && availableGroqModels.isNotEmpty()) {
-            groqSelectedModelId = availableGroqModels.first()
+    LaunchedEffect(availableModels) {
+        if (selectedModelId.isBlank() && availableModels.isNotEmpty()) {
+            selectedModelId = availableModels.first()
         }
     }
 
-    LaunchedEffect(availableCustomModels) {
-        if (!userPickedCustomModel && customSelectedModelId.isBlank() && availableCustomModels.isNotEmpty()) {
-            customSelectedModelId = availableCustomModels.first()
-        }
-    }
-
-    LaunchedEffect(selectedNormalProviderMode) {
-        if (isCustomUrlSelected && availableCustomModels.isEmpty() && !isFetchingModels) {
-            onFetchModels(buildDraftConfig(), AiProviderMode.CUSTOM_BASE_URL)
-        } else if (!isCustomUrlSelected && validKeyCount > 0 && availableGroqModels.isEmpty() && !isFetchingModels) {
+    LaunchedEffect(Unit) {
+        if (validKeyCount > 0 && availableModels.isEmpty() && !isFetchingModels) {
             onFetchModels(buildDraftConfig(), AiProviderMode.GROQ_API)
         }
     }
@@ -566,165 +453,7 @@ fun AiProviderSettingsSheet(
                 }
             }
 
-            // Floating Orb TTS Mode Toggle Card
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = if (isFloatingTtsModeEnabled) TapMindCyan.copy(alpha = 0.12f)
-                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                border = BorderStroke(
-                    width = 1.2.dp,
-                    color = if (isFloatingTtsModeEnabled) TapMindCyan.copy(alpha = 0.7f)
-                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onToggleFloatingTtsMode(!isFloatingTtsModeEnabled) }
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.RecordVoiceOver,
-                        contentDescription = null,
-                        tint = if (isFloatingTtsModeEnabled) TapMindCyan else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(24.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Floating Orb TTS Mode",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = if (isFloatingTtsModeEnabled) {
-                                "ON: फ्लोटिंग ऑर्ब का हर जवाब बोलकर सुनाया जाएगा।"
-                            } else {
-                                "OFF: फ्लोटिंग ऑर्ब केवल लिखकर दिखाएगा (कोई आवाज़ नहीं)।"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = isFloatingTtsModeEnabled,
-                        onCheckedChange = onToggleFloatingTtsMode,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-                            checkedTrackColor = TapMindCyan
-                        ),
-                        modifier = Modifier.testTag("floating_tts_mode_switch")
-                    )
-                }
-            }
-
-            // Normal AI & Floating Orb Provider Switcher (Groq API vs SuperAvon Custom Base URL)
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                border = BorderStroke(1.2.dp, TapMindCyan.copy(alpha = 0.5f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("normal_provider_switcher_card")
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "Normal AI & Floating Orb Provider",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = "Choose where Normal Mode & Floating Orb send requests (Task Mode Gemini 4 Live stays untouched).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val groqSelected = !isCustomUrlSelected
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (groqSelected) TapMindCyan.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(
-                                width = if (groqSelected) 1.5.dp else 1.dp,
-                                color = if (groqSelected) TapMindCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable { selectedNormalProviderMode = AiProviderMode.GROQ_API }
-                                .testTag("select_provider_groq_button")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Bolt,
-                                    contentDescription = null,
-                                    tint = if (groqSelected) TapMindCyan else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Groq API",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = if (groqSelected) FontWeight.Bold else FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (isCustomUrlSelected) TapMindCyan.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(
-                                width = if (isCustomUrlSelected) 1.5.dp else 1.dp,
-                                color = if (isCustomUrlSelected) TapMindCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable { selectedNormalProviderMode = AiProviderMode.CUSTOM_BASE_URL }
-                                .testTag("select_provider_custom_url_button")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Public,
-                                    contentDescription = null,
-                                    tint = if (isCustomUrlSelected) TapMindCyan else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "SuperAvon URL",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = if (isCustomUrlSelected) FontWeight.Bold else FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Active Normal AI & Floating Orb Engine Banner
+            // Active Normal AI & Notes PDF Groq Engine Banner
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = TapMindCyan.copy(alpha = 0.12f),
@@ -739,18 +468,14 @@ fun AiProviderSettingsSheet(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Icon(
-                        imageVector = if (isCustomUrlSelected) Icons.Default.Public else Icons.Default.Bolt,
+                        imageVector = Icons.Default.Bolt,
                         contentDescription = null,
                         tint = TapMindCyan,
                         modifier = Modifier.size(26.dp)
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isCustomUrlSelected) {
-                                "Normal AI & Floating Orb: SuperAvon URL ⚡"
-                            } else {
-                                "Normal AI & Notes PDF: Groq ⚡"
-                            },
+                            text = "Normal AI & Notes PDF: Groq ⚡",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
@@ -768,11 +493,7 @@ fun AiProviderSettingsSheet(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (isCustomUrlSelected) {
-                                "Normal Mode & Floating Orb requests route to your Base URL (${customBaseUrlInput.trim().ifBlank { AiProviderConfig.CUSTOM_BASE_URL }})."
-                            } else {
-                                "Normal AI & Smart Notes PDF fetch available models live from Groq — zero hardcoded models."
-                            },
+                            text = "Normal AI & Smart Notes PDF fetch available models live from Groq — zero hardcoded models.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -782,7 +503,7 @@ fun AiProviderSettingsSheet(
                         color = TapMindCyan.copy(alpha = 0.18f)
                     ) {
                         Text(
-                            text = if (isCustomUrlSelected) "URL" else "GROQ",
+                            text = "GROQ",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
                             color = TapMindCyan,
@@ -792,137 +513,13 @@ fun AiProviderSettingsSheet(
                 }
             }
 
-            if (isCustomUrlSelected) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                    border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.45f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("custom_base_url_card")
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Public,
-                                    contentDescription = null,
-                                    tint = TapMindCyan,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Custom Base URL Endpoint",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                            TextButton(
-                                onClick = { customBaseUrlInput = AiProviderConfig.CUSTOM_BASE_URL },
-                                modifier = Modifier.testTag("reset_custom_base_url_button")
-                            ) {
-                                Text(
-                                    text = "Reset Default",
-                                    color = TapMindCyan,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-
-                        OutlinedTextField(
-                            value = customBaseUrlInput,
-                            onValueChange = { customBaseUrlInput = it },
-                            label = { Text("Base URL") },
-                            placeholder = { Text(AiProviderConfig.CUSTOM_BASE_URL) },
-                            singleLine = true,
-                            shape = RoundedCornerShape(10.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = TapMindCyan,
-                                unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("custom_base_url_input")
-                        )
-
-                        OutlinedTextField(
-                            value = customApiKeyInput,
-                            onValueChange = { customApiKeyInput = it },
-                            label = { Text("Optional Bearer API Key (Leave blank if keyless)") },
-                            placeholder = { Text("Optional API key") },
-                            singleLine = true,
-                            visualTransformation = if (showKeysPlaintext) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = TapMindCyan,
-                                unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("custom_base_url_api_key_input")
-                        )
-
-                        OutlinedButton(
-                            onClick = { onFetchModels(buildDraftConfig(), AiProviderMode.CUSTOM_BASE_URL) },
-                            enabled = !isFetchingModels && customBaseUrlInput.isNotBlank(),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.75f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("fetch_custom_url_models_button")
-                        ) {
-                            if (isFetchingModels) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = TapMindCyan
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Fetching...", color = TapMindCyan)
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = null,
-                                    tint = TapMindCyan,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = stringResource(R.string.fetch_models_action),
-                                    color = TapMindCyan,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Groq Multi-Key Vault Card
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                    border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.45f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+            // Groq Multi-Key Vault Card
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1193,9 +790,8 @@ fun AiProviderSettingsSheet(
                     }
                 }
             }
-            }
 
-            // Dynamic Live Model Picker Card (ZERO Hardcoded Model Lock!)
+            // Dynamic Groq Model Picker Card (ZERO Hardcoded Model Lock!)
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
@@ -1217,21 +813,13 @@ fun AiProviderSettingsSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (isCustomUrlSelected) {
-                                    "Select SuperAvon Live Model (${availableModels.size})"
-                                } else {
-                                    "Select Groq Model (${availableModels.size})"
-                                },
+                                text = "Select Groq Model (${availableModels.size})",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = if (isCustomUrlSelected) {
-                                    "Selected model runs for Normal AI & Floating Orb via your Base URL."
-                                } else {
-                                    "Whichever model you pick here runs everywhere (Task, Normal AI & Notes PDF)."
-                                },
+                                text = "Whichever model you pick here runs everywhere (Task, Normal AI & Notes PDF).",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1261,7 +849,7 @@ fun AiProviderSettingsSheet(
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag("custom_model_id_input"),
-                                placeholder = { Text("Enter exact model ID") },
+                                placeholder = { Text("Enter exact Groq model ID") },
                                 singleLine = true,
                                 shape = RoundedCornerShape(10.dp),
                                 colors = OutlinedTextFieldDefaults.colors(
@@ -1272,7 +860,7 @@ fun AiProviderSettingsSheet(
                                 onClick = {
                                     val clean = customModelInput.trim()
                                     if (clean.isNotBlank()) {
-                                        updateSelectedModelId(clean)
+                                        selectedModelId = clean
                                         customModelInput = ""
                                         showCustomModelBox = false
                                     }
@@ -1294,7 +882,7 @@ fun AiProviderSettingsSheet(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("model_search_input"),
-                            placeholder = { Text("Search live fetched models...") },
+                            placeholder = { Text("Search live fetched Groq models...") },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Default.Search,
@@ -1324,8 +912,7 @@ fun AiProviderSettingsSheet(
                         ) {
                             Text(
                                 text = when {
-                                    isFetchingModels -> "Fetching live available models..."
-                                    availableModels.isEmpty() && isCustomUrlSelected -> "Tap \"Fetch Live Models\" above to load models from your Base URL."
+                                    isFetchingModels -> "Fetching live available models from Groq API..."
                                     availableModels.isEmpty() -> "No hardcoded models. Tap \"Preload Key\" or enter your Groq API key and tap \"Fetch Live Models\" to load live available models."
                                     else -> "No fetched models match \"$modelSearchQuery\"."
                                 },
@@ -1343,69 +930,67 @@ fun AiProviderSettingsSheet(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             filteredModels.forEach { modelId ->
-                                key(modelId) {
-                                    val isSelected = modelId.trim() == selectedModelId.trim()
-                                    val isVision = TaskAgentGroqEngine.isVisionCapableGroqModel(modelId)
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = if (isSelected) TapMindCyan.copy(alpha = 0.14f)
-                                        else MaterialTheme.colorScheme.surface,
-                                        border = BorderStroke(
-                                            width = if (isSelected) 1.4.dp else 1.dp,
-                                            color = if (isSelected) TapMindCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
-                                        ),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable { updateSelectedModelId(modelId) }
-                                            .testTag("select_model_${modelId.replace('/', '_')}")
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            RadioButton(
-                                                selected = isSelected,
-                                                onClick = { updateSelectedModelId(modelId) },
-                                                colors = RadioButtonDefaults.colors(selectedColor = TapMindCyan)
+                            val isSelected = modelId == selectedModelId
+                            val isVision = TaskAgentGroqEngine.isVisionCapableGroqModel(modelId)
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isSelected) TapMindCyan.copy(alpha = 0.14f)
+                                else MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.4.dp else 1.dp,
+                                    color = if (isSelected) TapMindCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { selectedModelId = modelId }
+                                    .testTag("select_model_${modelId.replace('/', '_')}")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    RadioButton(
+                                        selected = isSelected,
+                                        onClick = { selectedModelId = modelId },
+                                        colors = RadioButtonDefaults.colors(selectedColor = TapMindCyan)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = modelId,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (isVision) {
+                                            Text(
+                                                text = "👁️ Native Vision + Text + Tools",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TapMindSuccessGreen
                                             )
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = modelId,
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                                    color = MaterialTheme.colorScheme.onSurface,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                if (isVision) {
-                                                    Text(
-                                                        text = "👁️ Native Vision + Text + Tools",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = TapMindSuccessGreen
-                                                    )
-                                                }
-                                            }
-                                            if (isSelected) {
-                                                Surface(
-                                                    shape = RoundedCornerShape(999.dp),
-                                                    color = TapMindSuccessGreen.copy(alpha = 0.18f)
-                                                ) {
-                                                    Text(
-                                                        text = "SELECTED",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = TapMindSuccessGreen,
-                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                                    )
-                                                }
-                                            }
+                                        }
+                                    }
+                                    if (isSelected) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = TapMindSuccessGreen.copy(alpha = 0.18f)
+                                        ) {
+                                            Text(
+                                                text = "SELECTED",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = TapMindSuccessGreen,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                            )
                                         }
                                     }
                                 }
                             }
+                        }
                     }
                     }
                 }

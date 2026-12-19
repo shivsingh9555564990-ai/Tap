@@ -28,42 +28,4 @@ class ExampleRobolectricTest {
         assertEquals(com.example.agent.LectureMicSource.PHONE_MIC, com.example.agent.AgentRuntimeState.state.value.lectureMicSource)
         assertTrue(com.example.agent.BandActivationMode.WAKE_WORD.shortHint.contains("Hey Remind"))
     }
-
-    @Test
-    fun `customBaseUrl selected model persists without reverting on background fetch and parses SSE`() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        com.example.ai.AiProviderConfigStore.init(context)
-
-        val chosenCfg = com.example.ai.AiProviderConfig(
-            mode = com.example.ai.AiProviderMode.CUSTOM_BASE_URL,
-            customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
-                baseUrl = com.example.ai.AiProviderConfig.CUSTOM_BASE_URL,
-                selectedModel = "deepseek-r1",
-                cachedFetchedModels = listOf("gpt-4o-mini", "deepseek-r1", "qwen-2.5-72b")
-            )
-        )
-        com.example.ai.AiProviderConfigStore.updateAndSave(context, chosenCfg, synchronousCommit = true)
-
-        // Simulate a background model fetch returning in a different order; must NOT revert selectedModel!
-        com.example.ai.AiProviderConfigStore.updateFetchedModelsCacheSafely(
-            context = context,
-            targetMode = com.example.ai.AiProviderMode.CUSTOM_BASE_URL,
-            fetchedModels = listOf("gpt-4o-mini", "llama-3.1-8b"),
-            preferredSelectedModelIfBlank = "gpt-4o-mini"
-        )
-        val after = com.example.ai.AiProviderConfigStore.current()
-        assertEquals(com.example.ai.AiProviderMode.CUSTOM_BASE_URL, after.mode)
-        assertEquals("deepseek-r1", after.customBaseUrlProfile.selectedModel)
-        assertEquals("deepseek-r1", com.example.ai.AiProviderConfigStore.resolveEndpoint().selectedModel)
-        assertTrue(after.customBaseUrlProfile.cachedFetchedModels.contains("deepseek-r1"))
-
-        val ssePayload = """
-            data: {"choices":[{"index":0,"delta":{"content":"नमस्ते "}}]}
-            data: {"choices":[{"index":0,"delta":{"content":"दोस्त!"}}]}
-            data: [DONE]
-        """.trimIndent()
-        val parsedSseJson = com.example.ai.TapMindDirectAiFallback.parseChatCompletionPayload(ssePayload)
-        val parsedSseChoice = com.example.ai.TapMindDirectAiFallback.parseGroqChatResponse(parsedSseJson)
-        assertEquals("नमस्ते दोस्त!", parsedSseChoice.text)
-    }
 }

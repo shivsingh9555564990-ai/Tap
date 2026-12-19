@@ -338,7 +338,7 @@ class ExampleUnitTest {
     @Test
     fun aiProviderConfigStore_exposesExclusiveGroqApiRootWithNoHardcodedModel() {
         assertEquals(
-            listOf(AiProviderMode.GROQ_API, AiProviderMode.CUSTOM_BASE_URL, AiProviderMode.GEMINI_TASK_LIVE),
+            listOf(AiProviderMode.GROQ_API, AiProviderMode.GEMINI_TASK_LIVE),
             AiProviderMode.entries
         )
 
@@ -356,107 +356,6 @@ class ExampleUnitTest {
         assertEquals("gsk_primary_key", groqEp.apiKey)
         assertEquals(AiProviderConfig.GROQ_BASE_URL, groqEp.baseUrl)
         assertEquals("openai/gpt-oss-120b", groqEp.selectedModel)
-
-        assertEquals("https://superavon-1.onrender.com/v1", AiProviderConfig.CUSTOM_BASE_URL)
-        val defaultCfg = AiProviderConfigStore.createDefaultInitialConfig()
-        assertEquals(AiProviderMode.GROQ_API, defaultCfg.mode)
-
-        val customEp = AiProviderConfigStore.resolveEndpoint(
-            defaultCfg.copy(
-                mode = AiProviderMode.CUSTOM_BASE_URL,
-                customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
-                    baseUrl = AiProviderConfig.CUSTOM_BASE_URL,
-                    selectedModel = "gemini-2.5-flash",
-                    cachedFetchedModels = listOf("claude-3.7", "gemini-2.5-flash", "gpt-4o")
-                )
-            )
-        )
-        assertFalse(customEp.useGroqApi)
-        assertEquals("", customEp.apiKey)
-        assertEquals(AiProviderConfig.CUSTOM_BASE_URL, customEp.baseUrl)
-        assertEquals("gemini-2.5-flash", customEp.selectedModel)
-
-        val roundTripCustom = AiProviderConfigStore.deserializeConfig(
-            AiProviderConfigStore.serializeConfig(
-                defaultCfg.copy(
-                    mode = AiProviderMode.CUSTOM_BASE_URL,
-                    customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
-                        baseUrl = AiProviderConfig.CUSTOM_BASE_URL,
-                        selectedModel = "gemini-2.5-flash",
-                        cachedFetchedModels = listOf("claude-3.7", "gemini-2.5-flash", "gpt-4o")
-                    )
-                )
-            )
-        )
-        assertEquals(AiProviderMode.CUSTOM_BASE_URL, roundTripCustom?.mode)
-        assertEquals("gemini-2.5-flash", roundTripCustom?.customBaseUrlProfile?.selectedModel)
-        assertTrue(roundTripCustom?.customBaseUrlProfile?.cachedFetchedModels?.contains("gemini-2.5-flash") == true)
-    }
-
-    @Test
-    fun strictHindiMaleTts_neverSelectsFemaleOrEnglishVoice() {
-        val candidates = listOf(
-            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
-                name = "hi-in-x-hia-local",
-                language = "hi",
-                isNetworkRequired = false
-            ),
-            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
-                name = "hi-in-x-hib-local",
-                language = "hi",
-                isNetworkRequired = false
-            ),
-            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
-                name = "en-in-x-ena-local",
-                language = "en",
-                isNetworkRequired = false
-            ),
-            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
-                name = "hi-in-x-hid-local",
-                language = "hi",
-                isNetworkRequired = false
-            ),
-            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
-                name = "hi-in-x-hif-local",
-                language = "hi",
-                isNetworkRequired = false
-            )
-        )
-        assertEquals(
-            "hi-in-x-hid-local",
-            com.example.ai.GeminiMaleVoiceTtsEngine.selectStrictHindiMaleVoiceName(candidates)
-        )
-
-        // When only female voices / default language aliases exist, must NEVER pick any female voice
-        val femaleOnly = listOf(
-            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
-                name = "hi-in-x-hia-local",
-                language = "hi",
-                isNetworkRequired = false
-            ),
-            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
-                name = "hi-in-x-hif-local",
-                language = "hi",
-                isNetworkRequired = false
-            ),
-            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
-                name = "hi-IN-language",
-                language = "hi",
-                isNetworkRequired = false
-            ),
-            com.example.ai.GeminiMaleVoiceTtsEngine.TtsVoiceDescriptor(
-                name = "hi-in-x-cfn-local",
-                language = "hi",
-                isNetworkRequired = false
-            )
-        )
-        assertEquals(
-            null,
-            com.example.ai.GeminiMaleVoiceTtsEngine.selectStrictHindiMaleVoiceName(femaleOnly)
-        )
-        assertTrue(com.example.ai.GeminiMaleVoiceTtsEngine.isKnownFemaleTtsVoice("hi-IN-language"))
-        assertTrue(com.example.ai.GeminiMaleVoiceTtsEngine.isKnownFemaleTtsVoice("hi-in-x-cfn-local"))
-        assertTrue(com.example.ai.GeminiMaleVoiceTtsEngine.isKnownHindiMaleTtsVoice("hi-in-x-hie-local"))
     }
 
     @Test
@@ -1692,351 +1591,225 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun bingNewsRssAndPayloadClamping_avoidSearchTimeoutsAndParseSnippets() {
-        val sampleRss = """
-            <rss version="2.0"><channel>
-              <item>
-                <title><![CDATA[India defeats Australia in T20 series opener]]></title>
-                <description><![CDATA[India posted <b>210/4</b> in 20 overs with strong bowling display.]]></description>
-                <pubDate>Wed, 16 Dec 2026 14:30:00 GMT</pubDate>
-                <link>https://example.com/news/ind-aus</link>
-              </item>
-            </channel></rss>
-        """.trimIndent()
-        val parsed = com.example.ai.TapMindLiveGoogleSearchEngine.parseBingNewsRssXml(sampleRss)
-        assertEquals(1, parsed.size)
-        assertEquals("India defeats Australia in T20 series opener", parsed.first().title)
-        assertTrue(parsed.first().snippet.contains("210/4"))
-        assertEquals("Bing News", parsed.first().source)
-
-        val oversizedSummary = "Live score update. ".repeat(300)
-        val res = com.example.ai.LiveGoogleSearchResult(
-            query = "India cricket match score",
-            summaryText = oversizedSummary,
-            sources = listOf("Bing News", "Google News"),
-            succeeded = true,
-            groundedViaWeb = true
+    fun switchToTaskModeCommand_matchesHindiHinglishEnglishAndRejectsQuestionsOrExit() {
+        val positives = listOf(
+            "switch to task mode",
+            "Switch to TaskMode",
+            "task mode on karo",
+            "task mode me jao",
+            "task mode mein switch karo",
+            "task mode chalu karo",
+            "open task mode",
+            "go to task mode",
+            "टास्क मोड में स्विच करो",
+            "टास्क मोड चालू करो",
+            "टास्क मोड",
+            "task mode"
         )
-        assertTrue(res.toToolPayloadText(maxChars = 1300).length <= 1300)
-        assertTrue(res.toToolPayloadText(maxChars = 2500).length <= 2500)
+        for (phrase in positives) {
+            assertTrue("Expected positive match for: $phrase", com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand(phrase))
+        }
+
+        val negatives = listOf(
+            "what is task mode?",
+            "task mode kya hota hai",
+            "explain task mode",
+            "task mode off karo",
+            "task mode band karo",
+            "switch from task mode to normal mode",
+            "hello how are you",
+            "aaj ka mausam batao"
+        )
+        for (phrase in negatives) {
+            assertFalse("Expected negative match for: $phrase", com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand(phrase))
+        }
     }
 
     @Test
-    fun longRecordingPdfHelpers_splitChunkMergeAndBuildTranscriptFallbackCleanly() {
-        val longTranscript = (1..250).joinToString(" ") { idx ->
-            "Concept number $idx explains cellular respiration ATP synthesis in mitochondria."
+    fun notesPdfGenerator_splitsLongTranscriptAndMergesSectionsWithoutLoss() {
+        val sentence = "Newton's second law states that force equals mass times acceleration in classical mechanics. "
+        val longTranscript = buildString {
+            repeat(300) { idx ->
+                append("Topic $idx: ")
+                append(sentence)
+                if (idx % 20 == 19) append("\n\n")
+            }
         }
-        val chunks = com.example.notes.NotesPdfGenerator.splitTranscriptIntoChunks(
-            transcript = longTranscript,
-            maxChunkChars = 2000,
-            overlapChars = 150
-        )
-        assertTrue(chunks.size >= 4)
-        assertTrue(chunks.all { it.length <= 2050 })
+
+        val chunks = com.example.notes.NotesPdfGenerator.splitTranscriptIntoChunks(longTranscript, maxChars = 4_000)
+        assertTrue("Long multi-hour transcript must split into multiple safe chunks", chunks.size >= 6)
+        assertTrue("Every chunk must stay within safe TPM budget", chunks.all { it.length <= 4_100 })
+        assertTrue(chunks.first().contains("Topic 0:"))
+        assertTrue(chunks.last().contains("Topic 299:"))
 
         val part1 = com.example.notes.StructuredLectureNotes(
-            title = "Cellular Respiration",
-            subject = "Biology",
-            summary = "Overview of glycolysis.",
+            title = "Classical Mechanics Full Lecture",
+            subject = "Physics",
+            summary = "Part 1 covers Newton's laws of motion.",
             sections = listOf(
-                com.example.notes.DynamicNoteSection(
-                    heading = "Key Processes",
-                    points = listOf("Glycolysis occurs in cytoplasm", "Net gain 2 ATP")
-                )
+                com.example.notes.DynamicNoteSection("Laws of Motion", listOf("First law: inertia", "Second law: F = ma"))
             )
         )
         val part2 = com.example.notes.StructuredLectureNotes(
-            title = "Part 2",
+            title = "Smart Study Notes",
             subject = "General",
-            summary = "Overview of Krebs cycle.",
+            summary = "Part 2 covers conservation of momentum and energy.",
             sections = listOf(
-                com.example.notes.DynamicNoteSection(
-                    heading = "key processes",
-                    points = listOf("Net gain 2 ATP", "Krebs cycle runs in mitochondrial matrix")
-                ),
-                com.example.notes.DynamicNoteSection(
-                    heading = "Electron Transport Chain",
-                    points = listOf("Produces ~34 ATP via oxidative phosphorylation")
-                )
+                com.example.notes.DynamicNoteSection("Laws of Motion", listOf("Third law: action-reaction")),
+                com.example.notes.DynamicNoteSection("Conservation Laws", listOf("Momentum is conserved in isolated systems"))
             )
         )
+
         val merged = com.example.notes.NotesPdfGenerator.mergeChunkedStructuredNotes(listOf(part1, part2))
-        assertEquals("Cellular Respiration", merged.title)
-        assertEquals("Biology", merged.subject)
-        assertTrue(merged.summary.contains("glycolysis"))
-        assertTrue(merged.summary.contains("Krebs"))
+        assertEquals("Classical Mechanics Full Lecture", merged.title)
+        assertEquals("Physics", merged.subject)
+        assertTrue(merged.summary.contains("Newton's laws"))
+        assertTrue(merged.summary.contains("conservation of momentum"))
         assertEquals(2, merged.sections.size)
-        // Deduplicated overlapping point across chunks
         assertEquals(3, merged.sections[0].points.size)
+        assertEquals(1, merged.sections[1].points.size)
 
-        val fallback = com.example.notes.NotesPdfGenerator.buildTranscriptFallbackNotes(
-            transcript = "Sentence one explains Ohm's law. Sentence two gives V equals I times R.",
-            durationSeconds = 3600,
-            partLabel = "Part 1/3"
-        )
-        assertTrue(fallback.title.contains("Part 1/3"))
-        assertTrue(fallback.sections.first().points.size >= 2)
+        // Multi-hour duration formatting
+        assertEquals("05:12", com.example.notes.NotesPdfGenerator.formatDurationLabel(312))
+        assertEquals("02:15:09", com.example.notes.NotesPdfGenerator.formatDurationLabel(2 * 3600 + 15 * 60 + 9))
     }
 
     @Test
-    fun switchToTaskModeAndSosLookup_matchNaturalCommandsWithoutFalsePositives() {
-        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("switch to task mode"))
-        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("task mode on karo"))
-        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("टास्क मोड में स्विच करो"))
-        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("task mode chalu karo"))
+    fun liveGoogleSearchEngine_parsesBingBackupAndCapsToolPayloadSize() {
+        val sampleBingXml = """
+            <rss><channel>
+              <item>
+                <title><![CDATA[India wins thriller match today]]></title>
+                <description><![CDATA[India chased 280 in the final over with 3 wickets remaining.]]></description>
+                <News:Source>Sports Desk</News:Source>
+                <pubDate>Tue, 15 Dec 2026 10:00:00 GMT</pubDate>
+                <link>https://example.com/cricket</link>
+              </item>
+            </channel></rss>
+        """.trimIndent()
+        val parsed = com.example.ai.TapMindLiveGoogleSearchEngine.parseBingNewsRssXml(sampleBingXml)
+        assertEquals(1, parsed.size)
+        assertEquals("India wins thriller match today", parsed[0].title)
+        assertEquals("Sports Desk", parsed[0].source)
+        assertTrue(parsed[0].snippet.contains("chased 280"))
 
-        assertFalse(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("task mode kya hai?"))
-        assertFalse(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("what is task mode"))
-
-        val contacts = listOf(
-            com.example.band.SosContact("Papa", "+91 98765 43210"),
-            com.example.band.SosContact("Mummy", "9123456789")
+        val hugeResult = com.example.ai.LiveGoogleSearchResult(
+            query = "live cricket score",
+            summaryText = "X".repeat(8000),
+            sources = listOf("Source A", "Source B"),
+            succeeded = true,
+            groundedViaWeb = true
         )
-        assertEquals(
-            "Mummy",
-            com.example.band.TapMindUtilityEngine.findMatchingSosContactInMemory(contacts, "mummy")?.name
-        )
-        assertEquals(
-            "Papa",
-            com.example.band.TapMindUtilityEngine.findMatchingSosContactInMemory(contacts, "9876543210")?.name
-        )
-
-        val cats = com.example.ai.NormalLiveWebSocketEngine.APP_CONTROL_CATEGORIES
-        assertTrue(cats.containsAll(listOf("recording", "notes_pdf", "sos", "documents", "band", "memory_fields", "mode_nav", "utility")))
-
-        val actions = com.example.ai.NormalLiveWebSocketEngine.APP_CONTROL_ACTIONS
-        assertTrue(actions.containsAll(listOf(
-            "start_recording", "stop_recording_make_pdf",
-            "save_sos_contact", "delete_sos_contact", "set_primary_sos_contact",
-            "save_text_document", "pick_document_from_phone", "release_or_share_document", "delete_document",
-            "connect_band", "disconnect_band", "switch_to_task_mode"
-        )))
+        val payload = hugeResult.toToolPayloadText(maxChars = 2400)
+        assertTrue("Tool payload must remain compact for fast Groq synthesis", payload.length < 2700)
+        assertTrue(payload.contains("VERIFIED LIVE SOURCES:"))
     }
 
     @Test
-    fun fastBatchingAndDirectIntentOptimizations_parseMultiStepImeBatchCleanly() {
-        assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("20x HUMAN-SPEED BATCHING"))
-        assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("ACTION_IME_ENTER"))
-        assertTrue(com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains("ZERO-SKIP SCROLL RULE"))
-
-        val batchTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
-            toolName = "execute_actions",
-            args = mapOf(
-                "thought" to kotlinx.serialization.json.JsonPrimitive("Open Chrome, focus url bar, type search query with IME enter"),
-                "milestones" to kotlinx.serialization.json.JsonArray(
-                    listOf(
-                        kotlinx.serialization.json.JsonPrimitive("Open Chrome"),
-                        kotlinx.serialization.json.JsonPrimitive("Search weather directly with IME enter")
-                    )
-                ),
-                "successCriteria" to kotlinx.serialization.json.JsonPrimitive("Weather temperature card shown"),
-                "actions" to kotlinx.serialization.json.JsonArray(
-                    listOf(
-                        kotlinx.serialization.json.JsonObject(
-                            mapOf(
-                                "action" to kotlinx.serialization.json.JsonPrimitive("OPEN_APP"),
-                                "appNameOrPackage" to kotlinx.serialization.json.JsonPrimitive("Chrome")
-                            )
-                        ),
-                        kotlinx.serialization.json.JsonObject(
-                            mapOf(
-                                "action" to kotlinx.serialization.json.JsonPrimitive("TYPE"),
-                                "targetViewIdName" to kotlinx.serialization.json.JsonPrimitive("url_bar"),
-                                "text" to kotlinx.serialization.json.JsonPrimitive("Delhi weather today"),
-                                "pressEnter" to kotlinx.serialization.json.JsonPrimitive(true)
-                            )
-                        ),
-                        kotlinx.serialization.json.JsonObject(
-                            mapOf(
-                                "action" to kotlinx.serialization.json.JsonPrimitive("WAIT"),
-                                "waitSeconds" to kotlinx.serialization.json.JsonPrimitive(2),
-                                "waitUntilText" to kotlinx.serialization.json.JsonPrimitive("°C")
-                            )
-                        )
-                    )
-                )
-            ),
-            roundTripMs = 85L,
-            stepNumber = 1,
-            modelTag = "gemini-4-live",
-            batchPrefix = "Gemini4Live"
-        )
-        assertEquals(3, batchTurn.decision.chainedActions.size)
-        assertEquals(AgentActionType.OPEN_APP, batchTurn.decision.chainedActions[0].action)
-        assertEquals("Chrome", batchTurn.decision.chainedActions[0].appNameOrPackage)
-        assertEquals(AgentActionType.TYPE, batchTurn.decision.chainedActions[1].action)
-        assertEquals("url_bar", batchTurn.decision.chainedActions[1].targetViewIdName)
-        assertEquals("Delhi weather today", batchTurn.decision.chainedActions[1].text)
-        assertTrue(batchTurn.decision.chainedActions[1].pressEnter)
-        assertEquals(AgentActionType.WAIT, batchTurn.decision.chainedActions[2].action)
-        assertEquals("°C", batchTurn.decision.chainedActions[2].waitUntilText)
-    }
-
-    @Test
-    fun hudOverlay_resolvesLiveExecutionPhasesWithoutHardcoding() {
-        val thinking = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
-            badge = "THINKING • 2/4",
-            statusText = "Analyzing chrome (38 UI)",
-            isPaused = false,
-            isListeningMic = false
-        )
-        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.THINKING, thinking.phase)
-        assertEquals("THINKING • 2/4", thinking.phaseLabel)
-        assertEquals("Analyzing chrome (38 UI)", thinking.detailText)
-        assertTrue(thinking.shouldPulse)
-
-        val skill = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
-            badge = "SKILL • SEARCH",
-            statusText = "Delhi weather today",
-            isPaused = false,
-            isListeningMic = false
-        )
-        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.SKILL, skill.phase)
-        assertEquals("Delhi weather today", skill.detailText)
-        assertTrue(skill.shouldPulse)
-
-        val action = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
-            badge = "ACTION • CLICK",
-            statusText = "Click Search",
-            isPaused = false,
-            isListeningMic = false
-        )
-        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.ACTION, action.phase)
-        assertEquals("Click Search", action.detailText)
-        assertTrue(action.shouldPulse)
-
-        val waiting = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
-            badge = "WAIT 8s ⏳",
-            statusText = "Waiting for download",
-            isPaused = false,
-            isListeningMic = false
-        )
-        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.WAITING, waiting.phase)
-        assertTrue(waiting.shouldPulse)
-
-        val paused = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
-            badge = "DONE • PAUSED ⏸️",
-            statusText = "Verified on screen",
-            isPaused = true,
-            isListeningMic = false
-        )
-        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.PAUSED, paused.phase)
-        assertFalse(paused.shouldPulse)
-
-        val listening = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
-            badge = "LISTENING 🎙️",
-            statusText = "Speak command",
-            isPaused = false,
-            isListeningMic = true
-        )
-        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.LISTENING, listening.phase)
-        assertTrue(listening.shouldPulse)
-    }
-
-    @Test
-    fun floatingSkydiveDualBrain_resolvesStandbyListeningDispatchAndMidTaskInjection() {
-        // 1. Standby T/ON orb in floating mode has NO pulse animation
-        val standby = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
-            badge = "IDLE",
-            statusText = "",
-            isPaused = false,
-            isListeningMic = false,
-            isFloatingSkydiveMode = true
-        )
-        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.IDLE, standby.phase)
-        assertTrue(standby.showOrbStandbyLogo)
-        assertFalse(standby.shouldPulse)
-
-        // 2. Listening state shows T/MIC with animated blue glow pulse
-        val floatListening = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
-            badge = "LISTENING 🎙️",
-            statusText = "Listening",
-            isPaused = false,
-            isListeningMic = true,
-            isFloatingSkydiveMode = true
-        )
-        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.LISTENING, floatListening.phase)
-        assertTrue(floatListening.showOrbStandbyLogo)
-        assertTrue(floatListening.shouldPulse)
-
-        // 3. Dispatched task execution updates orb to live action phase
-        val floatExecuting = com.example.agent.OnScreenHudOverlay.resolveHudDisplay(
-            badge = "THINKING • 1/3",
-            statusText = "Opening Chrome",
-            isPaused = false,
-            isListeningMic = false,
-            isFloatingSkydiveMode = true
-        )
-        assertEquals(com.example.agent.OnScreenHudOverlay.HudExecutionPhase.THINKING, floatExecuting.phase)
-        assertFalse(floatExecuting.showOrbStandbyLogo)
-        assertTrue(floatExecuting.shouldPulse)
-
-        // 4. Default Groq model preference picks openai/gpt-oss-120b when blank while preserving explicit selection
-        val models = listOf("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "qwen/qwen3-32b")
-        assertEquals(
-            "openai/gpt-oss-120b",
-            com.example.ai.TapMindDirectAiFallback.pickDefaultGroqModel(models, "")
-        )
-        assertEquals(
-            "qwen/qwen3-32b",
-            com.example.ai.TapMindDirectAiFallback.pickDefaultGroqModel(models, "qwen/qwen3-32b")
+    fun bandButtonRouter_tones_andDynamicVoiceUpdates_workAccurately() {
+        // 1. Tap Router: 1-tap, 2-tap, 3-tap (immediate flush on 3rd tap), and hardware bounce debounce (<65ms)
+        var single = 0
+        var dbl = 0
+        var triple = 0
+        var scheduled: (() -> Unit)? = null
+        val router = com.example.band.BandButtonTapRouter(
+            tapWindowMs = 480L,
+            bounceDebounceMs = 65L,
+            scheduleFlush = { _, action -> scheduled = action },
+            cancelPendingFlush = { scheduled = null },
+            onSingleTap = { single++ },
+            onDoubleTap = { dbl++ },
+            onTripleTap = { triple++ }
         )
 
-        // 5. Dual-Brain dispatch & follow-up task queue actions are registered in Normal AI
-        val actions = com.example.ai.NormalLiveWebSocketEngine.APP_CONTROL_ACTIONS
-        assertTrue(actions.contains("dispatch_to_task_mode"))
-        assertTrue(actions.contains("update_running_task"))
+        // Hardware bounce ignored
+        router.registerTap(nowMs = 1000L)
+        router.registerTap(nowMs = 1020L)
+        scheduled?.invoke()
+        assertEquals(1, single)
+        assertEquals(0, dbl)
+        assertEquals(0, triple)
 
-        // 6. Sequential follow-up queue banner formats queued tasks cleanly without mid-run interleaving
-        val queueBanner = com.example.agent.TapMindAgentService.formatSequentialQueueBanner(
-            queuePosition = 2,
-            taskLabel = "YouTube par lofi study beats search karo"
-        )
-        assertTrue(queueBanner.contains("#2"))
-        assertTrue(queueBanner.contains("after current task finishes"))
-        assertTrue(queueBanner.contains("lofi study beats"))
-        assertEquals("", com.example.agent.TapMindAgentService.formatSequentialQueueBanner(1, "   "))
+        // Double tap -> Emergency SOS
+        router.reset()
+        router.registerTap(nowMs = 2000L)
+        router.registerTap(nowMs = 2180L)
+        scheduled?.invoke()
+        assertEquals(1, single)
+        assertEquals(1, dbl)
+        assertEquals(0, triple)
 
-        // 7. Transparent floating typewriter calculates progressive typing speed & bounded auto-dismiss hold delay
-        assertEquals(1, com.example.agent.OnScreenHudOverlay.computeTypewriterCharsPerTick(45))
-        assertEquals(2, com.example.agent.OnScreenHudOverlay.computeTypewriterCharsPerTick(120))
-        assertEquals(3, com.example.agent.OnScreenHudOverlay.computeTypewriterCharsPerTick(240))
-        val shortHold = com.example.agent.OnScreenHudOverlay.computeReplyHoldDurationMs(30)
-        val longHold = com.example.agent.OnScreenHudOverlay.computeReplyHoldDurationMs(300)
-        assertTrue(shortHold in 2800L..5200L)
-        assertEquals(5200L, longHold)
+        // Triple tap -> Offline battery/time status (fires immediately on 3rd tap)
+        router.reset()
+        router.registerTap(nowMs = 3000L)
+        router.registerTap(nowMs = 3160L)
+        router.registerTap(nowMs = 3320L)
+        assertEquals(1, triple)
+        assertEquals(null, scheduled)
 
-        // 8. Custom Base URL builder & Floating Orb TTS Mode default OFF
-        assertEquals(
-            "https://superavon-1.onrender.com/v1/models",
-            com.example.ai.TapMindDirectAiFallback.buildModelsUrl(AiProviderConfig.CUSTOM_BASE_URL)
-        )
-        assertEquals(
-            "https://superavon-1.onrender.com/v1/chat/completions",
-            com.example.ai.TapMindDirectAiFallback.buildChatCompletionsUrl(AiProviderConfig.CUSTOM_BASE_URL)
-        )
-        assertFalse(com.example.agent.AgentLiveState().isFloatingTtsModeEnabled)
+        // 2. Synthesized Bluetooth cue tones produce valid non-empty even-byte 16-bit PCM
+        for (tone in com.example.band.BandCueTone.values()) {
+            val pcm = com.example.band.TapMindBandAudioEngine.generateTonePcm16(tone, sampleRate = 24000)
+            assertTrue("Tone $tone must be non-empty", pcm.size > 1000)
+            assertEquals("Tone $tone must be 16-bit aligned", 0, pcm.size % 2)
+        }
 
-        // 9. Custom Base URL model discovery supports id/model/name & resolveEndpoint preserves exact model
-        val parsedModels = com.example.ai.TapMindDirectAiFallback.parseEndpointModelsResponse(
-            rawJson = """{"data":[{"id":"gpt-4o-mini"},{"model":"deepseek-r1"},{"name":"qwen-2.5-72b"}]}""",
-            filterGroqChatOnly = false
-        )
-        assertEquals(listOf("deepseek-r1", "gpt-4o-mini", "qwen-2.5-72b"), parsedModels)
+        // 3. Dynamic zero-hardcode Task Step Voice Builder works for ANY app label & avoids duplicate spam
+        val startLine = com.example.band.DynamicTaskStepVoiceBuilder.buildStartAnnouncement("मौसम चेक करो")
+        assertTrue(startLine.contains("काम शुरू"))
+        assertTrue(startLine.contains("मौसम चेक करो"))
 
-        val customCfg = AiProviderConfig(
-            mode = AiProviderMode.CUSTOM_BASE_URL,
-            customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
-                baseUrl = AiProviderConfig.CUSTOM_BASE_URL,
-                selectedModel = "deepseek-r1",
-                cachedFetchedModels = listOf("gpt-4o-mini", "deepseek-r1")
-            )
+        val openAnyApp = com.example.band.DynamicTaskStepVoiceBuilder.buildVerifiedStepAnnouncement(
+            action = com.example.ai.AgentActionType.OPEN_APP,
+            afterAppDisplayLabel = "MyCustomPlayer",
+            beforePackage = "com.example",
+            afterPackage = "com.custom.player",
+            targetElementLabel = null,
+            typedText = null,
+            isSearchSubmit = false
         )
-        val resolvedCustom = AiProviderConfigStore.resolveEndpoint(customCfg)
-        assertEquals(AiProviderMode.CUSTOM_BASE_URL, resolvedCustom.mode)
-        assertEquals("deepseek-r1", resolvedCustom.selectedModel)
-        val roundTripped = AiProviderConfigStore.deserializeConfig(AiProviderConfigStore.serializeConfig(customCfg))
-        assertEquals(AiProviderMode.CUSTOM_BASE_URL, roundTripped?.mode)
-        assertEquals("deepseek-r1", roundTripped?.customBaseUrlProfile?.selectedModel)
+        assertEquals("MyCustomPlayer खुल चुका है।", openAnyApp)
+
+        val duplicateSuppressed = com.example.band.DynamicTaskStepVoiceBuilder.buildVerifiedStepAnnouncement(
+            action = com.example.ai.AgentActionType.OPEN_APP,
+            afterAppDisplayLabel = "MyCustomPlayer",
+            beforePackage = "com.example",
+            afterPackage = "com.custom.player",
+            targetElementLabel = null,
+            typedText = null,
+            isSearchSubmit = false,
+            lastSpokenStepLine = openAnyApp
+        )
+        assertEquals(null, duplicateSuppressed)
+
+        val searchLine = com.example.band.DynamicTaskStepVoiceBuilder.buildVerifiedStepAnnouncement(
+            action = com.example.ai.AgentActionType.TYPE,
+            afterAppDisplayLabel = "Browser",
+            beforePackage = "com.browser",
+            afterPackage = "com.browser",
+            targetElementLabel = "Search box",
+            typedText = "Delhi weather",
+            isSearchSubmit = true
+        )
+        assertEquals("Delhi weather सर्च हो रहा है।", searchLine)
+
+        val clickLine = com.example.band.DynamicTaskStepVoiceBuilder.buildVerifiedStepAnnouncement(
+            action = com.example.ai.AgentActionType.CLICK,
+            afterAppDisplayLabel = "Browser",
+            beforePackage = "com.browser",
+            afterPackage = "com.browser",
+            targetElementLabel = "Play",
+            typedText = null,
+            isSearchSubmit = false
+        )
+        assertEquals("Play पर क्लिक किया।", clickLine)
+
+        val doneLine = com.example.band.DynamicTaskStepVoiceBuilder.buildFinalDoneAnnouncement(
+            rawGoal = "गाना चलाओ",
+            verificationEvidence = "Song playing",
+            fallbackHindi = ""
+        )
+        assertTrue(doneLine.contains("गाना चलाओ"))
+        assertTrue(doneLine.contains("आप देख सकते हैं"))
     }
 }

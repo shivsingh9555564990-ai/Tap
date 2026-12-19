@@ -110,9 +110,6 @@ interface ChatDao {
     @Query("SELECT * FROM lecture_notes_pdf ORDER BY createdAt DESC, id DESC")
     fun observeLectureNotes(): Flow<List<LectureNoteEntity>>
 
-    @Query("SELECT * FROM lecture_notes_pdf ORDER BY createdAt DESC, id DESC")
-    suspend fun getAllLectureNotesList(): List<LectureNoteEntity>
-
     @Query("SELECT * FROM lecture_notes_pdf WHERE id = :id LIMIT 1")
     suspend fun getLectureNoteById(id: Long): LectureNoteEntity?
 

@@ -10,6 +10,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
+import com.example.band.BandCueTone
 import com.example.band.TapMindBandAudioEngine
 import com.example.band.TapMindBluetoothBandManager
 import kotlinx.coroutines.CompletableDeferred
@@ -153,6 +154,49 @@ class TapMindVoiceController(private val context: Context) {
 
     fun stopSpeaking() {
         bandAudioEngine.stopAllAudioImmediately()
+    }
+
+    /**
+     * Plays a crisp synthesized cue tone strictly on the connected Bluetooth device (never phone speaker).
+     */
+    fun playBandToneNonBlocking(tone: BandCueTone, flushQueue: Boolean = false) {
+        if (AgentRuntimeState.state.value.isVoiceMuted) return
+        bandAudioEngine.enqueueToneNonBlocking(tone = tone, flushQueue = flushQueue)
+    }
+
+    suspend fun playBandToneAndWait(tone: BandCueTone, flushQueue: Boolean = false): Boolean {
+        if (AgentRuntimeState.state.value.isVoiceMuted) return false
+        return bandAudioEngine.playToneAndWait(tone = tone, flushQueue = flushQueue)
+    }
+
+    fun playToneAndSpeakNonBlocking(
+        tone: BandCueTone,
+        devanagariText: String,
+        flushQueue: Boolean = false
+    ) {
+        if (AgentRuntimeState.state.value.isVoiceMuted) return
+        val cleanText = normalizeToClearDevanagariSpeech(devanagariText)
+        bandAudioEngine.enqueueNonBlocking(
+            cleanText = cleanText,
+            flushQueue = flushQueue,
+            languageTag = "hi-IN",
+            leadingTone = tone
+        )
+    }
+
+    suspend fun playToneAndSpeakAndWait(
+        tone: BandCueTone,
+        devanagariText: String,
+        flushQueue: Boolean = false
+    ): Boolean {
+        if (AgentRuntimeState.state.value.isVoiceMuted) return false
+        val cleanText = normalizeToClearDevanagariSpeech(devanagariText)
+        return bandAudioEngine.speakAndWait(
+            cleanText = cleanText,
+            flushQueue = flushQueue,
+            languageTag = "hi-IN",
+            leadingTone = tone
+        )
     }
 
     /**
