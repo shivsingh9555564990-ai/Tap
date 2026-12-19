@@ -28,7 +28,7 @@ data class NormalLiveConnectInfo(
  * Strictly optimized for instant real-mobile speed:
  * - Uses STRICTLY the user's dynamically selected Groq model (`AiProviderConfigStore.resolveEndpoint().selectedModel`).
  * - ZERO Gemini, ZERO WebSocket, ZERO streaming, ZERO audio modality downloads, ZERO hidden 2nd rescue call!
- * - Single-call OpenAI-compatible function calling (`web_search_live`, `save_memory`, `phone_utility`).
+ * - Function calling (`web_search_live`, `app_control`, `save_memory`, `phone_utility`) with real in-app execution.
  * - Full complete response delivered in one shot.
  */
 class NormalLiveWebSocketEngine(
@@ -63,6 +63,9 @@ class NormalLiveWebSocketEngine(
     var onPhoneUtilityCall: (suspend (action: String, minutes: Int?, label: String?, direction: String?) -> String)? = null
 
     @Volatile
+    var onAppControlCall: (suspend (category: String, action: String, params: JSONObject) -> String)? = null
+
+    @Volatile
     var onSaveMemoryCall: (suspend (key: String, value: String) -> Unit)? = null
 
     val isConnected: Boolean
@@ -77,130 +80,72 @@ class NormalLiveWebSocketEngine(
     val isGoogleSearchActive: Boolean
         get() = activeGoogleSearchEnabled
 
-    private fun buildSystemPrompt(memoryContext: String, recentHistory: String): String {
+    private fun buildSystemPrompt(
+        memoryContext: String,
+        recentHistory: String,
+        isFloatingOverlayTurn: Boolean = false,
+        activeRunningTaskContext: String = ""
+    ): String {
         return buildString {
             appendLine("You are TapMind AI — a fast, natural, real-time Indian voice & chat AI companion on the user's TapMind Smart Band and phone.")
             appendLine("RESPONSE RULES:")
-            appendLine("1. Respond naturally and helpfully in clean Devanagari Hindi (or fluent English/Hinglish matching the user's language). Adapt response length freely to the user's need — keep casual chat crisp and natural, and provide COMPLETE, thorough, full-detail answers whenever the user asks for details or full information.")
-            appendLine("2. Keep text clean without cluttered markdown symbols (*, **, #, backticks) so voice output sounds completely natural.")
+            if (isFloatingOverlayTurn) {
+                appendLine("1. FLOATING SKYDIVE TEXT-ONLY MODE: Your reply appears in a compact text card directly below the floating orb (the phone will NOT speak aloud). Keep your final answer SUPER CRISP and readable: strictly 1 to 3 short sentences (or clear concise summary).")
+            } else {
+                appendLine("1. Respond naturally and helpfully in clean Devanagari Hindi (or fluent English/Hinglish matching the user's language). Adapt response length freely to the user's need — keep casual chat crisp and natural, and provide COMPLETE, thorough, full-detail answers whenever the user asks for details or full information.")
+            }
+            appendLine("2. Keep text clean without cluttered markdown symbols (*, **, #, backticks) so output reads and sounds completely natural.")
             appendLine("3. MANDATORY LIVE WEB & GOOGLE SEARCH TOOL (`${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}`): You have a real-time live web search tool `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)` connected directly to Live Google News & Web! Whenever the user asks about today's live matches/cricket/sports scores, exam timetables/datesheets, live news, today's weather, current prices, recent events, or ANY real-time/external fact, ALWAYS call `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)` directly in this turn using a complete English query.")
-            appendLine("4. LONG-TERM PERSONAL MEMORY TOOL (`save_memory(key, value)`): Whenever the user shares a lasting personal fact (name, exam/class, goal, city, school/college, preferences, or asks you to remember something), call `save_memory(key, value)` directly.")
-            appendLine("5. PHONE UTILITIES TOOL (`phone_utility(action, minutes, label, direction)`): Use `get_time_date_battery_band` for current clock time/date/phone battery/Bluetooth band status, `set_study_timer` / `cancel_study_timer` for timers & alarms, `stop_alarm` to stop a ringing alarm, `trigger_sos` for emergency SOS alerts, `switch_translator` (`HI_TO_EN`, `EN_TO_HI`, `OFF`), `start_lecture_recording` / `stop_lecture_recording` for lecture notes recording, and `switch_to_task_mode` whenever the user asks to switch/go/open Task Mode. Only call `phone_utility` when the user actually wants that device utility.")
-            appendLine("6. PHONE & APP AUTOMATION TASKS (REDIRECT TO TASK MODE): You are Normal AI for free chat, questions, advice, study help, live web search, and phone utilities — you do NOT automate phone screens, open external apps, send WhatsApp/SMS messages, dial phone calls, or change device settings directly. Whenever the user explicitly asks to switch to Task Mode, call `phone_utility(action='switch_to_task_mode')`. If they ask to automate an external app without asking to switch, politely tell them in their language to say 'Switch to Task Mode'.")
+            appendLine("4. FULL REAL TAPMIND APP CONTROL (`app_control(category, action, ...)`): You have DIRECT REAL access to EVERY feature inside the TapMind app! Never claim an action is done without actually calling `app_control` and reading its real JSON result:")
+            appendLine("   - `recording`: `start_recording`, `stop_recording_make_pdf` (generates unlimited-length Notes PDF), `get_recording_status`, `set_lecture_mic` (`BAND_MIC` / `PHONE_MIC`).")
+            appendLine("   - `notes_pdf`: `list_notes_pdfs`, `open_note_pdf` (query/title), `share_note_pdf` (query), `delete_note_pdf` (query), `read_note_aloud` (query).")
+            appendLine("   - `sos`: `list_sos_contacts`, `save_sos_contact` (name, phone), `delete_sos_contact` (query: name or phone), `set_primary_sos_contact` (query), `trigger_sos` (channel: `SMS`/`WHATSAPP`, query).")
+            appendLine("   - `documents`: `list_documents`, `save_text_document` (key, label, content, extension), `pick_document_from_phone` (opens real Android file picker for key/label), `open_document` (query), `release_or_share_document` (exports to Downloads/TapMind + Share Sheet for query), `delete_document` (query).")
+            appendLine("   - `band`: `band_status`, `list_paired_bands`, `connect_band` (query), `disconnect_band` (query), `bind_band` (query), `unbind_band`, `set_hardware_lock` (enabled: true/false), `test_band_audio`, `mute_voice`, `unmute_voice`. NOTE: Only say Bluetooth connected/disconnected if `status == \"ok\"`; if OS required Bluetooth Settings, clearly tell the user Bluetooth Settings opened.")
+            appendLine("   - `memory_fields`: `list_memories`, `save_memory` (key/label, content), `delete_memory` (query), `list_saved_fields`, `save_user_field` (key, content), `delete_user_field` (query).")
+            appendLine("   - `mode_nav`: `dispatch_to_task_mode` (dispatches a silent UI automation task to Task Mode in the background WITHOUT switching visible app screens! Pass precise execution prompt in `content` and short title in `label`), `update_running_task` (queues a follow-up UI task to start AUTOMATICALLY right after the currently running Task Mode job completes cleanly — zero interrupting or mixing tabs! Pass instruction in `content` and short label in `label`), `switch_to_task_mode` (opens Task Mode UI screen in app), `open_app_tab`, `switch_translator`, `set_activation_mode`, `set_wake_word`, `new_normal_chat`.")
+            appendLine("   - `utility`: `get_time_date_battery_band`, `set_study_timer` (minutes, label), `cancel_study_timer`, `stop_alarm`.")
+            appendLine("5. LONG-TERM PERSONAL MEMORY TOOL (`save_memory(key, value)`): Whenever the user shares a lasting personal fact (name, exam/class, goal, city, school/college, preferences), call `save_memory(key, value)` or `app_control`.")
+            appendLine("6. CREATOR ATTRIBUTION RULE (ONLY WHEN ASKED): Do NOT bring up creator info unless asked. If the user asks in any wording or language who created, built, made, developed, founded, or owns TapMind or you (e.g., \"TapMind kisne banaya?\", \"Who made TapMind?\", \"Tumhara developer/creator kaun hai?\"), reply naturally and adapt your phrasing/style to match the exact question asked, clearly crediting **Shiv Singh** as the creator/developer of TapMind.")
+            val dualBrainArchitectureRules = """
+                |DUAL-BRAIN TASK SPECIFICATION ARCHITECT (CRITICAL FOR `dispatch_to_task_mode` & `update_running_task` -> GEMINI 4 LIVE):
+                |Gemini 4 Live executes phone UI actions strictly from the `content` prompt you pass! Short or vague prompts like "Open Chrome" or "Message Rahul" cause incomplete or inaccurate execution.
+                |Whenever dispatching a new UI task or follow-up task, ALWAYS craft a comprehensive, crystal-clear, unambiguous execution specification in `content` covering ALL 6 sections cleanly:
+                |  1) EXACT USER GOAL: State the complete end-to-end outcome requested by the user (resolve any pronouns/references from recent conversation & saved personal memories — exact contact names, numbers, emails, search topics, roll numbers, preferences).
+                |  2) TARGET APP / ENTRY POINT: Exact Android app name (or exact URL / Settings panel) to open.
+                |  3) DETAILED STEP-BY-STEP EXECUTION FLOW: Spell out every concrete sub-step in exact order (e.g., Open app -> handle splash/permission popups -> locate search/menu/chat -> type exact text verbatim and press Enter -> select exact matching item -> play/send/toggle/submit/download/fill exact fields).
+                |  4) EXACT INPUTS & PARAMETERS: Quote exact search keywords, exact message text to send, exact recipient name/number, exact setting ON/OFF state, or exact form field values.
+                |  5) ACCURACY & ANTI-SKIP GUARDRAILS: Explicitly remind Gemini 4 Live NOT to stop after merely opening the app or typing into a search bar — execute through the final selection/play/send/apply action, wait for loading if needed, and use `inspect_screen_vision` if icons/UI labels are unclear.
+                |  6) VERIFIED COMPLETION PROOF: State the exact on-screen state that MUST be visibly verified before calling `finish_task` (e.g., message bubble visible as sent, target video actively playing, desired switch toggled ON/OFF, requested answer/result page loaded).
+            """.trimMargin()
+            if (isFloatingOverlayTurn) {
+                appendLine("7. FLOATING OVERLAY DUAL-BRAIN RULE:")
+                appendLine("   - Whenever the user asks to open or operate ANY phone app/browser/setting (e.g., \"Chrome open karo\", \"YouTube pe video chalao\", \"WhatsApp message bhejo\", \"WiFi band karo\", \"scroll/click karo\"):")
+                appendLine("     a) DO NOT say 'Task Mode kholna padega' or switch UI tabs (`switch_to_task_mode`). Keep the user on their current screen!")
+                appendLine("     b) Call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=<DETAILED 6-PART BLUEPRINT>, label=<SHORT TITLE>)`.")
+                appendLine("     c) If another task is already running, TapMind automatically puts this new task in the sequential queue so it starts cleanly AFTER the current task finishes. Reply in 1-2 short sentences.")
+                appendLine(dualBrainArchitectureRules)
+            } else {
+                appendLine("7. EXTERNAL PHONE UI AUTOMATION: You control ALL features inside TapMind directly via `app_control`. If the user asks to automate an external app on the phone screen (like tapping inside WhatsApp/YouTube/Chrome/Settings), dispatch a rich 6-part execution blueprint via `dispatch_to_task_mode` (or switch via `switch_to_task_mode`).")
+                appendLine(dualBrainArchitectureRules)
+            }
+            if (activeRunningTaskContext.isNotBlank()) {
+                appendLine("\n🕒 LIVE TASK CURRENTLY RUNNING IN TASK MODE:")
+                appendLine(activeRunningTaskContext)
+                appendLine("SEQUENTIAL FOLLOW-UP QUEUE RULE: A Task Mode automation is CURRENTLY completing its steps! If the user gives a new UI task or follow-up instruction, craft the COMPLETE detailed 6-part execution blueprint in `content` and call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=..., label=...)` (or `update_running_task`). It will stay safely queued and auto-start ONLY AFTER the current task finishes cleanly — NEVER mixing two tabs or interrupting Task 1. Tell the user in 1-2 short sentences that it is queued and will run right after the current task finishes.")
+            }
             if (memoryContext.isNotBlank()) {
                 appendLine("\nSAVED LONG-TERM PERSONAL MEMORIES:")
                 appendLine(memoryContext)
             }
             if (recentHistory.isNotBlank()) {
                 appendLine("\nRECENT NORMAL AI CONVERSATION CONTEXT:")
-                appendLine(recentHistory.take(3500))
+                appendLine(recentHistory.take(4000))
             }
         }
     }
 
-    private fun buildOpenAiToolsArray(): JSONArray {
-        return JSONArray()
-            .put(
-                JSONObject()
-                    .put("type", "function")
-                    .put(
-                        "function",
-                        JSONObject()
-                            .put("name", TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH)
-                            .put(
-                                "description",
-                                "Search live Google News & Web for real-time facts, matches, scores, schedules, weather, news, or prices."
-                            )
-                            .put(
-                                "parameters",
-                                JSONObject()
-                                    .put("type", "object")
-                                    .put(
-                                        "properties",
-                                        JSONObject().put(
-                                            "query",
-                                            JSONObject()
-                                                .put("type", "string")
-                                                .put("description", "Complete English search query")
-                                        )
-                                    )
-                                    .put("required", JSONArray().put("query"))
-                            )
-                    )
-            )
-            .put(
-                JSONObject()
-                    .put("type", "function")
-                    .put(
-                        "function",
-                        JSONObject()
-                            .put("name", "phone_utility")
-                            .put(
-                                "description",
-                                "Run phone/band utilities: get_time_date_battery_band, set_study_timer, cancel_study_timer, stop_alarm, trigger_sos, switch_translator, start_lecture_recording, stop_lecture_recording, switch_to_task_mode."
-                            )
-                            .put(
-                                "parameters",
-                                JSONObject()
-                                    .put("type", "object")
-                                    .put(
-                                        "properties",
-                                        JSONObject()
-                                            .put(
-                                                "action",
-                                                JSONObject()
-                                                    .put("type", "string")
-                                                    .put(
-                                                        "enum",
-                                                        JSONArray(
-                                                            listOf(
-                                                                "get_time_date_battery_band",
-                                                                "set_study_timer",
-                                                                "cancel_study_timer",
-                                                                "stop_alarm",
-                                                                "trigger_sos",
-                                                                "switch_translator",
-                                                                "start_lecture_recording",
-                                                                "stop_lecture_recording",
-                                                                "switch_to_task_mode"
-                                                            )
-                                                        )
-                                                    )
-                                            )
-                                            .put("minutes", JSONObject().put("type", "integer"))
-                                            .put("label", JSONObject().put("type", "string"))
-                                            .put("direction", JSONObject().put("type", "string"))
-                                    )
-                                    .put("required", JSONArray().put("action"))
-                            )
-                    )
-            )
-            .put(
-                JSONObject()
-                    .put("type", "function")
-                    .put(
-                        "function",
-                        JSONObject()
-                            .put("name", "save_memory")
-                            .put(
-                                "description",
-                                "Save a lasting personal user fact (name, exam, goal, city, preference) to long-term memory."
-                            )
-                            .put(
-                                "parameters",
-                                JSONObject()
-                                    .put("type", "object")
-                                    .put(
-                                        "properties",
-                                        JSONObject()
-                                            .put("key", JSONObject().put("type", "string"))
-                                            .put("value", JSONObject().put("type", "string"))
-                                    )
-                                    .put("required", JSONArray(listOf("key", "value")))
-                            )
-                    )
-            )
-    }
+    private fun buildOpenAiToolsArray(): JSONArray = buildNormalAiToolsJsonArray()
 
     /**
      * Marks Normal Mode (Groq Non-Streaming REST with user's selected model) ready immediately.
@@ -214,7 +159,7 @@ class NormalLiveWebSocketEngine(
             activeModelName = endpoint.selectedModel
             activeGoogleSearchEnabled = true
 
-            if (endpoint.apiKeys.isEmpty()) {
+            if (endpoint.mode == AiProviderMode.GROQ_API && endpoint.apiKeys.isEmpty()) {
                 isConnectedFlag = false
                 return@withLock NormalLiveConnectInfo(
                     connected = false,
@@ -226,7 +171,7 @@ class NormalLiveWebSocketEngine(
             }
 
             val resolvedLiveModel = runCatching {
-                TapMindDirectAiFallback.resolveActiveGroqModelOrFetchLive()
+                TapMindDirectAiFallback.resolveActiveNormalEndpointModelOrFetchLive()
             }.getOrDefault(endpoint.selectedModel)
             activeModelName = resolvedLiveModel
             isConnectedFlag = true
@@ -241,37 +186,45 @@ class NormalLiveWebSocketEngine(
     }
 
     /**
-     * Sends a single non-streaming Groq `/chat/completions` request using the user's selected live model
-     * and returns the complete full response in one shot (with timeout-proof in-turn live web search).
+     * Sends a single non-streaming OpenAI-compatible `/chat/completions` request using the user's
+     * selected live model (via Custom Base URL or Groq API) and returns the complete response.
      */
     suspend fun sendTurnAndAwaitReply(
         userMessage: String,
         translatorDirection: TranslatorDirection = TranslatorDirection.OFF,
+        isFloatingOverlayTurn: Boolean = false,
+        activeRunningTaskContext: String = "",
         onPartialText: (String) -> Unit = {}
     ): NormalAiTurnResult = withContext(Dispatchers.IO) {
         val cleanInput = userMessage.trim()
         val endpointNow = AiProviderConfigStore.resolveEndpoint()
+        val providerTag = if (endpointNow.mode == AiProviderMode.CUSTOM_BASE_URL) "SuperAvon" else "Groq"
         if (cleanInput.isBlank()) {
             return@withContext NormalAiTurnResult(
                 displayText = "कृपया कुछ बोलिए या लिखिए।",
                 spokenText = "कृपया कुछ बोलिए या लिखिए।",
-                modelUsed = "Groq ⚡ ${AiProviderConfig.shortModelDisplayName(endpointNow.selectedModel)}"
+                modelUsed = "$providerTag ⚡ ${AiProviderConfig.shortModelDisplayName(endpointNow.selectedModel)}"
             )
         }
 
         turnMutex.withLock {
             val endpoint = AiProviderConfigStore.resolveEndpoint()
-            if (endpoint.apiKeys.isEmpty()) {
+            val activeProviderName = if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL) "SuperAvon" else "Groq"
+            if (endpoint.mode == AiProviderMode.GROQ_API && endpoint.apiKeys.isEmpty()) {
                 throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
             }
 
-            val activeIdx = endpoint.selectedKeyIndex.coerceIn(0, endpoint.apiKeys.lastIndex)
-            val orderedKeys = buildList {
-                add(endpoint.apiKeys[activeIdx])
-                endpoint.apiKeys.forEachIndexed { idx, k -> if (idx != activeIdx) add(k) }
+            val orderedKeys: List<String> = if (endpoint.apiKeys.isEmpty()) {
+                listOf("")
+            } else {
+                val activeIdx = endpoint.selectedKeyIndex.coerceIn(0, endpoint.apiKeys.lastIndex)
+                buildList {
+                    add(endpoint.apiKeys[activeIdx])
+                    endpoint.apiKeys.forEachIndexed { idx, k -> if (idx != activeIdx) add(k) }
+                }
             }
 
-            var modelId = TapMindDirectAiFallback.resolveActiveGroqModelOrFetchLive()
+            var modelId = TapMindDirectAiFallback.resolveActiveNormalEndpointModelOrFetchLive()
             var recoveredUnavailableModel = false
             activeModelName = modelId
             activeTurnUsedGoogleSearch = false
@@ -287,9 +240,14 @@ class NormalLiveWebSocketEngine(
                     TranslatorDirection.OFF -> ""
                 }
             } else {
-                val memoryContext = runCatching { chatRepository.getFormattedPersonalMemories(24) }.getOrDefault("")
+                val memoryContext = runCatching { chatRepository.getFormattedPersonalMemories(30) }.getOrDefault("")
                 val recentHistory = runCatching { chatRepository.getRecentNormalConversationForAi(8) }.getOrDefault("")
-                buildSystemPrompt(memoryContext, recentHistory)
+                buildSystemPrompt(
+                    memoryContext = memoryContext,
+                    recentHistory = recentHistory,
+                    isFloatingOverlayTurn = isFloatingOverlayTurn,
+                    activeRunningTaskContext = activeRunningTaskContext
+                )
             }
 
             val toolsArray = if (isTranslator) null else buildOpenAiToolsArray()
@@ -298,7 +256,6 @@ class NormalLiveWebSocketEngine(
             var lastErr: Throwable? = null
             for (apiKey in orderedKeys) {
                 val t0 = System.currentTimeMillis()
-                var lastSuccessfulSearch: LiveGoogleSearchResult? = null
                 try {
                     val messages = JSONArray().apply {
                         if (systemPrompt.isNotBlank()) {
@@ -309,11 +266,18 @@ class NormalLiveWebSocketEngine(
 
                     var finalRawText = ""
                     var allowTools = toolsArray != null
-                    for (round in 0..3) {
+                    var includeTemperature = true
+                    var lastSearchRes: LiveGoogleSearchResult? = null
+                    var compactSearchRetried = false
+                    val searchToolMessageIndices = mutableListOf<Int>()
+
+                    for (round in 0..4) {
                         val reqBody = JSONObject().apply {
                             put("model", modelId)
                             put("messages", messages)
-                            put("temperature", temperature)
+                            if (includeTemperature) {
+                                put("temperature", temperature)
+                            }
                             put("stream", false)
                             if (allowTools && toolsArray != null) {
                                 put("tools", toolsArray)
@@ -325,12 +289,20 @@ class NormalLiveWebSocketEngine(
                             TapMindDirectAiFallback.executeGroqChatCompletion(
                                 client = TapMindDirectAiFallback.restHttpClient,
                                 apiKey = apiKey,
-                                requestBodyJson = reqBody.toString()
+                                requestBodyJson = reqBody.toString(),
+                                baseUrl = endpoint.baseUrl
                             )
                         } catch (httpErr: TapMindDirectAiFallback.GroqHttpException) {
-                            // If saved model returns HTTP 404 (not found / inaccessible), fetch live models and auto-recover!
-                            if (TapMindDirectAiFallback.isModelUnavailableError(httpErr) && !recoveredUnavailableModel) {
-                                val replacement = TapMindDirectAiFallback.recoverLiveModelAfterModelNotFound(apiKey, modelId)
+                            // On Groq API, auto-recover stale/decommissioned models; on Custom Base URL, keep user's exact selected model intact.
+                            if (endpoint.mode == AiProviderMode.GROQ_API &&
+                                TapMindDirectAiFallback.isModelUnavailableError(httpErr) &&
+                                !recoveredUnavailableModel
+                            ) {
+                                val replacement = TapMindDirectAiFallback.recoverLiveModelAfterModelNotFound(
+                                    apiKey = apiKey,
+                                    failedModelId = modelId,
+                                    baseUrl = endpoint.baseUrl
+                                )
                                 if (!replacement.isNullOrBlank()) {
                                     modelId = replacement
                                     activeModelName = replacement
@@ -341,28 +313,67 @@ class NormalLiveWebSocketEngine(
                                     continue
                                 }
                             }
-                            // If a niche Groq model rejects tool_use_failed or doesn't support tools, retry cleanly without tools
-                            if (httpErr.statusCode == 400 && allowTools &&
-                                (httpErr.rawBody.contains("tool", ignoreCase = true) ||
-                                    httpErr.rawBody.contains("function", ignoreCase = true))
+                            // If a model rejects tool_use_failed / tool_choice / OpenAI tools schema, retry cleanly without tools
+                            if (allowTools &&
+                                (httpErr.statusCode == 422 ||
+                                    (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL &&
+                                        httpErr.statusCode in setOf(400, 422, 500, 502, 503)) ||
+                                    (httpErr.statusCode == 400 &&
+                                        (httpErr.rawBody.contains("tool", ignoreCase = true) ||
+                                            httpErr.rawBody.contains("function", ignoreCase = true))))
                             ) {
-                                Log.w(TAG, "Groq model $modelId rejected tool call; retrying cleanly without tools")
+                                Log.w(TAG, "$activeProviderName model $modelId rejected tool call (HTTP ${httpErr.statusCode}); retrying cleanly without tools")
                                 allowTools = false
                                 continue
                             }
+                            // Some reasoning models/proxies on Custom Base URL reject custom temperature values
+                            if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL &&
+                                !allowTools &&
+                                includeTemperature &&
+                                httpErr.statusCode == 400
+                            ) {
+                                Log.w(TAG, "$activeProviderName model $modelId rejected temperature (HTTP 400); retrying cleanly without temperature")
+                                includeTemperature = false
+                                continue
+                            }
+                            if ((httpErr.statusCode == 413 || httpErr.statusCode == 429) &&
+                                lastSearchRes != null && lastSearchRes.succeeded
+                            ) {
+                                if (!compactSearchRetried) {
+                                    compactSearchRetried = true
+                                    allowTools = false
+                                    val compactPayload = JSONObject()
+                                        .put("status", "ok")
+                                        .put("query", lastSearchRes.query)
+                                        .put("results", lastSearchRes.toToolPayloadText(1300))
+                                        .toString()
+                                    for (idx in searchToolMessageIndices) {
+                                        messages.optJSONObject(idx)?.put("content", compactPayload)
+                                    }
+                                    continue
+                                }
+                                finalRawText = lastSearchRes.summaryText
+                                break
+                            }
                             throw httpErr
                         } catch (ioErr: IOException) {
-                            // If Round 2 (after live search already succeeded!) timed out on mobile network,
-                            // recover cleanly with a lean, tools-disabled single-shot synthesis call!
-                            val rescuedSearch = lastSuccessfulSearch
-                            if (rescuedSearch != null) {
-                                Log.w(TAG, "Post-search Groq synthesis timed out (${ioErr.message}); retrying compact synthesis")
-                                finalRawText = synthesizeCompactPostSearchFallback(
-                                    apiKey = apiKey,
-                                    modelId = modelId,
-                                    userQuestion = cleanInput,
-                                    searchResult = rescuedSearch
-                                )
+                            if (lastSearchRes != null && lastSearchRes.succeeded) {
+                                if (!compactSearchRetried) {
+                                    Log.w(TAG, "Groq timed out after live search (${ioErr.message}); retrying with compact 1300-char snippets")
+                                    compactSearchRetried = true
+                                    allowTools = false
+                                    val compactPayload = JSONObject()
+                                        .put("status", "ok")
+                                        .put("query", lastSearchRes.query)
+                                        .put("results", lastSearchRes.toToolPayloadText(1300))
+                                        .toString()
+                                    for (idx in searchToolMessageIndices) {
+                                        messages.optJSONObject(idx)?.put("content", compactPayload)
+                                    }
+                                    continue
+                                }
+                                Log.w(TAG, "Groq retry still timed out; returning grounded live search summary directly")
+                                finalRawText = lastSearchRes.summaryText
                                 break
                             }
                             throw ioErr
@@ -370,11 +381,11 @@ class NormalLiveWebSocketEngine(
 
                         val parsed = TapMindDirectAiFallback.parseGroqChatResponse(respJson)
 
-                        if (parsed.toolCalls.isNotEmpty() && round < 2) {
+                        if (parsed.toolCalls.isNotEmpty() && round < 3) {
                             if (parsed.rawAssistantMessage != null) {
                                 messages.put(parsed.rawAssistantMessage)
                             }
-                            var ranLiveWebSearchInRound = false
+                            var ranWebSearchThisRound = false
                             for (tc in parsed.toolCalls) {
                                 val callId = tc.optString("id").ifBlank { "normal_call_$round" }
                                 val fnObj = tc.optJSONObject("function")
@@ -388,27 +399,52 @@ class NormalLiveWebSocketEngine(
                                         callName == "google_search" -> {
                                         val query = argsObj.optString("query").trim().ifBlank { cleanInput }
                                         activeTurnUsedGoogleSearch = true
-                                        ranLiveWebSearchInRound = true
+                                        ranWebSearchThisRound = true
                                         onLiveSearchStatus?.invoke("🌐 Live Google Search: $query...")
                                         runCatching { onPartialText("🌐 Google Search कर रहा हूँ: \"$query\"...") }
                                         val searchRes = withTimeoutOrNull(9_500L) {
                                             TapMindLiveGoogleSearchEngine.searchLiveGoogle(query)
                                         } ?: LiveGoogleSearchResult(
                                             query = query,
-                                            summaryText = "Live search timed out; answer clearly with available facts.",
+                                            summaryText = "Live Google search timed out after 9.5 seconds.",
                                             succeeded = false,
                                             groundedViaWeb = false
                                         )
-                                        if (searchRes.succeeded && searchRes.groundedViaWeb) {
-                                            activeTurnSearchSucceeded = true
-                                            lastSuccessfulSearch = searchRes
-                                        }
+                                        lastSearchRes = searchRes
+                                        activeTurnSearchSucceeded = searchRes.succeeded && searchRes.groundedViaWeb
                                         onLiveSearchStatus?.invoke("")
                                         JSONObject()
                                             .put("status", if (searchRes.succeeded) "ok" else "error")
                                             .put("query", query)
-                                            .put("results", searchRes.toToolPayloadText(maxChars = 2400))
+                                            .put("results", searchRes.toToolPayloadText(maxChars = 2500))
                                             .toString()
+                                    }
+
+                                    callName == "app_control" -> {
+                                        val category = argsObj.optString("category").trim()
+                                        val actionName = argsObj.optString("action").trim()
+                                        val outcome = runCatching {
+                                            onAppControlCall?.invoke(category, actionName, argsObj)
+                                                ?: JSONObject()
+                                                    .put("status", "error")
+                                                    .put("message", "App control handler unavailable")
+                                                    .toString()
+                                        }.getOrElse { err ->
+                                            JSONObject()
+                                                .put("status", "error")
+                                                .put("message", "Error: ${err.message ?: "Unknown"}")
+                                                .toString()
+                                        }
+                                        if (outcome.trimStart().startsWith("{")) {
+                                            outcome
+                                        } else {
+                                            JSONObject()
+                                                .put("status", "ok")
+                                                .put("category", category)
+                                                .put("action", actionName)
+                                                .put("result", outcome)
+                                                .toString()
+                                        }
                                     }
 
                                     callName == "phone_utility" -> {
@@ -444,16 +480,20 @@ class NormalLiveWebSocketEngine(
                                     else -> JSONObject().put("status", "unsupported_tool").toString()
                                 }
 
+                                val msgIndex = messages.length()
                                 messages.put(
                                     JSONObject()
                                         .put("role", "tool")
                                         .put("tool_call_id", callId)
                                         .put("content", toolResultJson)
                                 )
+                                if (callName == TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH ||
+                                    callName == "google_search"
+                                ) {
+                                    searchToolMessageIndices.add(msgIndex)
+                                }
                             }
-                            // Once live web search completes, disable tools on the next round so Groq
-                            // immediately returns the final answer instead of looping extra searches!
-                            if (ranLiveWebSearchInRound) {
+                            if (ranWebSearchThisRound) {
                                 allowTools = false
                             }
                             continue
@@ -463,17 +503,12 @@ class NormalLiveWebSocketEngine(
                         break
                     }
 
-                    if (finalRawText.isBlank() && lastSuccessfulSearch != null) {
-                        finalRawText = synthesizeCompactPostSearchFallback(
-                            apiKey = apiKey,
-                            modelId = modelId,
-                            userQuestion = cleanInput,
-                            searchResult = lastSuccessfulSearch
-                        )
-                    }
-
                     if (finalRawText.isBlank()) {
-                        throw IOException("Empty response from Groq ($modelId)")
+                        if (lastSearchRes != null && lastSearchRes.succeeded && lastSearchRes.summaryText.isNotBlank()) {
+                            finalRawText = lastSearchRes.summaryText
+                        } else {
+                            throw IOException("Empty response from $activeProviderName ($modelId)")
+                        }
                     }
 
                     lastConnectLatencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
@@ -486,90 +521,32 @@ class NormalLiveWebSocketEngine(
                             displayText = "🌐 ${translatorDirection.label}\n$cleanTranslation",
                             spokenText = cleanTranslation,
                             spokenLanguageTag = spokenLang,
-                            modelUsed = "Groq ⚡ ${AiProviderConfig.shortModelDisplayName(modelId)} • Translator"
+                            modelUsed = "$activeProviderName ⚡ ${AiProviderConfig.shortModelDisplayName(modelId)} • Translator"
                         )
                     }
 
-                    return@withContext finalizeSingleShotReply(finalRawText, modelId)
+                    return@withContext finalizeSingleShotReply(finalRawText, modelId, activeProviderName)
                 } catch (ce: CancellationException) {
                     onLiveSearchStatus?.invoke("")
                     throw ce
                 } catch (t: Throwable) {
                     onLiveSearchStatus?.invoke("")
                     lastErr = t
-                    Log.w(TAG, "Normal Mode Groq ($modelId) turn failed: ${t.message}")
-                    val rescued = lastSuccessfulSearch
-                    if (rescued != null && apiKey == orderedKeys.last()) {
-                        val fallbackText = formatDirectSearchFallbackReply(rescued)
-                        return@withContext finalizeSingleShotReply(fallbackText, modelId)
-                    }
+                    Log.w(TAG, "Normal Mode $activeProviderName ($modelId) turn failed: ${t.message}")
                 }
             }
 
             throw IllegalStateException(
-                "Groq ($modelId) error: ${lastErr?.message ?: "Connection failed"}",
+                "$activeProviderName ($modelId) error: ${lastErr?.message ?: "Connection failed"}",
                 lastErr
             )
         }
     }
 
-    private fun synthesizeCompactPostSearchFallback(
-        apiKey: String,
-        modelId: String,
-        userQuestion: String,
-        searchResult: LiveGoogleSearchResult
-    ): String {
-        val compactPrompt = """
-You are TapMind AI. Answer the user's question clearly and directly in clean Devanagari Hindi (or English matching the user) using ONLY the live web search results below. No markdown symbols (*, **, #, backticks).
-        """.trimIndent()
-        val compactMessages = JSONArray()
-            .put(JSONObject().put("role", "system").put("content", compactPrompt))
-            .put(
-                JSONObject()
-                    .put("role", "user")
-                    .put(
-                        "content",
-                        "USER QUESTION: $userQuestion\n\n${searchResult.toToolPayloadText(maxChars = 1900)}"
-                    )
-            )
-        val reqBody = JSONObject()
-            .put("model", modelId)
-            .put("messages", compactMessages)
-            .put("temperature", 0.3)
-            .put("stream", false)
-
-        return runCatching {
-            val resp = TapMindDirectAiFallback.executeGroqChatCompletion(
-                client = TapMindDirectAiFallback.restHttpClient,
-                apiKey = apiKey,
-                requestBodyJson = reqBody.toString()
-            )
-            TapMindDirectAiFallback.parseGroqChatResponse(resp).text.trim()
-        }.getOrDefault("").ifBlank {
-            formatDirectSearchFallbackReply(searchResult)
-        }
-    }
-
-    private fun formatDirectSearchFallbackReply(searchResult: LiveGoogleSearchResult): String {
-        val cleanLines = searchResult.summaryText
-            .lines()
-            .filter { line ->
-                val t = line.trim()
-                t.isNotBlank() &&
-                    !t.startsWith("LIVE FETCHED WEB", ignoreCase = true) &&
-                    !t.startsWith("REAL LIVE INTERNET DATE", ignoreCase = true)
-            }
-            .take(8)
-        return if (cleanLines.isNotEmpty()) {
-            "🌐 लाइव सर्च के मुख्य परिणाम:\n" + cleanLines.joinToString("\n")
-        } else {
-            searchResult.summaryText
-        }
-    }
-
     private suspend fun finalizeSingleShotReply(
         rawReply: String,
-        modelId: String
+        modelId: String,
+        providerName: String = "Groq"
     ): NormalAiTurnResult {
         val (cleanedReply, extractedMemories) = TapMindNormalAiEngine.extractAndStripMemoryDirectives(rawReply)
         for ((k, v) in extractedMemories) {
@@ -587,7 +564,7 @@ You are TapMind AI. Answer the user's question clearly and directly in clean Dev
             spokenText = finalReply,
             spokenLanguageTag = spokenLang,
             savedMemories = extractedMemories,
-            modelUsed = "Groq ⚡ ${AiProviderConfig.shortModelDisplayName(modelId)}$searchTag",
+            modelUsed = "$providerName ⚡ ${AiProviderConfig.shortModelDisplayName(modelId)}$searchTag",
             usedLiveSearch = activeTurnSearchSucceeded
         )
     }
@@ -612,6 +589,199 @@ You are TapMind AI. Answer the user's question clearly and directly in clean Dev
 
     companion object {
         private const val TAG = "NormalGroqEngine"
+
+        internal val APP_CONTROL_CATEGORIES = listOf(
+            "recording",
+            "notes_pdf",
+            "sos",
+            "documents",
+            "band",
+            "memory_fields",
+            "mode_nav",
+            "utility"
+        )
+
+        internal val APP_CONTROL_ACTIONS = listOf(
+            // recording
+            "start_recording", "stop_recording_make_pdf", "get_recording_status", "set_lecture_mic",
+            // notes_pdf
+            "list_notes_pdfs", "open_note_pdf", "share_note_pdf", "delete_note_pdf", "read_note_aloud",
+            // sos
+            "list_sos_contacts", "save_sos_contact", "delete_sos_contact", "set_primary_sos_contact", "trigger_sos",
+            // documents
+            "list_documents", "save_text_document", "pick_document_from_phone", "open_document", "release_or_share_document", "delete_document",
+            // band
+            "band_status", "list_paired_bands", "connect_band", "disconnect_band", "bind_band", "unbind_band", "set_hardware_lock", "test_band_audio", "mute_voice", "unmute_voice",
+            // memory_fields
+            "list_memories", "save_memory", "delete_memory", "list_saved_fields", "save_user_field", "delete_user_field",
+            // mode_nav
+            "dispatch_to_task_mode", "update_running_task",
+            "switch_to_task_mode", "open_app_tab", "switch_translator", "set_activation_mode", "set_wake_word", "new_normal_chat",
+            // utility
+            "get_time_date_battery_band", "set_study_timer", "cancel_study_timer", "stop_alarm"
+        )
+
+        internal fun buildNormalAiToolsJsonArray(): JSONArray {
+            val allAppControlActions = APP_CONTROL_ACTIONS
+
+            return JSONArray()
+                .put(
+                    JSONObject()
+                        .put("type", "function")
+                        .put(
+                            "function",
+                            JSONObject()
+                                .put("name", TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH)
+                                .put(
+                                    "description",
+                                    "Search live Google News & Web for real-time facts, matches, scores, schedules, weather, news, or prices."
+                                )
+                                .put(
+                                    "parameters",
+                                    JSONObject()
+                                        .put("type", "object")
+                                        .put(
+                                            "properties",
+                                            JSONObject().put(
+                                                "query",
+                                                JSONObject()
+                                                    .put("type", "string")
+                                                    .put("description", "Complete English search query")
+                                            )
+                                        )
+                                        .put("required", JSONArray().put("query"))
+                                )
+                        )
+                )
+                .put(
+                    JSONObject()
+                        .put("type", "function")
+                        .put(
+                            "function",
+                            JSONObject()
+                                .put("name", "app_control")
+                                .put(
+                                    "description",
+                                    "Execute ANY real TapMind app feature: recording, Notes PDFs, Emergency SOS contacts/alerts, Document Vault (save/pick/open/release/delete), Smart Band Bluetooth connect/disconnect/bind/lock/audio, memories/fields, app mode/navigation/translator, and timers."
+                                )
+                                .put(
+                                    "parameters",
+                                    JSONObject()
+                                        .put("type", "object")
+                                        .put(
+                                            "properties",
+                                            JSONObject()
+                                                .put(
+                                                    "category",
+                                                    JSONObject()
+                                                        .put("type", "string")
+                                                        .put("enum", JSONArray(APP_CONTROL_CATEGORIES))
+                                                )
+                                                .put(
+                                                    "action",
+                                                    JSONObject()
+                                                        .put("type", "string")
+                                                        .put("enum", JSONArray(allAppControlActions))
+                                                )
+                                                .put("query", JSONObject().put("type", "string"))
+                                                .put("name", JSONObject().put("type", "string"))
+                                                .put("phone", JSONObject().put("type", "string"))
+                                                .put("key", JSONObject().put("type", "string"))
+                                                .put("label", JSONObject().put("type", "string"))
+                                                .put(
+                                                    "content",
+                                                    JSONObject()
+                                                        .put("type", "string")
+                                                        .put(
+                                                            "description",
+                                                            "For dispatch_to_task_mode or update_running_task: detailed 6-part Task Blueprint (EXACT USER GOAL, TARGET APP/URL, DETAILED STEP-BY-STEP ACTIONS, EXACT INPUTS/TEXT, ANTI-SKIP CONSTRAINTS, VERIFIED COMPLETION PROOF). For notes/memories/fields: full content text."
+                                                        )
+                                                )
+                                                .put("extension", JSONObject().put("type", "string"))
+                                                .put("channel", JSONObject().put("type", "string"))
+                                                .put("mic_source", JSONObject().put("type", "string"))
+                                                .put("direction", JSONObject().put("type", "string"))
+                                                .put("mode", JSONObject().put("type", "string"))
+                                                .put("target_tab", JSONObject().put("type", "string"))
+                                                .put("minutes", JSONObject().put("type", "integer"))
+                                                .put("enabled", JSONObject().put("type", "boolean"))
+                                        )
+                                        .put("required", JSONArray(listOf("category", "action")))
+                                )
+                        )
+                )
+                .put(
+                    JSONObject()
+                        .put("type", "function")
+                        .put(
+                            "function",
+                            JSONObject()
+                                .put("name", "phone_utility")
+                                .put(
+                                    "description",
+                                    "Run phone/band utilities: get_time_date_battery_band, set_study_timer, cancel_study_timer, stop_alarm, trigger_sos, switch_translator, start_lecture_recording, stop_lecture_recording."
+                                )
+                                .put(
+                                    "parameters",
+                                    JSONObject()
+                                        .put("type", "object")
+                                        .put(
+                                            "properties",
+                                            JSONObject()
+                                                .put(
+                                                    "action",
+                                                    JSONObject()
+                                                        .put("type", "string")
+                                                        .put(
+                                                            "enum",
+                                                            JSONArray(
+                                                                listOf(
+                                                                    "get_time_date_battery_band",
+                                                                    "set_study_timer",
+                                                                    "cancel_study_timer",
+                                                                    "stop_alarm",
+                                                                    "trigger_sos",
+                                                                    "switch_translator",
+                                                                    "start_lecture_recording",
+                                                                    "stop_lecture_recording"
+                                                                )
+                                                            )
+                                                        )
+                                                )
+                                                .put("minutes", JSONObject().put("type", "integer"))
+                                                .put("label", JSONObject().put("type", "string"))
+                                                .put("direction", JSONObject().put("type", "string"))
+                                        )
+                                        .put("required", JSONArray().put("action"))
+                                )
+                        )
+                )
+                .put(
+                    JSONObject()
+                        .put("type", "function")
+                        .put(
+                            "function",
+                            JSONObject()
+                                .put("name", "save_memory")
+                                .put(
+                                    "description",
+                                    "Save a lasting personal user fact (name, exam, goal, city, preference) to long-term memory."
+                                )
+                                .put(
+                                    "parameters",
+                                    JSONObject()
+                                        .put("type", "object")
+                                        .put(
+                                            "properties",
+                                            JSONObject()
+                                                .put("key", JSONObject().put("type", "string"))
+                                                .put("value", JSONObject().put("type", "string"))
+                                        )
+                                        .put("required", JSONArray(listOf("key", "value")))
+                                )
+                        )
+                )
+        }
 
         private fun isPredominantlyAsciiEnglish(text: String): Boolean {
             val letters = text.filter { it.isLetter() }

@@ -37,7 +37,7 @@ enum class BandCueTone {
     MIC_START_CHIME,
     /** Crisp tactile confirmation click ("टुक") played strictly on BT when command is sent. */
     SENT_CLICK_TONE,
-    /** Short urgent triple pulse for 2-tap Emergency SOS on BT speaker. */
+    /** Urgent triple alert pulse for 2-tap Emergency SOS on BT speaker. */
     SOS_ALERT_CHIME,
     /** Soft single ding before 3-tap offline battery/time/status readout. */
     STATUS_INFO_CHIME
@@ -112,49 +112,82 @@ class TapMindBandAudioEngine(
         startQueueWorker()
     }
 
-    private fun initOffSpeakerTtsSynthesizer() {
+    private fun initOffSpeakerTtsSynthesizer(preferredPackage: String? = null) {
         engineScope.launch {
             runCatching {
-                tts = TextToSpeech(context.applicationContext) { status ->
+                val ttsListener = object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) = Unit
+
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId != null) {
+                            synthesisWaiters.remove(utteranceId)?.complete(true)
+                        }
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        if (utteranceId != null) {
+                            synthesisWaiters.remove(utteranceId)?.complete(false)
+                        }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        if (utteranceId != null) {
+                            synthesisWaiters.remove(utteranceId)?.complete(false)
+                        }
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        if (utteranceId != null) {
+                            synthesisWaiters.remove(utteranceId)?.complete(false)
+                        }
+                    }
+                }
+                val initCallback = TextToSpeech.OnInitListener { status ->
                     if (status == TextToSpeech.SUCCESS) {
-                        val engine = tts ?: return@TextToSpeech
+                        val engine = tts ?: return@OnInitListener
                         engineScope.launch {
                             runCatching {
+                                var voices = runCatching { engine.voices ?: emptySet() }.getOrDefault(emptySet())
+                                var maleList = com.example.ai.GeminiMaleVoiceTtsEngine.findAllStrictHindiMaleVoices(voices)
+                                if (maleList.isEmpty()) {
+                                    delay(250L)
+                                    voices = runCatching { engine.voices ?: emptySet() }.getOrDefault(emptySet())
+                                    maleList = com.example.ai.GeminiMaleVoiceTtsEngine.findAllStrictHindiMaleVoices(voices)
+                                }
+
+                                val currentPkg = runCatching { engine.defaultEngine }.getOrDefault("")
+                                val googlePkg = com.example.ai.GeminiMaleVoiceTtsEngine.GOOGLE_TTS_PACKAGE
+                                val hasGoogleTts = runCatching {
+                                    engine.engines?.any { it.name == googlePkg } == true
+                                }.getOrDefault(false)
+                                if (maleList.isEmpty() &&
+                                    preferredPackage == null &&
+                                    hasGoogleTts &&
+                                    !currentPkg.equals(googlePkg, ignoreCase = true)
+                                ) {
+                                    runCatching { engine.shutdown() }
+                                    tts = null
+                                    isTtsReady = false
+                                    initOffSpeakerTtsSynthesizer(preferredPackage = googlePkg)
+                                    return@runCatching
+                                }
+
                                 configureVoices(engine)
-                                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                                    override fun onStart(utteranceId: String?) = Unit
-
-                                    override fun onDone(utteranceId: String?) {
-                                        if (utteranceId != null) {
-                                            synthesisWaiters.remove(utteranceId)?.complete(true)
-                                        }
-                                    }
-
-                                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                                        if (utteranceId != null) {
-                                            synthesisWaiters.remove(utteranceId)?.complete(false)
-                                        }
-                                    }
-
-                                    @Deprecated("Deprecated in Java")
-                                    override fun onError(utteranceId: String?) {
-                                        if (utteranceId != null) {
-                                            synthesisWaiters.remove(utteranceId)?.complete(false)
-                                        }
-                                    }
-
-                                    override fun onError(utteranceId: String?, errorCode: Int) {
-                                        if (utteranceId != null) {
-                                            synthesisWaiters.remove(utteranceId)?.complete(false)
-                                        }
-                                    }
-                                })
+                                engine.setOnUtteranceProgressListener(ttsListener)
                                 isTtsReady = true
                             }
                         }
+                    } else if (preferredPackage != null) {
+                        initOffSpeakerTtsSynthesizer(preferredPackage = null)
                     } else {
                         Log.w(TAG, "Off-speaker TTS init failed with status=$status")
                     }
+                }
+                tts = if (preferredPackage.isNullOrBlank()) {
+                    TextToSpeech(context.applicationContext, initCallback)
+                } else {
+                    TextToSpeech(context.applicationContext, initCallback, preferredPackage)
                 }
             }.onFailure { e ->
                 Log.e(TAG, "Off-speaker TTS creation error: ${e.message}")
@@ -163,57 +196,52 @@ class TapMindBandAudioEngine(
     }
 
     private fun configureVoices(engine: TextToSpeech) {
-        val hindiLocale = Locale("hi", "IN")
-        val enInLocale = Locale("en", "IN")
-        val langResult = engine.setLanguage(hindiLocale)
-        if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-            engine.setLanguage(enInLocale)
-        }
-        val maleVoiceTokens = listOf("hi-in-x-hid", "hi-in-x-hie", "hi-in-x-hib", "male", "en-in-x-end", "en-in-x-ene")
         val voices = runCatching { engine.voices ?: emptySet() }.getOrDefault(emptySet())
+        val resolvedHindiMale = com.example.ai.GeminiMaleVoiceTtsEngine.findStrictHindiMaleVoice(voices)
+        selectedHindiMaleVoice = resolvedHindiMale
+        selectedEnglishVoice = resolvedHindiMale
 
-        selectedHindiMaleVoice = voices
-            .filter { v ->
-                val lang = v.locale?.language?.lowercase().orEmpty()
-                val country = v.locale?.country?.uppercase().orEmpty()
-                (lang == "hi" || (lang == "en" && country == "IN")) && !v.isNetworkConnectionRequired
-            }
-            .firstOrNull { v -> maleVoiceTokens.any { token -> v.name.lowercase().contains(token) } }
-            ?: voices.firstOrNull { v -> maleVoiceTokens.any { token -> v.name.lowercase().contains(token) } }
-
-        selectedEnglishVoice = voices.firstOrNull { v ->
-            v.locale?.language?.equals("en", ignoreCase = true) == true &&
-                !v.isNetworkConnectionRequired &&
-                (v.name.lowercase().contains("en-in") || v.name.lowercase().contains("en-us"))
+        if (resolvedHindiMale != null) {
+            runCatching { engine.voice = resolvedHindiMale }
         }
-
-        selectedHindiMaleVoice?.let { runCatching { engine.voice = it } }
         engine.setPitch(0.88f)
         engine.setSpeechRate(1.06f)
     }
 
-    private fun applyVoiceForLanguage(engine: TextToSpeech, languageTag: String) {
-        runCatching {
-            if (languageTag.startsWith("en", ignoreCase = true)) {
-                val enVoice = selectedEnglishVoice
-                if (enVoice != null) {
-                    engine.voice = enVoice
-                } else {
-                    engine.setLanguage(Locale("en", "IN"))
-                }
-                engine.setPitch(0.95f)
-                engine.setSpeechRate(1.03f)
+    private fun resolveStrictHindiMaleCandidates(engine: TextToSpeech): List<Voice> {
+        val voices = runCatching { engine.voices ?: emptySet() }.getOrDefault(emptySet())
+        val all = com.example.ai.GeminiMaleVoiceTtsEngine.findAllStrictHindiMaleVoices(voices)
+        val cached = selectedHindiMaleVoice
+        return if (all.isNotEmpty()) {
+            selectedHindiMaleVoice = all.first()
+            selectedEnglishVoice = all.first()
+            if (cached != null && all.any { it.name == cached.name }) {
+                listOf(cached) + all.filterNot { it.name == cached.name }
             } else {
-                val hiVoice = selectedHindiMaleVoice
-                if (hiVoice != null) {
-                    if (engine.voice != hiVoice) engine.voice = hiVoice
-                } else {
-                    engine.setLanguage(Locale("hi", "IN"))
-                }
-                engine.setPitch(0.88f)
-                engine.setSpeechRate(1.06f)
+                all
             }
+        } else {
+            listOfNotNull(
+                cached?.takeIf {
+                    !com.example.ai.GeminiMaleVoiceTtsEngine.isKnownFemaleTtsVoice(it.name.orEmpty())
+                }
+            )
         }
+    }
+
+    private fun applyStrictHindiMaleVoice(engine: TextToSpeech, maleVoice: Voice): Boolean {
+        return runCatching {
+            engine.voice = maleVoice
+            val activeName = engine.voice?.name.orEmpty()
+            if (activeName.isNotBlank() &&
+                com.example.ai.GeminiMaleVoiceTtsEngine.isKnownFemaleTtsVoice(activeName)
+            ) {
+                return@runCatching false
+            }
+            engine.setPitch(0.88f)
+            engine.setSpeechRate(1.06f)
+            true
+        }.getOrDefault(false)
     }
 
     private fun startQueueWorker() {
@@ -405,41 +433,64 @@ class TapMindBandAudioEngine(
             return false
         }
 
+        var maleVoices = resolveStrictHindiMaleCandidates(engine)
+        if (maleVoices.isEmpty()) {
+            delay(200L)
+            maleVoices = resolveStrictHindiMaleCandidates(engine)
+        }
+        if (maleVoices.isEmpty()) {
+            AgentRuntimeState.update {
+                it.copy(
+                    isSpeaking = false,
+                    lastBandAudioBlockedNotice = "🔇 केवल हिंदी Male Voice उपलब्ध है — फ़ोन TTS Settings में Google Hindi Male voice ऑन करें।"
+                )
+            }
+            return false
+        }
+
         val tempWav = File(context.cacheDir, "${request.id}.wav")
         try {
-            applyVoiceForLanguage(engine, request.languageTag)
-            val synthDeferred = CompletableDeferred<Boolean>()
-            synthesisWaiters[request.id] = synthDeferred
+            for (maleVoice in maleVoices) {
+                if (cancelEpoch.get() != startEpoch) return false
+                if (!applyStrictHindiMaleVoice(engine, maleVoice)) continue
 
-            val params = Bundle().apply {
-                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, request.id)
-            }
-            val synthStatus = runCatching {
-                engine.synthesizeToFile(request.text, params, tempWav, request.id)
-            }.getOrDefault(TextToSpeech.ERROR)
+                runCatching { if (tempWav.exists()) tempWav.delete() }
+                val synthDeferred = CompletableDeferred<Boolean>()
+                synthesisWaiters[request.id] = synthDeferred
 
-            if (synthStatus == TextToSpeech.ERROR) {
+                val params = Bundle().apply {
+                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, request.id)
+                }
+                val synthStatus = runCatching {
+                    engine.synthesizeToFile(request.text, params, tempWav, request.id)
+                }.getOrDefault(TextToSpeech.ERROR)
+
+                if (synthStatus == TextToSpeech.ERROR) {
+                    synthesisWaiters.remove(request.id)
+                    continue
+                }
+
+                val synthSuccess = withTimeoutOrNull(18_000L) { synthDeferred.await() } ?: false
                 synthesisWaiters.remove(request.id)
-                return false
+                if (!synthSuccess || !tempWav.exists() || tempWav.length() < 48L || cancelEpoch.get() != startEpoch) {
+                    continue
+                }
+
+                // Re-verify Bluetooth Band right before playback!
+                val liveBtDevice = bandManager.findAuthorizedBluetoothOutputDevice() ?: return false
+                val wavBytes = tempWav.readBytes()
+                val wavInfo = parseWavHeader(wavBytes) ?: continue
+
+                selectedHindiMaleVoice = maleVoice
+                selectedEnglishVoice = maleVoice
+                return playPcmStrictlyOnBluetoothDevice(
+                    wavBytes = wavBytes,
+                    wavInfo = wavInfo,
+                    btDevice = liveBtDevice,
+                    startEpoch = startEpoch
+                )
             }
-
-            val synthSuccess = withTimeoutOrNull(18_000L) { synthDeferred.await() } ?: false
-            synthesisWaiters.remove(request.id)
-            if (!synthSuccess || !tempWav.exists() || tempWav.length() < 48L || cancelEpoch.get() != startEpoch) {
-                return false
-            }
-
-            // Re-verify Bluetooth Band right before playback!
-            val liveBtDevice = bandManager.findAuthorizedBluetoothOutputDevice() ?: return false
-            val wavBytes = tempWav.readBytes()
-            val wavInfo = parseWavHeader(wavBytes) ?: return false
-
-            return playPcmStrictlyOnBluetoothDevice(
-                wavBytes = wavBytes,
-                wavInfo = wavInfo,
-                btDevice = liveBtDevice,
-                startEpoch = startEpoch
-            )
+            return false
         } finally {
             runCatching { tempWav.delete() }
         }
@@ -620,7 +671,6 @@ class TapMindBandAudioEngine(
 
         /**
          * Pure-Kotlin PCM-16 mono waveform generator for Bluetooth cue chimes.
-         * Produces smooth click-free sounds with zero external audio assets.
          */
         fun generateTonePcm16(tone: BandCueTone, sampleRate: Int = 24000): ByteArray {
             data class ToneSegment(
@@ -633,22 +683,18 @@ class TapMindBandAudioEngine(
 
             val segments = when (tone) {
                 BandCueTone.MIC_START_CHIME -> listOf(
-                    // Smooth ascending "झुन्न / टू" dual-tone chime
                     ToneSegment(startFreqHz = 520.0, endFreqHz = 690.0, durationMs = 85, amplitude = 0.55, gapAfterMs = 20),
                     ToneSegment(startFreqHz = 690.0, endFreqHz = 960.0, durationMs = 110, amplitude = 0.62, gapAfterMs = 30)
                 )
                 BandCueTone.SENT_CLICK_TONE -> listOf(
-                    // Crisp tactile "टुक" sent confirmation blip
                     ToneSegment(startFreqHz = 820.0, endFreqHz = 460.0, durationMs = 68, amplitude = 0.65, gapAfterMs = 25)
                 )
                 BandCueTone.SOS_ALERT_CHIME -> listOf(
-                    // Urgent triple alert pulse for 2-tap Emergency SOS
                     ToneSegment(startFreqHz = 980.0, endFreqHz = 980.0, durationMs = 70, amplitude = 0.72, gapAfterMs = 45),
                     ToneSegment(startFreqHz = 980.0, endFreqHz = 980.0, durationMs = 70, amplitude = 0.72, gapAfterMs = 45),
                     ToneSegment(startFreqHz = 1160.0, endFreqHz = 880.0, durationMs = 100, amplitude = 0.75, gapAfterMs = 25)
                 )
                 BandCueTone.STATUS_INFO_CHIME -> listOf(
-                    // Clean soft notification ding for 3-tap offline status
                     ToneSegment(startFreqHz = 660.0, endFreqHz = 660.0, durationMs = 95, amplitude = 0.50, gapAfterMs = 25)
                 )
             }

@@ -85,6 +85,9 @@ class GeminiTaskLiveWebSocketEngine(
     var onLiveSearchStatus: ((String) -> Unit)? = null
 
     @Volatile
+    var onSkillStatus: ((skillBadge: String, statusDetail: String) -> Unit)? = null
+
+    @Volatile
     var onCheckInstalledApps: (suspend (query: String) -> String)? = null
 
     @Volatile
@@ -406,6 +409,13 @@ class GeminiTaskLiveWebSocketEngine(
 
         for (attempt in 1..2) {
             try {
+                // Prevent quadratic token lag across very long multi-task sessions by refreshing cleanly between goals
+                if (isNewTaskGoal && isConnected && totalLiveTurns >= MAX_TURNS_BEFORE_FRESH_SESSION) {
+                    Log.i(TAG, "Refreshing Gemini 4 Live session context cleanly after $totalLiveTurns turns")
+                    closeSocketOnlyLocked()
+                    totalLiveTurns = 0
+                    pendingActionFunctionCalls = emptyList()
+                }
                 if (!isConnected || webSocket == null) {
                     connectLocked()
                 }
@@ -450,6 +460,9 @@ class GeminiTaskLiveWebSocketEngine(
                     if (!ok) throw IllegalStateException("Failed to transmit clientContent on Gemini 4 Live WebSocket")
                 }
 
+                // Notify live HUD that frame is sent and Gemini 4 Live is thinking
+                onSkillStatus?.invoke("THINKING • Step $stepNumber", "Analyzing screen & tools...")
+
                 // Execute up to 5 mid-turn parallel skill rounds before receiving the action tool call
                 return@withContext awaitAndResolveToolCallsLocked(
                     ws = ws,
@@ -481,6 +494,7 @@ class GeminiTaskLiveWebSocketEngine(
         t0: Long
     ): LiveTurnDecision {
         var nudgedOnce = false
+        var usedVisionToolThisTurn = false
 
         for (round in 0..5) {
             val signal = awaitNextTurnSignal()
@@ -494,7 +508,7 @@ class GeminiTaskLiveWebSocketEngine(
                         nudgedOnce = true
                         sendClientContentText(
                             ws,
-                            "SILENT TOOL CALL ONLY — do NOT speak or reply with text. Immediately emit `execute_actions`, `wait_and_watch`, `pause_for_user`, or `finish_task` for the live screen."
+                            "SILENT TOOL CALL ONLY — do NOT speak or reply with text. Immediately emit `execute_actions`, `inspect_screen_vision`, `wait_and_watch`, `pause_for_user`, or `finish_task` for the live screen."
                         )
                         continue
                     }
@@ -519,7 +533,12 @@ class GeminiTaskLiveWebSocketEngine(
                         val responsesArr = JSONArray()
                         for ((call, resultPair) in skillCalls.zip(skillResults)) {
                             val (resultText, maybeBmp) = resultPair
-                            if (maybeBmp != null) visionBitmaps.add(maybeBmp)
+                            if (maybeBmp != null) {
+                                visionBitmaps.add(maybeBmp)
+                                if (call.name.equals("inspect_screen_vision", ignoreCase = true)) {
+                                    usedVisionToolThisTurn = true
+                                }
+                            }
                             responsesArr.put(
                                 JSONObject()
                                     .put("id", call.id)
@@ -537,26 +556,37 @@ class GeminiTaskLiveWebSocketEngine(
                                 .toString()
                         )
                         if (!sent) throw IllegalStateException("Failed to send parallel skill toolResponse")
+                        onSkillStatus?.invoke("THINKING • Step $stepNumber", "Evaluating skill output...")
                         continue
                     }
 
                     // If Gemini emitted BOTH mid-turn skill calls AND an action call in the same parallel batch,
-                    // respond to the mid-turn skills cleanly and execute the action call right away!
+                    // forward any requested vision bitmap and respond cleanly before executing the action call!
                     if (skillCalls.isNotEmpty() && actionCalls.isNotEmpty()) {
                         val skillResults = coroutineScope {
                             skillCalls.map { call ->
                                 async(Dispatchers.IO) { executeMidTurnSkill(call) }
                             }.awaitAll()
                         }
+                        val visionBitmaps = mutableListOf<Bitmap>()
                         val skillRespArr = JSONArray()
                         for ((call, resultPair) in skillCalls.zip(skillResults)) {
-                            resultPair.second?.let { runCatching { it.recycle() } }
+                            resultPair.second?.let { bmp ->
+                                visionBitmaps.add(bmp)
+                                if (call.name.equals("inspect_screen_vision", ignoreCase = true)) {
+                                    usedVisionToolThisTurn = true
+                                }
+                            }
                             skillRespArr.put(
                                 JSONObject()
                                     .put("id", call.id)
                                     .put("name", call.name)
                                     .put("response", JSONObject().put("result", resultPair.first))
                             )
+                        }
+                        for (bmp in visionBitmaps) {
+                            sendRealtimeJpegChunk(ws, bmp)
+                            runCatching { bmp.recycle() }
                         }
                         ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", skillRespArr)).toString())
                     }
@@ -576,7 +606,7 @@ class GeminiTaskLiveWebSocketEngine(
                         stepNumber = stepNumber,
                         modelTag = modelTag,
                         batchPrefix = "Gemini4Live"
-                    )
+                    ).copy(usedVisionTool = usedVisionToolThisTurn)
                     return stripTaskSpeechFromDecision(parsed)
                 }
             }
@@ -605,7 +635,7 @@ class GeminiTaskLiveWebSocketEngine(
                 ) {
                     return TurnSignal.TurnEndedWithoutTool("")
                 }
-                val res = withTimeoutOrNull(400L) { deferred.await() }
+                val res = withTimeoutOrNull(250L) { deferred.await() }
                 if (res != null) return res
             }
             return deferred.await()
@@ -620,6 +650,7 @@ class GeminiTaskLiveWebSocketEngine(
         return when (call.name.lowercase()) {
             "check_installed_apps" -> {
                 val query = (call.args["query"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                onSkillStatus?.invoke("SKILL • APPS", "Checking: ${query.ifBlank { "installed apps" }}")
                 val res = runCatching { onCheckInstalledApps?.invoke(query) }.getOrNull()
                     ?.takeIf { it.isNotBlank() }
                     ?: "No matching installed app found for '$query'."
@@ -628,6 +659,7 @@ class GeminiTaskLiveWebSocketEngine(
 
             "inspect_app" -> {
                 val target = (call.args["appNameOrPackage"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                onSkillStatus?.invoke("SKILL • X-RAY", "Scanning: $target")
                 val res = runCatching { onInspectAppDeepXRay?.invoke(target) }.getOrNull()
                     ?.takeIf { it.isNotBlank() }
                     ?: "Deep X-Ray unavailable for '$target'."
@@ -636,6 +668,7 @@ class GeminiTaskLiveWebSocketEngine(
 
             "inspect_screen_vision" -> {
                 val reason = (call.args["reason"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                onSkillStatus?.invoke("SKILL • VISION", reason.ifBlank { "Inspecting live screen..." })
                 val pair = runCatching { onInspectScreenVision?.invoke(reason) }.getOrNull()
                 val bmp = pair?.first
                 val summary = pair?.second.orEmpty().ifBlank { "Live screenshot captured and attached." }
@@ -644,6 +677,7 @@ class GeminiTaskLiveWebSocketEngine(
 
             TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH -> {
                 val query = (call.args["query"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                onSkillStatus?.invoke("SKILL • SEARCH", query)
                 onLiveSearchStatus?.invoke("Searching live web: $query")
                 val searchRes = runCatching {
                     TapMindLiveGoogleSearchEngine.searchLiveGoogle(query)
@@ -724,7 +758,7 @@ class GeminiTaskLiveWebSocketEngine(
 
         val generationConfig = JSONObject()
             .put("responseModalities", JSONArray().put("AUDIO"))
-            .put("temperature", 0.2)
+            .put("temperature", 0.15)
 
         val tools = JSONArray().put(
             JSONObject().put("functionDeclarations", buildGeminiTaskFunctionDeclarations())
@@ -754,7 +788,7 @@ class GeminiTaskLiveWebSocketEngine(
         if (bitmap == null || bitmap.isRecycled) return null
         return runCatching {
             val out = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 68, out)
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 58, out)
             Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
         }.getOrNull()
     }
@@ -779,10 +813,11 @@ class GeminiTaskLiveWebSocketEngine(
 
     companion object {
         private const val TAG = "Gemini4LiveTaskWS"
-        private const val SETUP_TIMEOUT_MS = 8_000L
-        private const val TURN_TIMEOUT_MS = 20_000L
-        private const val AUDIO_DRIFT_CUTOFF_MS = 5_500L
-        private const val MAX_SCREEN_CHARS = 18_000
+        private const val SETUP_TIMEOUT_MS = 6_500L
+        private const val TURN_TIMEOUT_MS = 18_000L
+        private const val AUDIO_DRIFT_CUTOFF_MS = 3_000L
+        private const val MAX_TURNS_BEFORE_FRESH_SESSION = 16
+        private const val MAX_SCREEN_CHARS = 12_000
         private const val MAX_APPS_CHARS = 8_000
 
         private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -822,10 +857,10 @@ class GeminiTaskLiveWebSocketEngine(
         const val SILENT_TOOL_ONLY_HEADER = """
 STRICT SILENT TOOL-ONLY EXECUTION LOCK (MANDATORY — NEVER VIOLATE):
 1. ZERO SPEECH & ZERO TEXT REPLIES: You MUST NEVER speak a single word, NEVER generate audio commentary, and NEVER type conversational chat replies!
-2. SCREEN-TASK ONLY: Inspect CURRENT_SCREEN_UI / LIVE_SCREEN_UI (and call `inspect_screen_vision` only when visual clarity is needed) and execute Android UI tasks strictly via tool calls.
+2. SCREEN-TASK ONLY: Inspect CURRENT_SCREEN_UI / LIVE_SCREEN_UI (and call `inspect_screen_vision` whenever visual clarity or visual state verification is needed, strictly only when text UI is insufficient) and execute Android UI tasks completely via tool calls.
 3. INSTANT TOOL CALLS WITH ZERO PREAMBLE: Emit your `toolCall` IMMEDIATELY as your very first output on every turn.
 4. PARALLEL TOOLS SUPPORTED: You may invoke multiple independent skill tools in parallel in one `toolCall` (e.g., `check_installed_apps` + `web_search_live` or `inspect_screen_vision`).
-5. SILENT COMPLETION: When the task finishes, call `finish_task` with EMPTY `summaryHindi: ""` and EMPTY `spokenHindi: ""` so TapMind auto-pauses cleanly with zero voice announcement.
+5. SILENT COMPLETION (ZERO PREMATURE FINISH): NEVER call `finish_task` while any planned step or goal requirement remains undone! Only when 100% of ORIGINAL_USER_GOAL is genuinely verified complete on screen, call `finish_task` with concrete `verificationEvidence`, EMPTY `summaryHindi: ""`, and EMPTY `spokenHindi: ""`.
 6. Leave `spokenHindi`, `summaryHindi`, and `reasonHindi` EMPTY `""` on every single tool call!
         """
 
@@ -965,7 +1000,7 @@ STRICT SILENT TOOL-ONLY EXECUTION LOCK (MANDATORY — NEVER VIOLATE):
             arr.put(
                 fnDecl(
                     name = "finish_task",
-                    description = "Call silently ONLY when the user's goal is genuinely verified complete on screen so TapMind auto-pauses.",
+                    description = "Call silently ONLY AFTER 100% of the entire user goal and every planned step are genuinely verified complete on screen — NEVER call prematurely on partial steps.",
                     parameters = JSONObject()
                         .put("type", "OBJECT")
                         .put(

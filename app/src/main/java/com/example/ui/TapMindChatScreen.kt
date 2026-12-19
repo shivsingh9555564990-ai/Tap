@@ -65,6 +65,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Settings
@@ -140,6 +141,8 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import com.example.agent.AppNavigationTarget
+import com.example.agent.PendingDocumentPickRequest
 import com.example.agent.TapMindAppMode
 import com.example.agent.TranslatorDirection
 import com.example.band.BluetoothBandState
@@ -189,10 +192,12 @@ fun TapMindChatScreen(
     val sosContacts by viewModel.sosContacts.collectAsStateWithLifecycle()
     val sosSaveStatus by viewModel.sosSaveStatus.collectAsStateWithLifecycle()
     val isDispatchingSos by viewModel.isDispatchingSos.collectAsStateWithLifecycle()
+    val pendingDocumentPickRequest by viewModel.pendingDocumentPickRequest.collectAsStateWithLifecycle()
+    val pendingNavigationRequest by viewModel.pendingNavigationRequest.collectAsStateWithLifecycle()
 
     var showProviderSheet by remember { mutableStateOf(false) }
     var showChatSessionsSheet by remember { mutableStateOf(false) }
-    // Initialize tab cleanly from persisted mode; never auto-hijack tabs while user is talking
+    // Initialize tab cleanly from persisted mode; sync smoothly when AI/user explicitly changes mode
     var activeTab by remember {
         mutableStateOf(
             if (liveState.activeAppMode == TapMindAppMode.TASK_MODE) {
@@ -203,11 +208,51 @@ fun TapMindChatScreen(
         )
     }
 
+    var activeAiDocPickRequest by remember { mutableStateOf<PendingDocumentPickRequest?>(null) }
+    val aiRequestedDocPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        val req = activeAiDocPickRequest
+        activeAiDocPickRequest = null
+        if (req != null && uri != null) {
+            val saved = viewModel.saveDocumentToVault(req.key, req.labelHindi, uri)
+            val feedbackText = if (saved != null) {
+                "📄 Saved to Vault: ${saved.labelHindi} (${saved.displayName})"
+            } else {
+                "⚠️ Document सेव नहीं हो सका।"
+            }
+            android.widget.Toast.makeText(context, feedbackText, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+
     LaunchedEffect(liveState.activeAppMode) {
         if (liveState.activeAppMode == TapMindAppMode.TASK_MODE && activeTab == TapMindNavTab.NORMAL_AI) {
             activeTab = TapMindNavTab.TASK_AGENT
         } else if (liveState.activeAppMode == TapMindAppMode.NORMAL_MODE && activeTab == TapMindNavTab.TASK_AGENT) {
             activeTab = TapMindNavTab.NORMAL_AI
+        }
+    }
+
+    LaunchedEffect(pendingNavigationRequest?.requestId) {
+        val req = pendingNavigationRequest ?: return@LaunchedEffect
+        when (req.target) {
+            AppNavigationTarget.TASK_AGENT -> activeTab = TapMindNavTab.TASK_AGENT
+            AppNavigationTarget.NORMAL_AI -> activeTab = TapMindNavTab.NORMAL_AI
+            AppNavigationTarget.NOTES_PDF -> activeTab = TapMindNavTab.NOTES_PDF
+            AppNavigationTarget.BAND_HUB -> activeTab = TapMindNavTab.BAND_HUB
+            AppNavigationTarget.SETTINGS -> showProviderSheet = true
+        }
+        viewModel.clearPendingUiNavigation()
+    }
+
+    LaunchedEffect(pendingDocumentPickRequest?.requestId) {
+        val req = pendingDocumentPickRequest ?: return@LaunchedEffect
+        activeAiDocPickRequest = req
+        viewModel.clearPendingDocumentPickRequest()
+        runCatching {
+            aiRequestedDocPickerLauncher.launch(arrayOf("image/*", "application/pdf", "*/*"))
+        }.onFailure {
+            activeAiDocPickRequest = null
         }
     }
 
@@ -375,7 +420,29 @@ fun TapMindChatScreen(
                     viewModel.clearProviderStatusMessage()
                     showProviderSheet = true
                 },
-                onToggleMute = { viewModel.toggleVoiceMute() }
+                onToggleMute = { viewModel.toggleVoiceMute() },
+                onMinimizeToFloatingOrb = {
+                    val canDrawOrb = com.example.agent.TapMindAccessibilityService.instance.value != null ||
+                        PermissionUtils.isOverlayPermissionGranted(context)
+                    if (!canDrawOrb) {
+                        android.widget.Toast.makeText(
+                            context,
+                            "Floating AI Orb ke liye Display Over Other Apps permission Allow karein.",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                        PermissionUtils.openOverlaySettingsDirect(context)
+                    } else {
+                        com.example.agent.TapMindAgentService.enterFloatingSkydiveMode(context)
+                        val moved = (context as? Activity)?.moveTaskToBack(true) == true
+                        if (!moved) {
+                            val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                                addCategory(Intent.CATEGORY_HOME)
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                            }
+                            runCatching { context.startActivity(homeIntent) }
+                        }
+                    }
+                }
             )
         },
         bottomBar = {
@@ -891,6 +958,8 @@ fun TapMindChatScreen(
             fetchedModelsByProvider = fetchedModelsByProvider,
             isFetchingModels = isFetchingModels,
             statusMessage = providerStatusMessage,
+            isFloatingTtsModeEnabled = liveState.isFloatingTtsModeEnabled,
+            onToggleFloatingTtsMode = { enabled -> viewModel.setFloatingTtsModeEnabled(enabled) },
             onFetchModels = { draft, targetMode -> viewModel.fetchModelsForDraft(draft, targetMode) },
             onSaveAndRunDirect = { updated -> viewModel.saveProviderConfigAndRunDirect(updated) },
             onReloadPreloadedKey = { viewModel.reloadPreloadedGroqKey() },
@@ -933,7 +1002,8 @@ private fun TapMindTopHeader(
     onNewChat: () -> Unit,
     onOpenChatSessions: () -> Unit,
     onOpenProviderSettings: () -> Unit,
-    onToggleMute: () -> Unit
+    onToggleMute: () -> Unit,
+    onMinimizeToFloatingOrb: () -> Unit
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -1068,6 +1138,17 @@ private fun TapMindTopHeader(
                         },
                         contentDescription = if (liveState.isVoiceMuted) "Unmute Voice" else "Mute Voice",
                         tint = if (liveState.isVoiceMuted) TapMindWarningAmber else TapMindCyan
+                    )
+                }
+
+                IconButton(
+                    onClick = onMinimizeToFloatingOrb,
+                    modifier = Modifier.testTag("minimize_floating_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PictureInPictureAlt,
+                        contentDescription = stringResource(R.string.minimize_floating_desc),
+                        tint = TapMindCyan
                     )
                 }
             }

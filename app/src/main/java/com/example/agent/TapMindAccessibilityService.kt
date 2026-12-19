@@ -85,13 +85,15 @@ data class UiElementNode(
     }
 
     fun toPromptLine(isNewOnScreen: Boolean = false): String {
-        val catShort = when (semanticCategory()) {
+        val cat = semanticCategory()
+        val catShort = when (cat) {
             "INPUT" -> "INP"
             "BUTTON" -> "BTN"
             "CLICKABLE" -> "CLK"
             else -> "TXT"
         }
-        val cleanLabel = label.replace("\n", " ").replace(Regex("\\s+"), " ").trim().take(600)
+        val maxLen = if (cat == "TEXT") 140 else 220
+        val cleanLabel = label.replace("\n", " ").replace(Regex("\\s+"), " ").trim().take(maxLen)
         val idHint = if (viewIdName.isNotBlank()) " id=$viewIdName" else ""
         val stateHint = when {
             isCheckable -> if (isChecked) " [ON]" else " [OFF]"
@@ -225,6 +227,11 @@ class TapMindAccessibilityService : AccessibilityService() {
     @Volatile
     private var uiEventSignal = CompletableDeferred<Unit>()
 
+    @Volatile
+    private var lastUiEventTimestampMs: Long = 0L
+
+    private val uiEventCounter = java.util.concurrent.atomic.AtomicLong(0L)
+
     private val recentNotifications = CopyOnWriteArrayList<CapturedPhoneNotification>()
 
     @Volatile
@@ -247,6 +254,14 @@ class TapMindAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var lastWakeKeepAliveCheckMs: Long = 0L
+
+    private fun markUiEventArrived() {
+        lastUiEventTimestampMs = android.os.SystemClock.uptimeMillis()
+        uiEventCounter.incrementAndGet()
+        uiEventSignal.complete(Unit)
+    }
+
+    fun captureUiEventMarker(): Long = uiEventCounter.get()
 
     private fun maybeEnsureBackgroundWakeWordAlive() {
         val now = System.currentTimeMillis()
@@ -273,22 +288,28 @@ class TapMindAccessibilityService : AccessibilityService() {
         }
 
         when (event.eventType) {
-            AccessibilityEvent.TYPE_VIEW_SCROLLED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                if (pkg != packageName) {
+                    markUiEventArrived()
+                }
+                lastUserInteractionTimestamp = System.currentTimeMillis()
+            }
             AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> {
                 lastUserInteractionTimestamp = System.currentTimeMillis()
             }
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 if (pkg != packageName) {
-                    uiEventSignal.complete(Unit)
+                    markUiEventArrived()
                 }
                 maybeEnsureBackgroundWakeWordAlive()
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_SELECTED,
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 if (pkg != packageName) {
-                    uiEventSignal.complete(Unit)
+                    markUiEventArrived()
                 }
             }
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
@@ -357,7 +378,7 @@ class TapMindAccessibilityService : AccessibilityService() {
                     latestCapturedOtpSource = pkg.substringAfterLast('.')
                     latestCapturedOtpAtMs = now
                 }
-                uiEventSignal.complete(Unit)
+                markUiEventArrived()
                 Log.i(TAG, "Captured live notification from $pkg (otps=$otps): ${combined.take(120)}")
             }
         }
@@ -372,13 +393,19 @@ class TapMindAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Live Event-Driven Unlock:
-     * Waits for an immediate TYPE_WINDOW_STATE_CHANGED / TYPE_WINDOW_CONTENT_CHANGED signal from Android
-     * up to `maxWaitMs`, unlocking the exact millisecond the UI updates!
+     * Live Event-Driven Unlock (race-free):
+     * Uses an atomic counter + recent-event timestamp check so synchronous UI events fired
+     * just before calling never get missed, while waking up immediately on the next Android UI event.
      */
-    suspend fun awaitUiEventOrChangeFast(maxWaitMs: Long = 220L): Boolean {
+    suspend fun awaitUiEventOrChangeFast(maxWaitMs: Long = 160L, sinceEventMarker: Long? = null): Boolean {
+        if (sinceEventMarker != null && uiEventCounter.get() != sinceEventMarker) {
+            return true
+        }
         val signal = CompletableDeferred<Unit>()
         uiEventSignal = signal
+        if (sinceEventMarker != null && uiEventCounter.get() != sinceEventMarker) {
+            return true
+        }
         return withTimeoutOrNull(maxWaitMs) {
             signal.await()
             true
@@ -489,7 +516,10 @@ class TapMindAccessibilityService : AccessibilityService() {
         suggestedNextTasks: List<String> = emptyList(),
         alternativeProposalLabel: String? = null,
         onAcceptAlternative: (() -> Unit)? = null,
-        onRefuseAndRetrySame: (() -> Unit)? = null
+        onRefuseAndRetrySame: (() -> Unit)? = null,
+        isFloatingSkydiveMode: Boolean = false,
+        floatingReplyText: String = "",
+        floatingReplySeq: Long = 0L
     ) {
         hudOverlay?.showOrUpdate(
             badge = badge,
@@ -499,7 +529,10 @@ class TapMindAccessibilityService : AccessibilityService() {
             suggestedNextTasks = suggestedNextTasks,
             alternativeProposalLabel = alternativeProposalLabel,
             onAcceptAlternative = onAcceptAlternative,
-            onRefuseAndRetrySame = onRefuseAndRetrySame
+            onRefuseAndRetrySame = onRefuseAndRetrySame,
+            isFloatingSkydiveMode = isFloatingSkydiveMode,
+            floatingReplyText = floatingReplyText,
+            floatingReplySeq = floatingReplySeq
         )
     }
 
@@ -535,13 +568,13 @@ class TapMindAccessibilityService : AccessibilityService() {
             delay(remainingMs)
         }
         val hudDetachedNow = if (hideHudDuringCapture) {
-            hudOverlay?.setTemporarilyHiddenForClick(true) == true
+            OnScreenHudOverlay.setAllTemporarilyHiddenForClick(true)
         } else {
             false
         }
         return try {
             if (hudDetachedNow) {
-                delay(45L)
+                delay(30L)
             }
             val deferred = CompletableDeferred<Bitmap?>()
             runCatching {
@@ -607,7 +640,7 @@ class TapMindAccessibilityService : AccessibilityService() {
             withTimeoutOrNull(1100L) { deferred.await() }
         } finally {
             if (hideHudDuringCapture) {
-                hudOverlay?.setTemporarilyHiddenForClick(false)
+                OnScreenHudOverlay.setAllTemporarilyHiddenForClick(false)
             }
         }
     }
@@ -719,10 +752,10 @@ class TapMindAccessibilityService : AccessibilityService() {
         maxSlices: Int = 12,
         sliceMaxDimPx: Int = 768
     ): Pair<ScreenUiSnapshot, List<Pair<String, Bitmap>>> {
-        val hudDetachedNow = hudOverlay?.setTemporarilyHiddenForClick(true) == true
+        val hudDetachedNow = OnScreenHudOverlay.setAllTemporarilyHiddenForClick(true)
         return try {
             if (hudDetachedNow) {
-                delay(45L)
+                delay(30L)
             }
             val dm = resources.displayMetrics
             val screenHeightPx = dm.heightPixels.coerceAtLeast(800)
@@ -872,7 +905,7 @@ class TapMindAccessibilityService : AccessibilityService() {
 
             fullPageSnap to sliceScreenshots
         } finally {
-            hudOverlay?.setTemporarilyHiddenForClick(false)
+            OnScreenHudOverlay.setAllTemporarilyHiddenForClick(false)
         }
     }
 
@@ -977,7 +1010,7 @@ class TapMindAccessibilityService : AccessibilityService() {
      * until loading finishes AND the UI stabilizes for 2 consecutive frames before AI acts or verifies!
      */
     suspend fun awaitChromeOrAppLoadSettled(
-        maxWaitMs: Long = 6500L,
+        maxWaitMs: Long = 5200L,
         shouldAbort: () -> Boolean = { false }
     ): ScreenUiSnapshot {
         val startTime = System.currentTimeMillis()
@@ -992,18 +1025,20 @@ class TapMindAccessibilityService : AccessibilityService() {
             if (!loading && snap.elements.isNotEmpty()) {
                 if (snap.packageName == previousPkg && kotlin.math.abs(snap.elements.size - previousCount) <= 1) {
                     stableFrames++
+                    // 1 settled non-loading frame after initial confirm is enough for crisp speed
+                    if (stableFrames >= 1) {
+                        break
+                    }
                 } else {
                     stableFrames = 0
-                }
-                if (stableFrames >= 2) {
-                    break
                 }
             } else {
                 stableFrames = 0
             }
             previousCount = snap.elements.size
             previousPkg = snap.packageName
-            awaitUiEventOrChangeFast(240L)
+            val eventMarker = captureUiEventMarker()
+            awaitUiEventOrChangeFast(105L, sinceEventMarker = eventMarker)
             if (shouldAbort()) return snap
             snap = captureScreenSnapshot()
         }
@@ -1393,7 +1428,14 @@ class TapMindAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Step 1: Refresh live node & resolve fresh on-screen hit coordinates
+        // Step 1: Ensure element is comfortably inside viewport if partially clipped, then refresh hit point
+        initialTarget.nodeRef.let { node ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                runCatching {
+                    node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
+                }
+            }
+        }
         val resolvedTarget = resolveFreshTargetNodeAndHitPoint(initialTarget)
         val liveNode = resolvedTarget.first
         val tapX = resolvedTarget.second
@@ -1515,18 +1557,14 @@ class TapMindAccessibilityService : AccessibilityService() {
         y: Float,
         elementLabel: String
     ): Boolean {
-        Log.i(TAG, "MasterClick: Dispatching direct 110ms unobstructed physical finger tap @($x, $y) on $elementLabel")
-        val eventSignal = CompletableDeferred<Unit>()
-        uiEventSignal = eventSignal
-
-        val tapDispatched = dispatchTapGesture(x, y, durationMs = 110L)
+        Log.i(TAG, "MasterClick: Dispatching crisp 52ms unobstructed physical finger tap @($x, $y) on $elementLabel")
+        val marker = captureUiEventMarker()
+        val tapDispatched = dispatchTapGesture(x, y, durationMs = 52L)
         if (!tapDispatched) {
             return false
         }
 
-        withTimeoutOrNull(120L) {
-            eventSignal.await()
-        }
+        awaitUiEventOrChangeFast(maxWaitMs = 65L, sinceEventMarker = marker)
         return true
     }
 
@@ -1595,12 +1633,13 @@ class TapMindAccessibilityService : AccessibilityService() {
         if (targetNode != null && !targetNode.isEditable &&
             !targetNode.className.toString().contains("EditText", ignoreCase = true)
         ) {
+            val containerMarker = captureUiEventMarker()
             if (elementId != null) {
                 clickElementExact(elementId)
             } else {
                 performNodeAndHierarchyActionClick(targetNode)
             }
-            awaitUiEventOrChangeFast(220L)
+            awaitUiEventOrChangeFast(110L, sinceEventMarker = containerMarker)
             captureScreenSnapshot()
             // After clicking the target container, accept ONLY a genuinely focused editable field (never a random unrelated input!)
             targetNode = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
@@ -1622,6 +1661,11 @@ class TapMindAccessibilityService : AccessibilityService() {
         }
 
         runCatching { targetNode.refresh() }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching {
+                targetNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
+            }
+        }
         targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         if (!targetNode.isFocused) {
             targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -1636,11 +1680,18 @@ class TapMindAccessibilityService : AccessibilityService() {
         val setOk = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
 
         if (pressEnter) {
-            delay(50L)
+            delay(25L)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                targetNode.performAction(
+                val imeSubmitted = targetNode.performAction(
                     AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id
                 )
+                if (!imeSubmitted) {
+                    // Fallback: re-fetch active focused input in case setText re-created/focused an inner field
+                    val refocused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    refocused?.performAction(
+                        AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id
+                    )
+                }
             }
         }
         return setOk
@@ -1779,6 +1830,7 @@ class TapMindAccessibilityService : AccessibilityService() {
         }
 
         val beforeFingerprint = latestSnapshotElements.values.take(25).joinToString("|") { "${it.label}@${it.centerY / 16}" }
+        val scrollMarker = captureUiEventMarker()
         val gestureOk = dispatchZeroFlingControlledDrag(
             startX = startX,
             startY = startY,
@@ -1786,7 +1838,7 @@ class TapMindAccessibilityService : AccessibilityService() {
             endY = endY
         )
 
-        awaitUiEventOrChangeFast(120L)
+        awaitUiEventOrChangeFast(85L, sinceEventMarker = scrollMarker)
         val afterSnap = captureScreenSnapshot()
         val afterFingerprint = afterSnap.elements.take(25).joinToString("|") { "${it.label}@${it.centerY / 16}" }
         if (gestureOk && beforeFingerprint != afterFingerprint) {
@@ -1799,16 +1851,17 @@ class TapMindAccessibilityService : AccessibilityService() {
         } else {
             AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
         }
+        val fallbackMarker = captureUiEventMarker()
         val fallbackMoved = scrollableNode?.performAction(actionId) == true
         if (fallbackMoved) {
-            awaitUiEventOrChangeFast(120L)
+            awaitUiEventOrChangeFast(85L, sinceEventMarker = fallbackMarker)
             captureScreenSnapshot()
         }
         return fallbackMoved
     }
 
     /**
-     * Dispatches a slow, smooth drag (440ms) followed seamlessly by a 110ms stationary brake (`continueStroke`)
+     * Dispatches a fast, smooth drag (300ms) followed seamlessly by an 85ms stationary brake (`continueStroke`)
      * at the end coordinate before finger-up so Android's `VelocityTracker` records ~0 velocity (ZERO fling!).
      */
     private suspend fun dispatchZeroFlingControlledDrag(
@@ -1822,26 +1875,26 @@ class TapMindAccessibilityService : AccessibilityService() {
             lineTo(endX, endY)
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            val stroke = GestureDescription.StrokeDescription(dragPath, 0L, 520L)
+            val stroke = GestureDescription.StrokeDescription(dragPath, 0L, 380L)
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
             return dispatchGestureAwait(gesture, hideHudForGesture = true)
         }
 
-        val dragStroke = GestureDescription.StrokeDescription(dragPath, 0L, 440L, true)
+        val dragStroke = GestureDescription.StrokeDescription(dragPath, 0L, 300L, true)
         val dragGesture = GestureDescription.Builder().addStroke(dragStroke).build()
 
         val brakePath = Path().apply {
             moveTo(endX, endY)
             lineTo(endX, endY + 0.5f)
         }
-        val brakeStroke = dragStroke.continueStroke(brakePath, 0L, 110L, false)
+        val brakeStroke = dragStroke.continueStroke(brakePath, 0L, 85L, false)
         val brakeGesture = GestureDescription.Builder().addStroke(brakeStroke).build()
 
         isAiDispatchingGesture = true
         val hudDetachedNow = hudOverlay?.setTemporarilyHiddenForClick(true) == true
         return try {
             if (hudDetachedNow) {
-                delay(60L)
+                delay(32L)
             }
             val dragDeferred = CompletableDeferred<Boolean>()
             val dragDispatched = dispatchGesture(
@@ -1862,7 +1915,7 @@ class TapMindAccessibilityService : AccessibilityService() {
                 return false
             }
 
-            // Seamlessly hold/brake at endX, endY for 110ms before lifting finger -> 0 fling velocity!
+            // Seamlessly hold/brake at endX, endY for 85ms before lifting finger -> 0 fling velocity!
             val brakeDeferred = CompletableDeferred<Boolean>()
             val brakeDispatched = dispatchGesture(
                 brakeGesture,
@@ -1881,7 +1934,7 @@ class TapMindAccessibilityService : AccessibilityService() {
             )
             val brakeCompleted = brakeDispatched && (withTimeoutOrNull(1200L) { brakeDeferred.await() } == true)
             if (brakeCompleted) {
-                delay(80L)
+                delay(35L)
             }
             brakeCompleted
         } finally {
@@ -1897,7 +1950,7 @@ class TapMindAccessibilityService : AccessibilityService() {
      * 1. Android 12–16 PermissionController & Chrome permission dialogs NEVER drop taps via `FLAG_WINDOW_IS_PARTIALLY_OBSCURED`.
      * 2. AI taps near the top of the screen NEVER hit TapMind's own Close (✖) or Pause (⏸) buttons.
      */
-    suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long = 110L): Boolean {
+    suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long = 52L): Boolean {
         val dm = resources.displayMetrics
         val safeX = x.coerceIn(10f, (dm.widthPixels - 10).toFloat())
         val safeY = y.coerceIn(10f, (dm.heightPixels - 10).toFloat())
@@ -1923,7 +1976,7 @@ class TapMindAccessibilityService : AccessibilityService() {
         startY: Float,
         endX: Float,
         endY: Float,
-        durationMs: Long = 380L
+        durationMs: Long = 320L
     ): Boolean {
         val dm = resources.displayMetrics
         val maxW = (dm.widthPixels - 8).coerceAtLeast(16).toFloat()
@@ -1932,7 +1985,7 @@ class TapMindAccessibilityService : AccessibilityService() {
         val sy = startY.coerceIn(8f, maxH)
         val ex = endX.coerceIn(8f, maxW)
         val ey = endY.coerceIn(8f, maxH)
-        val safeDur = durationMs.coerceIn(120L, 2500L)
+        val safeDur = durationMs.coerceIn(100L, 2500L)
         val path = Path().apply {
             moveTo(sx, sy)
             lineTo(ex, ey)
@@ -1987,17 +2040,17 @@ class TapMindAccessibilityService : AccessibilityService() {
     ): Boolean {
         isAiDispatchingGesture = true
         val hudDetachedNow = if (hideHudForGesture) {
-            hudOverlay?.setTemporarilyHiddenForClick(true) == true
+            OnScreenHudOverlay.setAllTemporarilyHiddenForClick(true)
         } else {
             false
         }
         return try {
-            // Allow SurfaceFlinger / InputDispatcher 3-4 display frames to commit full overlay window removal
-            // so security-sensitive dialogs (Chrome & Android PermissionController) receive 100% unobstructed touches!
+            // Allow SurfaceFlinger 2 display frames to commit overlay window removal
+            // so security-sensitive dialogs (Chrome & Android PermissionController) receive 100% unobstructed touches.
             if (hudDetachedNow) {
-                delay(75L)
+                delay(32L)
             } else if (hideHudForGesture) {
-                delay(20L)
+                delay(10L)
             }
 
             val deferred = CompletableDeferred<Boolean>()
@@ -2023,17 +2076,16 @@ class TapMindAccessibilityService : AccessibilityService() {
                 withTimeoutOrNull(2200L) { deferred.await() } ?: false
             }
 
-            // Keep HUD detached briefly after ACTION_UP so Android's InputDispatcher & target dialog OnClickListener
-            // finish processing the click completely unobstructed before the overlay re-attaches.
+            // Brief post-UP guard so InputDispatcher & target dialog OnClickListener commit unobstructed.
             if (hideHudForGesture && completedOk) {
-                delay(105L)
+                delay(38L)
             }
             completedOk
         } finally {
             lastAiGestureEndUptimeMs = android.os.SystemClock.uptimeMillis()
             isAiDispatchingGesture = false
             if (hideHudForGesture) {
-                hudOverlay?.setTemporarilyHiddenForClick(false)
+                OnScreenHudOverlay.setAllTemporarilyHiddenForClick(false)
             }
         }
     }

@@ -157,7 +157,7 @@ class TapMindVoiceController(private val context: Context) {
     }
 
     /**
-     * Plays a crisp synthesized cue tone strictly on the connected Bluetooth device (never phone speaker).
+     * Plays a synthesized cue chime strictly on the connected Bluetooth device (never phone speaker).
      */
     fun playBandToneNonBlocking(tone: BandCueTone, flushQueue: Boolean = false) {
         if (AgentRuntimeState.state.value.isVoiceMuted) return

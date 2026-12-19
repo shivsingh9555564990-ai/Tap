@@ -3,10 +3,9 @@ package com.example.band
 import com.example.ai.AgentActionType
 
 /**
- * Distinguishes Single-Tap (mic + auto-open HUD), Double-Tap (Emergency SOS with live GPS),
- * and Triple-Tap (Offline battery / time / date / band status) from a single Bluetooth button.
- *
- * Pure Kotlin state machine so timing, debounce, and dispatch behavior are 100% JVM unit-testable.
+ * Distinguishes Single-Tap (mic + auto-open minimized round orb/HUD),
+ * Double-Tap (Emergency SOS with live GPS), and Triple-Tap (Offline battery / time / date / status)
+ * from a single physical Bluetooth speaker/band button.
  */
 class BandButtonTapRouter(
     private val tapWindowMs: Long = 480L,
@@ -29,7 +28,6 @@ class BandButtonTapRouter(
     @Synchronized
     fun registerTap(nowMs: Long = System.currentTimeMillis()): Int {
         if (lastAcceptedTapMs > 0L && (nowMs - lastAcceptedTapMs) in 0 until bounceDebounceMs) {
-            // Ignore hardware contact bounce on cheap Bluetooth buttons
             return tapCount
         }
         lastAcceptedTapMs = nowMs
@@ -73,9 +71,9 @@ class BandButtonTapRouter(
 }
 
 /**
- * Dynamically builds crisp Hindi spoken updates from ACTUAL verified tool executions and
- * real screen ground-truth diffs (real installed app label, actual clicked button text,
- * real typed search query, etc.) — ZERO hardcoded app names and ZERO fixed count limits.
+ * Dynamically builds concise Hindi spoken updates from REAL verified tool executions and
+ * real screen diffs (installed app label, real typed search query, real clicked button label).
+ * Zero hardcoded app names and zero fixed step-count limits.
  */
 object DynamicTaskStepVoiceBuilder {
 
@@ -107,8 +105,8 @@ object DynamicTaskStepVoiceBuilder {
     }
 
     /**
-     * Generates a concise dynamic Hindi update for every meaningful verified task action.
-     * Returns null for low-signal actions or exact back-to-back duplicates so playback stays clean.
+     * Generates a short Hindi update for EVERY meaningful verified action using live device/UI facts.
+     * Skips only empty waits, unchanged scrolls, and identical back-to-back repeats.
      */
     fun buildVerifiedStepAnnouncement(
         action: AgentActionType,
@@ -170,7 +168,6 @@ object DynamicTaskStepVoiceBuilder {
             AgentActionType.KEY_PRESS -> if (cleanTarget.isNotBlank()) "$cleanTarget दबाया।" else null
             AgentActionType.SCROLL,
             AgentActionType.SWIPE -> {
-                // Only speak scroll/swipe if it actually navigated into a different app/screen header
                 if (pkgChanged && cleanApp.isNotBlank()) "$cleanApp खुल चुका है।" else null
             }
             AgentActionType.BACK -> {

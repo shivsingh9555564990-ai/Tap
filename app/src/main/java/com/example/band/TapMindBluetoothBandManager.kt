@@ -19,12 +19,18 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.agent.AgentRuntimeState
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CopyOnWriteArrayList
 
 data class PairedBandDevice(
@@ -32,6 +38,15 @@ data class PairedBandDevice(
     val address: String,
     val isConnectedNow: Boolean,
     val isAuthorized: Boolean
+)
+
+data class BandControlOutcome(
+    val success: Boolean,
+    val openedBluetoothSettings: Boolean = false,
+    val deviceName: String = "",
+    val deviceAddress: String = "",
+    val message: String,
+    val state: BluetoothBandState
 )
 
 data class BluetoothBandState(
@@ -206,6 +221,240 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
             .remove(KEY_AUTH_BAND_ADDRESS)
             .apply()
         refreshState()
+    }
+
+    fun openBluetoothSettings(): Boolean {
+        return runCatching {
+            val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appContext.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun readBondedDevicePairs(adapter: BluetoothAdapter): List<Pair<String, String>> {
+        if (!hasBluetoothConnectPermission()) return emptyList()
+        return runCatching {
+            adapter.bondedDevices.orEmpty().mapNotNull { dev ->
+                val addr = dev.address?.trim().orEmpty()
+                if (addr.isBlank()) null
+                else (dev.name?.trim().orEmpty().ifBlank { "Bluetooth Audio" } to addr)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun resolveTargetBondedDevice(
+        adapter: BluetoothAdapter,
+        deviceQuery: String?,
+        preferAuthorizedOrConnected: Boolean
+    ): Pair<String, String>? {
+        val paired = readBondedDevicePairs(adapter)
+        if (paired.isEmpty()) return null
+        val q = deviceQuery?.trim().orEmpty().lowercase()
+        if (q.isNotBlank()) {
+            paired.firstOrNull { (name, addr) ->
+                name.lowercase().contains(q) || addr.lowercase().contains(q)
+            }?.let { return it }
+        }
+        val cur = _state.value
+        if (preferAuthorizedOrConnected) {
+            if (cur.connectedAudioDeviceAddress.isNotBlank()) {
+                paired.firstOrNull { it.second.equals(cur.connectedAudioDeviceAddress, ignoreCase = true) }
+                    ?.let { return it }
+            }
+            if (cur.authorizedBandAddress.isNotBlank()) {
+                paired.firstOrNull { it.second.equals(cur.authorizedBandAddress, ignoreCase = true) }
+                    ?.let { return it }
+            }
+        } else if (cur.authorizedBandAddress.isNotBlank()) {
+            paired.firstOrNull { it.second.equals(cur.authorizedBandAddress, ignoreCase = true) }
+                ?.let { return it }
+        }
+        return paired.firstOrNull()
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun invokeProfileConnectOrDisconnect(
+        adapter: BluetoothAdapter,
+        device: BluetoothDevice,
+        connect: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        val methodName = if (connect) "connect" else "disconnect"
+        var invokedAny = false
+        for (profileType in listOf(BluetoothProfile.HEADSET, BluetoothProfile.A2DP)) {
+            val deferred = CompletableDeferred<Boolean>()
+            val listener = object : BluetoothProfile.ServiceListener {
+                override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                    val result = runCatching {
+                        val method = proxy.javaClass.getMethod(methodName, BluetoothDevice::class.java)
+                        (method.invoke(proxy, device) as? Boolean) ?: true
+                    }.getOrElse { false }
+                    runCatching { adapter.closeProfileProxy(profile, proxy) }
+                    if (!deferred.isCompleted) deferred.complete(result)
+                }
+
+                override fun onServiceDisconnected(profile: Int) {
+                    if (!deferred.isCompleted) deferred.complete(false)
+                }
+            }
+            val requested = runCatching {
+                adapter.getProfileProxy(appContext, listener, profileType)
+            }.getOrDefault(false)
+            if (requested) {
+                val res = withTimeoutOrNull(1_600L) { deferred.await() } ?: false
+                if (res) invokedAny = true
+            }
+        }
+        invokedAny
+    }
+
+    @SuppressLint("MissingPermission")
+    suspend fun connectBandDevice(deviceQuery: String? = null): BandControlOutcome = withContext(Dispatchers.IO) {
+        val cur = refreshState()
+        if (!cur.hasBluetoothPermission) {
+            return@withContext BandControlOutcome(
+                success = false,
+                message = "Bluetooth permission (BLUETOOTH_CONNECT) missing. Please allow Bluetooth permission in Band Hub / App Settings.",
+                state = cur
+            )
+        }
+        val adapter = bluetoothManager?.adapter
+        if (adapter == null || !cur.isBluetoothOn) {
+            val opened = openBluetoothSettings()
+            return@withContext BandControlOutcome(
+                success = false,
+                openedBluetoothSettings = opened,
+                message = "Phone Bluetooth OFF hai. Maine Bluetooth Settings khol di hain — Bluetooth on karke Band connect karein.",
+                state = refreshState()
+            )
+        }
+
+        val targetPair = resolveTargetBondedDevice(adapter, deviceQuery, preferAuthorizedOrConnected = false)
+        if (targetPair == null) {
+            val opened = openBluetoothSettings()
+            return@withContext BandControlOutcome(
+                success = false,
+                openedBluetoothSettings = opened,
+                message = "Koi paired Bluetooth Band/Audio device nahi mila. Bluetooth Settings khol di hain — pehle apna Band pair karein.",
+                state = refreshState()
+            )
+        }
+
+        val (targetName, targetAddr) = targetPair
+        if (cur.isAuthorizedBandConnected &&
+            (cur.connectedAudioDeviceAddress.equals(targetAddr, ignoreCase = true) ||
+                cur.connectedAudioDeviceName.equals(targetName, ignoreCase = true))
+        ) {
+            return@withContext BandControlOutcome(
+                success = true,
+                deviceName = targetName,
+                deviceAddress = targetAddr,
+                message = "$targetName pehle se connected hai.",
+                state = cur
+            )
+        }
+
+        val btDevice = runCatching { adapter.getRemoteDevice(targetAddr) }.getOrNull()
+        if (btDevice != null) {
+            invokeProfileConnectOrDisconnect(adapter, btDevice, connect = true)
+            repeat(5) {
+                delay(400L)
+                val updated = refreshState()
+                if (updated.connectedAudioDeviceName.isNotBlank() &&
+                    (updated.connectedAudioDeviceAddress.equals(targetAddr, ignoreCase = true) ||
+                        updated.connectedAudioDeviceName.contains(targetName, ignoreCase = true))
+                ) {
+                    if (updated.authorizedBandAddress.isBlank()) {
+                        bindAuthorizedBand(targetName, targetAddr)
+                    }
+                    val finalState = refreshState()
+                    return@withContext BandControlOutcome(
+                        success = true,
+                        deviceName = targetName,
+                        deviceAddress = targetAddr,
+                        message = "✅ $targetName real-time me Bluetooth se connect ho gaya hai.",
+                        state = finalState
+                    )
+                }
+            }
+        }
+
+        val latest = refreshState()
+        val opened = openBluetoothSettings()
+        BandControlOutcome(
+            success = false,
+            openedBluetoothSettings = opened,
+            deviceName = targetName,
+            deviceAddress = targetAddr,
+            message = "⚠️ '$targetName' auto-connect nahi ho paya (Band powered off/range se bahar ho sakta hai ya Android OS ne system tap maanga hai). Bluetooth Settings khol di hain — wahan tap karein.",
+            state = latest
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    suspend fun disconnectBandDevice(deviceQuery: String? = null): BandControlOutcome = withContext(Dispatchers.IO) {
+        val cur = refreshState()
+        stopBandScoMic()
+        if (!cur.hasBluetoothPermission) {
+            return@withContext BandControlOutcome(
+                success = false,
+                message = "Bluetooth permission missing — Bluetooth disconnect ke liye BLUETOOTH_CONNECT permission chahiye.",
+                state = cur
+            )
+        }
+        val adapter = bluetoothManager?.adapter
+        if (adapter == null || !cur.isBluetoothOn) {
+            return@withContext BandControlOutcome(
+                success = false,
+                message = "Bluetooth pehle se OFF hai.",
+                state = cur
+            )
+        }
+        val hasConnectedAudio = cur.connectedAudioDeviceName.isNotBlank()
+        if (!hasConnectedAudio) {
+            return@withContext BandControlOutcome(
+                success = true,
+                message = "Koi bhi Bluetooth Band/audio device abhi connected nahi hai.",
+                state = cur
+            )
+        }
+
+        val targetPair = resolveTargetBondedDevice(adapter, deviceQuery, preferAuthorizedOrConnected = true)
+            ?: (cur.connectedAudioDeviceName to cur.connectedAudioDeviceAddress)
+        val (targetName, targetAddr) = targetPair
+        val btDevice = targetAddr.takeIf { it.isNotBlank() }?.let { addr ->
+            runCatching { adapter.getRemoteDevice(addr) }.getOrNull()
+        }
+
+        if (btDevice != null) {
+            invokeProfileConnectOrDisconnect(adapter, btDevice, connect = false)
+            repeat(5) {
+                delay(350L)
+                val updated = refreshState()
+                if (updated.connectedAudioDeviceName.isBlank()) {
+                    return@withContext BandControlOutcome(
+                        success = true,
+                        deviceName = targetName,
+                        deviceAddress = targetAddr,
+                        message = "🔴 $targetName successfully Bluetooth se disconnect ho gaya hai.",
+                        state = updated
+                    )
+                }
+            }
+        }
+
+        val latest = refreshState()
+        val opened = openBluetoothSettings()
+        BandControlOutcome(
+            success = false,
+            openedBluetoothSettings = opened,
+            deviceName = targetName,
+            deviceAddress = targetAddr,
+            message = "⚠️ Android OS ne '$targetName' ka direct auto-disconnect block kiya. Bluetooth Settings khol di hain — wahan Disconnect tap karein.",
+            state = latest
+        )
     }
 
     fun setHardwareLockEnabled(enabled: Boolean) {
