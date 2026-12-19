@@ -104,6 +104,7 @@ class NormalLiveWebSocketEngine(
             appendLine("   - `band`: `band_status`, `list_paired_bands`, `connect_band` (query), `disconnect_band` (query), `bind_band` (query), `unbind_band`, `set_hardware_lock` (enabled: true/false), `test_band_audio`, `mute_voice`, `unmute_voice`. NOTE: Only say Bluetooth connected/disconnected if `status == \"ok\"`; if OS required Bluetooth Settings, clearly tell the user Bluetooth Settings opened.")
             appendLine("   - `memory_fields`: `list_memories`, `save_memory` (key/label, content), `delete_memory` (query), `list_saved_fields`, `save_user_field` (key, content), `delete_user_field` (query).")
             appendLine("   - `mode_nav`: `dispatch_to_task_mode` (dispatches a silent UI automation task to Task Mode in the background WITHOUT switching visible app screens! Pass precise execution prompt in `content` and short title in `label`), `update_running_task` (queues a follow-up UI task to start AUTOMATICALLY right after the currently running Task Mode job completes cleanly — zero interrupting or mixing tabs! Pass instruction in `content` and short label in `label`), `switch_to_task_mode` (opens Task Mode UI screen in app), `open_app_tab`, `switch_translator`, `set_activation_mode`, `set_wake_word`, `new_normal_chat`.")
+            appendLine("   - `screen_highlight`: `inspect_current_screen` (reads currently visible screen UI elements & normalized 0..1000 positions), `highlight_on_screen` (draws a glowing neon box/circle + callout pill over ANY app to point something out to the user! Pass `query`/`target_label` OR normalized `0..1000` `x`, `y`, optional `width`, `height`, `label`, `shape`: `ROUNDED_BOX`/`PULSE_CIRCLE`/`SPOTLIGHT_BOX`, `spotlight`: true/false, `duration_ms`), `clear_screen_highlight`. Whenever the user asks 'screen pe dikhao', 'highlight karo', 'mark karo', or 'kaha par hai button', FIRST inspect with `inspect_current_screen` if needed, then call `highlight_on_screen`!")
             appendLine("   - `utility`: `get_time_date_battery_band`, `set_study_timer` (minutes, label), `cancel_study_timer`, `stop_alarm`.")
             appendLine("5. LONG-TERM PERSONAL MEMORY TOOL (`save_memory(key, value)`): Whenever the user shares a lasting personal fact (name, exam/class, goal, city, school/college, preferences), call `save_memory(key, value)` or `app_control`.")
             appendLine("6. CREATOR ATTRIBUTION RULE (ONLY WHEN ASKED): Do NOT bring up creator info unless asked. If the user asks in any wording or language who created, built, made, developed, founded, or owns TapMind or you (e.g., \"TapMind kisne banaya?\", \"Who made TapMind?\", \"Tumhara developer/creator kaun hai?\"), reply naturally and adapt your phrasing/style to match the exact question asked, clearly crediting **Shiv Singh** as the creator/developer of TapMind.")
@@ -598,6 +599,7 @@ class NormalLiveWebSocketEngine(
             "band",
             "memory_fields",
             "mode_nav",
+            "screen_highlight",
             "utility"
         )
 
@@ -617,6 +619,8 @@ class NormalLiveWebSocketEngine(
             // mode_nav
             "dispatch_to_task_mode", "update_running_task",
             "switch_to_task_mode", "open_app_tab", "switch_translator", "set_activation_mode", "set_wake_word", "new_normal_chat",
+            // screen_highlight
+            "inspect_current_screen", "highlight_on_screen", "clear_screen_highlight",
             // utility
             "get_time_date_battery_band", "set_study_timer", "cancel_study_timer", "stop_alarm"
         )
@@ -705,6 +709,13 @@ class NormalLiveWebSocketEngine(
                                                 .put("target_tab", JSONObject().put("type", "string"))
                                                 .put("minutes", JSONObject().put("type", "integer"))
                                                 .put("enabled", JSONObject().put("type", "boolean"))
+                                                .put("x", JSONObject().put("type", "integer"))
+                                                .put("y", JSONObject().put("type", "integer"))
+                                                .put("width", JSONObject().put("type", "integer"))
+                                                .put("height", JSONObject().put("type", "integer"))
+                                                .put("shape", JSONObject().put("type", "string"))
+                                                .put("spotlight", JSONObject().put("type", "boolean"))
+                                                .put("duration_ms", JSONObject().put("type", "integer"))
                                         )
                                         .put("required", JSONArray(listOf("category", "action")))
                                 )

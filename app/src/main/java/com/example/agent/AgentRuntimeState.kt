@@ -143,7 +143,11 @@ data class AgentLiveState(
     val floatingReplyText: String = "",
     val floatingReplySeq: Long = 0L,
     val floatingStatusSummary: String = "",
-    val isFloatingTtsModeEnabled: Boolean = false
+    val isFloatingTtsModeEnabled: Boolean = false,
+    val isDemoMaxStreamingEnabled: Boolean = false,
+    val isScreenHighlighterEnabled: Boolean = true,
+    val demoMaxLiveFramesSentCount: Int = 0,
+    val activeScreenHighlightLabel: String = ""
 ) {
     val isActiveOrPaused: Boolean
         get() = status == AgentRunStatus.PLANNING ||
@@ -164,6 +168,8 @@ object AgentRuntimeState {
     private const val KEY_TRANSLATOR_MODE = "tapmind_translator_mode"
     private const val KEY_LECTURE_MIC_SOURCE = "tapmind_lecture_mic_source"
     private const val KEY_FLOATING_TTS_MODE = "tapmind_floating_tts_mode_enabled"
+    private const val KEY_DEMO_MAX_STREAMING = "tapmind_demo_max_vision_streaming"
+    private const val KEY_SCREEN_HIGHLIGHTER_ENABLED = "tapmind_screen_highlighter_enabled"
 
     private val vaultJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -360,6 +366,8 @@ object AgentRuntimeState {
                 LectureMicSource.valueOf(prefs.getString(KEY_LECTURE_MIC_SOURCE, LectureMicSource.BAND_MIC.name).orEmpty())
             }.getOrDefault(LectureMicSource.BAND_MIC)
             val savedFloatingTts = prefs.getBoolean(KEY_FLOATING_TTS_MODE, false)
+            val savedDemoMaxStreaming = prefs.getBoolean(KEY_DEMO_MAX_STREAMING, false)
+            val savedScreenHighlighter = prefs.getBoolean(KEY_SCREEN_HIGHLIGHTER_ENABLED, true)
 
             val map = linkedMapOf<String, String>()
             runCatching {
@@ -458,7 +466,9 @@ object AgentRuntimeState {
                 activationMode = savedActivation,
                 translatorMode = savedTranslator,
                 lectureMicSource = savedLectureMic,
-                isFloatingTtsModeEnabled = savedFloatingTts
+                isFloatingTtsModeEnabled = savedFloatingTts,
+                isDemoMaxStreamingEnabled = savedDemoMaxStreaming,
+                isScreenHighlighterEnabled = savedScreenHighlighter
             )
             vaultLoaded = true
         }
@@ -539,6 +549,36 @@ object AgentRuntimeState {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_FLOATING_TTS_MODE, enabled)
+                .apply()
+        }
+    }
+
+    fun setDemoMaxStreamingEnabled(context: Context, enabled: Boolean) {
+        ensureVaultLoaded(context)
+        _state.value = _state.value.copy(
+            isDemoMaxStreamingEnabled = enabled,
+            demoMaxLiveFramesSentCount = if (!enabled) 0 else _state.value.demoMaxLiveFramesSentCount
+        )
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_DEMO_MAX_STREAMING, enabled)
+                .apply()
+        }
+    }
+
+    fun setScreenHighlighterEnabled(context: Context, enabled: Boolean) {
+        ensureVaultLoaded(context)
+        _state.value = _state.value.copy(
+            isScreenHighlighterEnabled = enabled,
+            activeScreenHighlightLabel = if (!enabled) "" else _state.value.activeScreenHighlightLabel
+        )
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_SCREEN_HIGHLIGHTER_ENABLED, enabled)
                 .apply()
         }
     }

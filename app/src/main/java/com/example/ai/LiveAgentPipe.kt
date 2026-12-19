@@ -130,7 +130,10 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
      * DIRECT SETTINGS PANELS (`SYSTEM_SETTINGS` with `text`): `"wifi"`, `"bluetooth"`, `"display"`, `"sound"`, `"battery"`, `"location"`, `"apps"`, `"accessibility"`, `"date"`, `"security"`, `"airplane"`, `"data"`, `"storage"`, `"notifications"`, `"language"`.
      * DEVICE UTILITIES & ALARMS (`DEVICE_UTILITY` with `text`): `"status"`, `"battery"`, `"time"`, `"timer:25:Study Timer"`, `"cancel_timer"`, `"stop_alarm"`, `"sos"`, or `"set_alarm:07:30:Wake up"`.
 
+      * VISUAL SCREEN MARKER & HIGHLIGHTER (`mark_on_screen(elementId, targetLabel, x, y, width, height, shape, label, spotlight, durationMs)`): Draws a touch-pass-through neon glow box, pulse circle, or spotlight cutout around any UI element or screen coordinate to visually show/point things to the user in real time!
+
 2. MANDATORY UPFRONT STEP-BY-STEP PLAN + LIVE GOOGLE SEARCH + LIVE PLAN EDITING (TURN 1 & MID-TASK!):
+   - DEMO MAX LIVE VISION MODE: When `[DEMO_MAX_LIVE_VISION: ACTIVE]` appears, live `#ID`-annotated frames stream automatically to you! Continuously observe every real-time screen change and dynamically form/add/update/prune steps (`addMilestones`, `removeMilestoneIndices`, `updatedMilestones`) immediately as new screens, popups, or targets appear — never execute stale plans blindly.
    - ON TURN 1 (for any multi-step phone task): decide an ordered `milestones` list covering ALL needed concrete numbered steps from start to exact verified finish AND `successCriteria` (the exact visible text/state on screen that proves the user's goal succeeded).
    - LIVE GOOGLE & WEB SEARCH TOOL (`web_search_live(query)`): You have a real-time `web_search_live(query)` function tool connected to Live Google Search & Live Web! Whenever the user requests a task in an unfamiliar app, website, government portal, or complex workflow where you need exact up-to-date UI steps, menu paths, URLs, or real-time facts, call `web_search_live(query)` FIRST, build your exact verified `milestones` from those real web results, and then execute autonomously!
    - Stay 100% LOCKED to the `ORIGINAL_USER_GOAL` and your numbered `CHECKLIST`! Never wander into unrelated menus, apps, or settings.
@@ -236,6 +239,10 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
                     x2 = obj.intArg("x2"),
                     y2 = obj.intArg("y2"),
                     durationMs = obj.intArg("durationMs"),
+                    width = obj.intArg("width"),
+                    height = obj.intArg("height"),
+                    highlightShape = obj.strArg("shape").takeIf { it.isNotBlank() },
+                    spotlight = obj.boolArg("spotlight"),
                     pressEnter = obj.boolArg("pressEnter"),
                     waitSeconds = parsedWaitSecs,
                     waitUntilText = obj.strArg("waitUntilText").takeIf { it.isNotBlank() }
@@ -500,6 +507,73 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
                 )
             }
 
+            "mark_on_screen" -> {
+                val label = args.strArg("label")
+                    .ifBlank { args.strArg("targetLabel") }
+                    .ifBlank { args.strArg("text") }
+                    .ifBlank { "Look here" }
+                val targetLabel = args.strArg("targetLabel").ifBlank { label }
+                val elementId = args.intArg("elementId")
+                val targetViewId = args.strArg("targetViewIdName").takeIf { it.isNotBlank() }
+                val x = args.intArg("x")
+                val y = args.intArg("y")
+                val width = args.intArg("width")
+                val height = args.intArg("height")
+                val shape = args.strArg("shape").ifBlank { "SPOTLIGHT_BOX" }.uppercase()
+                val spotlight = args.nullableBoolArg("spotlight") ?: (shape == "SPOTLIGHT_BOX")
+                val durMs = (args.intArg("durationMs") ?: 4800).coerceIn(500, 15_000)
+                val thought = args.strArg("thought").ifBlank { "Highlight '$label' on screen" }
+                val completedIdx = args.intArg("completedMilestoneIndex")
+                val milestones = parseStringListArg(args, "milestones")
+                val addMilestones = parseStringListArg(args, "addMilestones")
+                val removeIndices = parseIntListArg(args, "removeMilestoneIndices")
+                val planChangeReason = args.strArg("planChangeReason")
+                val sub = ChainedSubAction(
+                    subAgentName = "$batchPrefix-1 (HIGHLIGHT_SCREEN)",
+                    action = AgentActionType.HIGHLIGHT_SCREEN,
+                    elementId = elementId,
+                    targetLabel = targetLabel.takeIf { it.isNotBlank() },
+                    targetViewIdName = targetViewId,
+                    text = label,
+                    x = x,
+                    y = y,
+                    width = width,
+                    height = height,
+                    highlightShape = shape,
+                    spotlight = spotlight,
+                    durationMs = durMs
+                )
+                LiveTurnDecision(
+                    decision = AgentActionDecision(
+                        thought = thought,
+                        action = AgentActionType.HIGHLIGHT_SCREEN,
+                        elementId = elementId,
+                        targetLabel = sub.targetLabel,
+                        targetViewIdName = targetViewId,
+                        text = label,
+                        x = x,
+                        y = y,
+                        width = width,
+                        height = height,
+                        highlightShape = shape,
+                        spotlight = spotlight,
+                        durationMs = durMs,
+                        completedMilestoneIndex = completedIdx,
+                        addMilestones = addMilestones,
+                        removeMilestoneIndices = removeIndices,
+                        planChangeReason = planChangeReason,
+                        chainedActions = listOf(sub),
+                        modelUsed = modelTag
+                    ),
+                    roundTripMs = roundTripMs,
+                    milestones = milestones,
+                    addMilestones = addMilestones,
+                    removeMilestoneIndices = removeIndices,
+                    planChangeReason = planChangeReason,
+                    modelUsed = modelTag
+                )
+            }
+
             else -> {
                 val thought = args.strArg("thought").ifBlank { "$batchPrefix Step $stepNumber" }
                 val spokenHindi = args.strArg("spokenHindi")
@@ -536,6 +610,10 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
                         x2 = first.x2,
                         y2 = first.y2,
                         durationMs = first.durationMs,
+                        width = first.width,
+                        height = first.height,
+                        highlightShape = first.highlightShape,
+                        spotlight = first.spotlight,
                         pressEnter = first.pressEnter,
                         waitSeconds = first.waitSeconds,
                         waitUntilText = first.waitUntilText,

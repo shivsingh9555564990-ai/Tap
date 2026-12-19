@@ -55,6 +55,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
@@ -713,6 +714,9 @@ fun TapMindChatScreen(
                             } else {
                                 viewModel.toggleHeyMindWakeWord()
                             }
+                        },
+                        onToggleDemoMax = {
+                            viewModel.setDemoMaxStreamingEnabled(!liveState.isDemoMaxStreamingEnabled)
                         }
                     )
 
@@ -960,6 +964,10 @@ fun TapMindChatScreen(
             statusMessage = providerStatusMessage,
             isFloatingTtsModeEnabled = liveState.isFloatingTtsModeEnabled,
             onToggleFloatingTtsMode = { enabled -> viewModel.setFloatingTtsModeEnabled(enabled) },
+            isDemoMaxStreamingEnabled = liveState.isDemoMaxStreamingEnabled,
+            onToggleDemoMaxStreaming = { enabled -> viewModel.setDemoMaxStreamingEnabled(enabled) },
+            isScreenHighlighterEnabled = liveState.isScreenHighlighterEnabled,
+            onToggleScreenHighlighter = { enabled -> viewModel.setScreenHighlighterEnabled(enabled) },
             onFetchModels = { draft, targetMode -> viewModel.fetchModelsForDraft(draft, targetMode) },
             onSaveAndRunDirect = { updated -> viewModel.saveProviderConfigAndRunDirect(updated) },
             onReloadPreloadedKey = { viewModel.reloadPreloadedGroqKey() },
@@ -1165,7 +1173,8 @@ private fun TapMindQuickControlDock(
     isPermissionsExpanded: Boolean,
     onTogglePermissionsExpanded: () -> Unit,
     onToggleLiveSession: () -> Unit,
-    onToggleHeyRemind: () -> Unit
+    onToggleHeyRemind: () -> Unit,
+    onToggleDemoMax: () -> Unit = {}
 ) {
     val isLiveConnected = if (isNormalTab) liveState.isNormalLiveWsConnected else liveState.isTaskLiveWsConnected
     val isLiveConnecting = if (isNormalTab) liveState.isNormalLiveWsConnecting else liveState.isTaskLiveWsConnecting
@@ -1283,6 +1292,48 @@ private fun TapMindQuickControlDock(
                     )
                 }
             }
+
+            // 3. 1-Tap Demo Max Live Vision Streaming Pill in Task Mode
+            if (!isNormalTab) {
+                val demoMaxOn = liveState.isDemoMaxStreamingEnabled
+                Surface(
+                    modifier = Modifier
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onToggleDemoMax)
+                        .testTag("demo_max_quick_toggle"),
+                    color = if (demoMaxOn) TapMindWarningAmber.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(
+                        1.dp,
+                        if (demoMaxOn) TapMindWarningAmber.copy(alpha = 0.8f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                    ),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bolt,
+                            contentDescription = stringResource(R.string.demo_max_streaming_title),
+                            tint = if (demoMaxOn) TapMindWarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        val countSuffix = if (demoMaxOn && liveState.demoMaxLiveFramesSentCount > 0) {
+                            " • ${liveState.demoMaxLiveFramesSentCount}f"
+                        } else ""
+                        Text(
+                            text = (if (demoMaxOn) stringResource(R.string.demo_max_quick_badge_on)
+                            else stringResource(R.string.demo_max_quick_badge_off)) + countSuffix,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (demoMaxOn) TapMindWarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
         }
 
         // Ultra-slim status line showing per-mode AI engine state
@@ -1294,7 +1345,7 @@ private fun TapMindQuickControlDock(
                 text = if (isNormalTab) {
                     "⚡ Normal AI Ready (Groq • $activeModelName)"
                 } else {
-                    "⚡ Task Mode Ready (Groq • $activeModelName)"
+                    "⚡ Task Mode Ready (Gemini 4 Live • $activeModelName)"
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = TapMindSuccessGreen,

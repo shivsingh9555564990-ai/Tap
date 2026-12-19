@@ -86,6 +86,10 @@ fun AiProviderSettingsSheet(
     statusMessage: String,
     isFloatingTtsModeEnabled: Boolean = false,
     onToggleFloatingTtsMode: (Boolean) -> Unit = {},
+    isDemoMaxStreamingEnabled: Boolean = false,
+    onToggleDemoMaxStreaming: (Boolean) -> Unit = {},
+    isScreenHighlighterEnabled: Boolean = true,
+    onToggleScreenHighlighter: (Boolean) -> Unit = {},
     onFetchModels: (AiProviderConfig, AiProviderMode) -> Unit,
     onSaveAndRunDirect: (AiProviderConfig) -> Unit,
     onReloadPreloadedKey: () -> String?,
@@ -618,6 +622,116 @@ fun AiProviderSettingsSheet(
                             checkedTrackColor = TapMindCyan
                         ),
                         modifier = Modifier.testTag("floating_tts_mode_switch")
+                    )
+                }
+            }
+
+            // Demo Max Vision Streaming Toggle Card
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = if (isDemoMaxStreamingEnabled) TapMindWarningAmber.copy(alpha = 0.14f)
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border = BorderStroke(
+                    width = 1.2.dp,
+                    color = if (isDemoMaxStreamingEnabled) TapMindWarningAmber.copy(alpha = 0.75f)
+                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggleDemoMaxStreaming(!isDemoMaxStreamingEnabled) }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bolt,
+                        contentDescription = null,
+                        tint = if (isDemoMaxStreamingEnabled) TapMindWarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.demo_max_streaming_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(
+                                if (isDemoMaxStreamingEnabled) R.string.demo_max_streaming_on_desc
+                                else R.string.demo_max_streaming_off_desc
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = isDemoMaxStreamingEnabled,
+                        onCheckedChange = onToggleDemoMaxStreaming,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                            checkedTrackColor = TapMindWarningAmber
+                        ),
+                        modifier = Modifier.testTag("demo_max_streaming_switch")
+                    )
+                }
+            }
+
+            // Screen Marker & Highlighter Toggle Card
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = if (isScreenHighlighterEnabled) TapMindSuccessGreen.copy(alpha = 0.12f)
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border = BorderStroke(
+                    width = 1.2.dp,
+                    color = if (isScreenHighlighterEnabled) TapMindSuccessGreen.copy(alpha = 0.7f)
+                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggleScreenHighlighter(!isScreenHighlighterEnabled) }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Visibility,
+                        contentDescription = null,
+                        tint = if (isScreenHighlighterEnabled) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.screen_highlighter_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(
+                                if (isScreenHighlighterEnabled) R.string.screen_highlighter_on_desc
+                                else R.string.screen_highlighter_off_desc
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = isScreenHighlighterEnabled,
+                        onCheckedChange = onToggleScreenHighlighter,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                            checkedTrackColor = TapMindSuccessGreen
+                        ),
+                        modifier = Modifier.testTag("screen_highlighter_switch")
                     )
                 }
             }

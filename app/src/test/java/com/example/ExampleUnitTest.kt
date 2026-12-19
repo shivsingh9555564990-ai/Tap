@@ -92,15 +92,16 @@ class ExampleUnitTest {
         assertEquals("AQ.test_gemini_key_1", restored?.geminiTaskProfile?.primaryApiKey())
         assertEquals("gemini-4-live", restored?.geminiTaskProfile?.selectedModel)
 
-        // Silent Tool-Only Gemini 4 Live engine declares 12 task tools (no chat_reply!) + parallel skills
+        // Silent Tool-Only Gemini 4 Live engine declares 13 task tools (no chat_reply!) + parallel skills + mark_on_screen
         val geminiTools = com.example.ai.GeminiTaskLiveWebSocketEngine.GEMINI_TASK_TOOL_NAMES
-        assertEquals(12, geminiTools.size)
+        assertEquals(13, geminiTools.size)
         assertFalse(geminiTools.contains("chat_reply"))
         assertTrue(geminiTools.contains("execute_actions"))
         assertTrue(geminiTools.contains("finish_task"))
         assertTrue(geminiTools.contains("check_installed_apps"))
         assertTrue(geminiTools.contains("inspect_screen_vision"))
         assertTrue(geminiTools.contains("web_search_live"))
+        assertTrue(geminiTools.contains("mark_on_screen"))
         assertTrue(com.example.ai.GeminiTaskLiveWebSocketEngine.SILENT_TOOL_ONLY_HEADER.contains("ZERO SPEECH"))
     }
 
@@ -2145,5 +2146,63 @@ class ExampleUnitTest {
         )
         assertTrue(doneLine.contains("गाना चलाओ"))
         assertTrue(doneLine.contains("आप देख सकते हैं"))
+    }
+
+    @Test
+    fun demoMaxStreamingAndScreenHighlightTool_modelsAndProtocolParseCorrectly() {
+        // 2. Runtime state defaults stay safe out of the box
+        val defaults = com.example.agent.AgentLiveState()
+        assertFalse(defaults.isDemoMaxStreamingEnabled)
+        assertTrue(defaults.isScreenHighlighterEnabled)
+        assertEquals(0, defaults.demoMaxLiveFramesSentCount)
+        assertEquals("", defaults.activeScreenHighlightLabel)
+
+        // 3. mark_on_screen Gemini Live tool parses cleanly into HIGHLIGHT_SCREEN turn
+        val markArgs: Map<String, kotlinx.serialization.json.JsonElement> = mapOf(
+            "elementId" to kotlinx.serialization.json.JsonPrimitive(14),
+            "targetLabel" to kotlinx.serialization.json.JsonPrimitive("Subscribe"),
+            "label" to kotlinx.serialization.json.JsonPrimitive("Yahan Subscribe Karein"),
+            "shape" to kotlinx.serialization.json.JsonPrimitive("SPOTLIGHT_BOX"),
+            "spotlight" to kotlinx.serialization.json.JsonPrimitive(true),
+            "x" to kotlinx.serialization.json.JsonPrimitive(520),
+            "y" to kotlinx.serialization.json.JsonPrimitive(340),
+            "width" to kotlinx.serialization.json.JsonPrimitive(260),
+            "height" to kotlinx.serialization.json.JsonPrimitive(90),
+            "durationMs" to kotlinx.serialization.json.JsonPrimitive(6000)
+        )
+        val parsedMark = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "mark_on_screen",
+            args = markArgs,
+            roundTripMs = 120L,
+            stepNumber = 2,
+            modelTag = "Gemini 4 Live",
+            batchPrefix = "TEST"
+        )
+        assertEquals(AgentActionType.HIGHLIGHT_SCREEN, parsedMark.decision.action)
+        assertEquals(14, parsedMark.decision.elementId)
+        assertEquals("Yahan Subscribe Karein", parsedMark.decision.text)
+        assertEquals("SPOTLIGHT_BOX", parsedMark.decision.highlightShape)
+        assertTrue(parsedMark.decision.spotlight)
+        assertEquals(260, parsedMark.decision.width)
+        assertEquals(90, parsedMark.decision.height)
+        assertEquals(6000, parsedMark.decision.durationMs)
+
+        // 4. Normal Live WebSocket declares screen_highlight category & actions
+        assertTrue(com.example.ai.NormalLiveWebSocketEngine.APP_CONTROL_CATEGORIES.contains("screen_highlight"))
+        assertTrue(com.example.ai.NormalLiveWebSocketEngine.APP_CONTROL_ACTIONS.contains("inspect_current_screen"))
+        assertTrue(com.example.ai.NormalLiveWebSocketEngine.APP_CONTROL_ACTIONS.contains("highlight_on_screen"))
+        assertTrue(com.example.ai.NormalLiveWebSocketEngine.APP_CONTROL_ACTIONS.contains("clear_screen_highlight"))
+
+        // 5. Voice builder formats HIGHLIGHT_SCREEN announcements dynamically
+        val voiceHighlight = com.example.band.DynamicTaskStepVoiceBuilder.buildVerifiedStepAnnouncement(
+            action = AgentActionType.HIGHLIGHT_SCREEN,
+            afterAppDisplayLabel = "YouTube",
+            beforePackage = "com.google.android.youtube",
+            afterPackage = "com.google.android.youtube",
+            targetElementLabel = "Subscribe button",
+            typedText = "Yahan Subscribe Karein",
+            isSearchSubmit = false
+        )
+        assertEquals("स्क्रीन पर Subscribe button दिखाया।", voiceHighlight)
     }
 }

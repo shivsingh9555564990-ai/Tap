@@ -250,6 +250,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setDemoMaxStreamingEnabled(enabled: Boolean) {
+        AgentRuntimeState.setDemoMaxStreamingEnabled(getApplication(), enabled)
+        AgentRuntimeState.update {
+            it.copy(
+                lastBandHubFeedback = if (enabled) {
+                    "⚡ Demo Max Vision Streaming ON — अब Task Mode में लाइव स्क्रीन स्ट्रीम + हर स्टेप पर लाइव विज़न चलेगा!"
+                } else {
+                    "⚡ Demo Max Vision Streaming OFF — लाइटवेट टेक्स्ट-फर्स्ट मोड सक्रिय।"
+                }
+            )
+        }
+    }
+
+    fun setScreenHighlighterEnabled(enabled: Boolean) {
+        AgentRuntimeState.setScreenHighlighterEnabled(getApplication(), enabled)
+        if (!enabled) {
+            com.example.agent.TapMindScreenHighlightOverlay.clearAllGlobalHighlights()
+        }
+    }
+
     // Dual-Mode, Auto-Routing & Persistent Normal Live WebSocket Controls
     fun selectAppMode(mode: TapMindAppMode) {
         AgentRuntimeState.setActiveAppMode(getApplication(), mode)

@@ -113,8 +113,28 @@ class GeminiTaskLiveWebSocketEngine(
     override var isConnected: Boolean = false
         private set
 
-    // Vision is strictly ON-DEMAND via `inspect_screen_vision` — ZERO 1 FPS video spam!
-    override val supportsLiveVideoStream: Boolean = false
+    // In Demo Max Vision Streaming mode, continuous annotated JPEG frames stream over WebSocket;
+    // otherwise vision stays strictly ON-DEMAND via `inspect_screen_vision`.
+    override val supportsLiveVideoStream: Boolean
+        get() = com.example.agent.AgentRuntimeState.state.value.isDemoMaxStreamingEnabled
+
+    override suspend fun pushLiveVideoFrame(jpegBytes: ByteArray) {
+        if (!supportsLiveVideoStream || !isConnected || jpegBytes.isEmpty()) return
+        val ws = webSocket ?: return
+        val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+        val payload = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put(
+                "mediaChunks",
+                JSONArray().put(
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", b64)
+                )
+            )
+        )
+        runCatching { ws.send(payload.toString()) }
+    }
 
     private data class IncomingFunctionCall(
         val id: String,
@@ -345,7 +365,10 @@ class GeminiTaskLiveWebSocketEngine(
             if (liveOtpsAndNotifs.isNotBlank()) append("NOTIFS_OTP:\n${liveOtpsAndNotifs.take(3000)}\n")
             if (compactApps.isNotBlank()) append("INSTALLED_APPS:\n$compactApps\n")
             append("CURRENT_SCREEN_UI:\n$compactUi\n")
-            append("SILENT TOOL-ONLY INSTRUCTION: Emit ZERO speech and ZERO text. Inspect CURRENT_SCREEN_UI and call tool(s) NOW (`execute_actions`, `check_installed_apps`, `inspect_screen_vision`, `inspect_app`, `web_search_live`, `request_upfront_inputs`, `place_call`, `send_sms_message`, `device_clipboard`, `wait_and_watch`, `pause_for_user`, or `finish_task`). Leave spokenHindi and summaryHindi EMPTY.")
+            if (supportsLiveVideoStream) {
+                append("DEMO_MAX_LIVE_VISION: ACTIVE — You are receiving continuous live annotated screenshots. Immediately form accurate `milestones` and adjust them anytime via `addMilestones`/`removeMilestoneIndices`, and use `mark_on_screen` whenever you want to visually highlight an item for the user.\n")
+            }
+            append("SILENT TOOL-ONLY INSTRUCTION: Emit ZERO speech and ZERO text. Inspect CURRENT_SCREEN_UI and call tool(s) NOW (`execute_actions`, `mark_on_screen`, `check_installed_apps`, `inspect_screen_vision`, `inspect_app`, `web_search_live`, `request_upfront_inputs`, `place_call`, `send_sms_message`, `device_clipboard`, `wait_and_watch`, `pause_for_user`, or `finish_task`). Leave spokenHindi and summaryHindi EMPTY.")
         }
 
         return@withLock executeTurnLocked(
@@ -385,6 +408,9 @@ class GeminiTaskLiveWebSocketEngine(
                 append("INSTALLED_APPS:\n${installedAppsSummaryIfNeeded.take(MAX_APPS_CHARS)}\n")
             }
             append("LIVE_SCREEN_UI:\n${screenUiCompact.take(MAX_SCREEN_CHARS)}\n")
+            if (supportsLiveVideoStream) {
+                append("DEMO_MAX_LIVE_VISION: ACTIVE — Use the streamed live frames + annotated snapshot to adapt `addMilestones`/`removeMilestoneIndices` immediately as the screen updates, or call `mark_on_screen` to highlight anything for the user.\n")
+            }
             append("SILENT TOOL-ONLY: Verify GROUND_TRUTH_DIFF + LIVE_SCREEN_UI, then emit tool call(s) IMMEDIATELY with ZERO speech and EMPTY spokenHindi/summaryHindi.")
         }
 
@@ -841,6 +867,7 @@ class GeminiTaskLiveWebSocketEngine(
 
         val GEMINI_TASK_TOOL_NAMES: List<String> = listOf(
             "execute_actions",
+            "mark_on_screen",
             "wait_and_watch",
             "request_upfront_inputs",
             "finish_task",
@@ -1131,6 +1158,37 @@ STRICT SILENT TOOL-ONLY EXECUTION LOCK (MANDATORY — NEVER VIOLATE):
                         .put("type", "OBJECT")
                         .put("properties", JSONObject().put("appNameOrPackage", JSONObject().put("type", "STRING")))
                         .put("required", JSONArray().put("appNameOrPackage"))
+                )
+            )
+
+            // 13. mark_on_screen (visual screen highlight & spotlight overlay)
+            arr.put(
+                fnDecl(
+                    name = "mark_on_screen",
+                    description = "Visually highlight, box, or spotlight a UI element or screen area directly over any app to show the user.",
+                    parameters = JSONObject()
+                        .put("type", "OBJECT")
+                        .put(
+                            "properties",
+                            JSONObject()
+                                .put("label", JSONObject().put("type", "STRING"))
+                                .put("elementId", JSONObject().put("type", "INTEGER"))
+                                .put("targetLabel", JSONObject().put("type", "STRING"))
+                                .put("targetViewIdName", JSONObject().put("type", "STRING"))
+                                .put("x", JSONObject().put("type", "INTEGER"))
+                                .put("y", JSONObject().put("type", "INTEGER"))
+                                .put("width", JSONObject().put("type", "INTEGER"))
+                                .put("height", JSONObject().put("type", "INTEGER"))
+                                .put("shape", JSONObject().put("type", "STRING"))
+                                .put("spotlight", JSONObject().put("type", "BOOLEAN"))
+                                .put("durationMs", JSONObject().put("type", "INTEGER"))
+                                .put("thought", JSONObject().put("type", "STRING"))
+                                .put("completedMilestoneIndex", JSONObject().put("type", "INTEGER"))
+                                .put("addMilestones", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+                                .put("removeMilestoneIndices", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "INTEGER")))
+                                .put("planChangeReason", JSONObject().put("type", "STRING"))
+                        )
+                        .put("required", JSONArray().put("label"))
                 )
             )
 

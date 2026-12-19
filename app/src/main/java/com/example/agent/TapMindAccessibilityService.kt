@@ -251,6 +251,7 @@ class TapMindAccessibilityService : AccessibilityService() {
         private set
 
     private var hudOverlay: OnScreenHudOverlay? = null
+    private var highlightOverlay: TapMindScreenHighlightOverlay? = null
 
     @Volatile
     private var lastWakeKeepAliveCheckMs: Long = 0L
@@ -275,6 +276,7 @@ class TapMindAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         hudOverlay = OnScreenHudOverlay(this)
+        highlightOverlay = TapMindScreenHighlightOverlay(this)
         _instance.value = this
         Log.i(TAG, "TapMindAccessibilityService connected and ready")
         maybeEnsureBackgroundWakeWordAlive()
@@ -502,11 +504,41 @@ class TapMindAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         hudOverlay?.hide()
         hudOverlay = null
+        highlightOverlay?.clearHighlights()
+        highlightOverlay = null
         if (_instance.value === this) {
             _instance.value = null
         }
         super.onDestroy()
     }
+
+    fun showScreenHighlights(highlights: List<ScreenHighlightSpec>, durationMs: Long = 5200L) {
+        highlightOverlay?.showHighlights(highlights, durationMs)
+    }
+
+    fun flashTargetHighlight(
+        rect: Rect,
+        label: String = "",
+        accentColor: Int = Color.rgb(0, 245, 212),
+        durationMs: Long = 320L
+    ) {
+        highlightOverlay?.flashActionTarget(
+            rectPx = RectF(rect),
+            label = label,
+            accentColor = accentColor,
+            durationMs = durationMs
+        )
+    }
+
+    fun clearScreenHighlights() {
+        highlightOverlay?.clearHighlights()
+    }
+
+    fun getSnapshotElementBounds(elementId: Int): Rect? {
+        return latestSnapshotElements[elementId]?.bounds?.let { Rect(it) }
+    }
+
+    fun getLastScreenshotTimestampMs(): Long = lastScreenshotSuccessAtMs
 
     fun showTopHudBar(
         badge: String,
@@ -568,7 +600,9 @@ class TapMindAccessibilityService : AccessibilityService() {
             delay(remainingMs)
         }
         val hudDetachedNow = if (hideHudDuringCapture) {
-            OnScreenHudOverlay.setAllTemporarilyHiddenForClick(true)
+            val hudHid = OnScreenHudOverlay.setAllTemporarilyHiddenForClick(true)
+            val hlHid = TapMindScreenHighlightOverlay.setAllTemporarilyHidden(true)
+            hudHid || hlHid
         } else {
             false
         }
@@ -641,6 +675,7 @@ class TapMindAccessibilityService : AccessibilityService() {
         } finally {
             if (hideHudDuringCapture) {
                 OnScreenHudOverlay.setAllTemporarilyHiddenForClick(false)
+                TapMindScreenHighlightOverlay.setAllTemporarilyHidden(false)
             }
         }
     }
@@ -1891,7 +1926,8 @@ class TapMindAccessibilityService : AccessibilityService() {
         val brakeGesture = GestureDescription.Builder().addStroke(brakeStroke).build()
 
         isAiDispatchingGesture = true
-        val hudDetachedNow = hudOverlay?.setTemporarilyHiddenForClick(true) == true
+        val hudDetachedNow = (hudOverlay?.setTemporarilyHiddenForClick(true) == true) or
+            TapMindScreenHighlightOverlay.setAllTemporarilyHidden(true)
         return try {
             if (hudDetachedNow) {
                 delay(32L)
@@ -1941,6 +1977,7 @@ class TapMindAccessibilityService : AccessibilityService() {
             lastAiGestureEndUptimeMs = android.os.SystemClock.uptimeMillis()
             isAiDispatchingGesture = false
             hudOverlay?.setTemporarilyHiddenForClick(false)
+            TapMindScreenHighlightOverlay.setAllTemporarilyHidden(false)
         }
     }
 
@@ -2040,7 +2077,8 @@ class TapMindAccessibilityService : AccessibilityService() {
     ): Boolean {
         isAiDispatchingGesture = true
         val hudDetachedNow = if (hideHudForGesture) {
-            OnScreenHudOverlay.setAllTemporarilyHiddenForClick(true)
+            OnScreenHudOverlay.setAllTemporarilyHiddenForClick(true) or
+                TapMindScreenHighlightOverlay.setAllTemporarilyHidden(true)
         } else {
             false
         }
@@ -2086,6 +2124,7 @@ class TapMindAccessibilityService : AccessibilityService() {
             isAiDispatchingGesture = false
             if (hideHudForGesture) {
                 OnScreenHudOverlay.setAllTemporarilyHiddenForClick(false)
+                TapMindScreenHighlightOverlay.setAllTemporarilyHidden(false)
             }
         }
     }

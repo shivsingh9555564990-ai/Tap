@@ -66,4 +66,31 @@ class ExampleRobolectricTest {
         val parsedSseChoice = com.example.ai.TapMindDirectAiFallback.parseGroqChatResponse(parsedSseJson)
         assertEquals("नमस्ते दोस्त!", parsedSseChoice.text)
     }
+
+    @Test
+    fun `demo max toggles persist and highlight rect scales normalized coords cleanly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.agent.AgentRuntimeState.setDemoMaxStreamingEnabled(context, true)
+        com.example.agent.AgentRuntimeState.setScreenHighlighterEnabled(context, false)
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isDemoMaxStreamingEnabled)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isScreenHighlighterEnabled)
+
+        val rect = com.example.agent.TapMindScreenHighlightOverlay.computeNormalizedRectPx(
+            normX = 500,
+            normY = 500,
+            normWidth = 200,
+            normHeight = 100,
+            screenWidthPx = 1000,
+            screenHeightPx = 2000
+        )
+        assertEquals(400f, rect.left, 0.5f)
+        assertEquals(600f, rect.right, 0.5f)
+        assertEquals(900f, rect.top, 0.5f)
+        assertEquals(1100f, rect.bottom, 0.5f)
+
+        // Reset defaults cleanly
+        com.example.agent.AgentRuntimeState.setDemoMaxStreamingEnabled(context, false)
+        com.example.agent.AgentRuntimeState.setScreenHighlighterEnabled(context, true)
+        com.example.agent.AgentRuntimeState.setLectureMicSource(context, com.example.agent.LectureMicSource.PHONE_MIC)
+    }
 }

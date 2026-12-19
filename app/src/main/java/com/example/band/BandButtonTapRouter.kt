@@ -175,6 +175,7 @@ object DynamicTaskStepVoiceBuilder {
             }
             AgentActionType.HOME -> "होम स्क्रीन पर आ गए।"
             AgentActionType.SYSTEM_SETTINGS -> "सेटिंग खोल दी है।"
+            AgentActionType.HIGHLIGHT_SCREEN -> if (cleanTarget.isNotBlank()) "स्क्रीन पर $cleanTarget दिखाया।" else "स्क्रीन पर हाइलाइट किया।"
             AgentActionType.WAIT,
             AgentActionType.DONE,
             AgentActionType.PAUSE_FOR_USER,

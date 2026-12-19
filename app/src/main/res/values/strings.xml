@@ -27,4 +27,12 @@
     <string name="reload_preloaded_gemini_key">Preload Gemini Key</string>
     <string name="minimize_floating_desc">Minimize to Floating AI Orb</string>
     <string name="floating_orb_input_hint">Ask AI or send task command…</string>
+    <string name="demo_max_streaming_title">Demo Max Vision Streaming ⚡</string>
+    <string name="demo_max_streaming_on_desc">ON: Live continuous screen stream + instant vision every step + live adaptive step formation</string>
+    <string name="demo_max_streaming_off_desc">OFF: Lightweight text-first mode (screenshots on demand to save data &amp; battery)</string>
+    <string name="screen_highlighter_title">Screen Marker &amp; Highlighter 🎯</string>
+    <string name="screen_highlighter_on_desc">ON: Glowing neon boxes, arrows &amp; callout labels mark what AI touches or shows you</string>
+    <string name="screen_highlighter_off_desc">OFF: Visual screen highlight markers disabled</string>
+    <string name="demo_max_quick_badge_on">Demo Max ON</string>
+    <string name="demo_max_quick_badge_off">Demo Max</string>
 </resources>

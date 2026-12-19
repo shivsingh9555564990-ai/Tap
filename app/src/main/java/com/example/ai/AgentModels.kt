@@ -104,6 +104,7 @@ enum class AgentActionType {
     ASK_RISKY_STEP_PERMISSION,
     ASK_USER,
     PAUSE_FOR_USER,
+    HIGHLIGHT_SCREEN,
     DONE
 }
 
@@ -129,6 +130,10 @@ data class ChainedSubAction(
     val x2: Int? = null,
     val y2: Int? = null,
     val durationMs: Int? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val highlightShape: String? = null,
+    val spotlight: Boolean = false,
     val pressEnter: Boolean = true,
     val waitAfterMs: Long = 450L,
     val waitSeconds: Int? = null,
@@ -168,6 +173,10 @@ data class AgentActionDecision(
     val x2: Int? = null,
     val y2: Int? = null,
     val durationMs: Int? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val highlightShape: String? = null,
+    val spotlight: Boolean = false,
     val pressEnter: Boolean = true,
     val waitSeconds: Int? = null,
     val waitUntilText: String? = null,
@@ -220,6 +229,10 @@ data class AgentActionDecision(
             AgentActionType.ASK_RISKY_STEP_PERMISSION -> "PERMISSION? ⚠️"
             AgentActionType.ASK_USER -> "VOICE QUESTION 🎙️"
             AgentActionType.PAUSE_FOR_USER -> "PAUSED BY AI ⏸️"
+            AgentActionType.HIGHLIGHT_SCREEN -> {
+                val lbl = (targetLabel ?: text ?: elementId?.let { "#$it" } ?: "").trim().take(18)
+                if (lbl.isNotBlank()) "MARK SCREEN • $lbl$batchSuffix" else "MARK SCREEN 🎯$batchSuffix"
+            }
             AgentActionType.DONE -> "COMPLETED ✓"
         }
     }

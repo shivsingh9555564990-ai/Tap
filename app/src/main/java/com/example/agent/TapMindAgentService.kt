@@ -9,7 +9,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Build
+import java.io.ByteArrayOutputStream
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
@@ -214,6 +218,10 @@ class TapMindAgentService : Service() {
 
     private val serviceFallbackHudOverlay by lazy {
         OnScreenHudOverlay(applicationContext, useApplicationOverlay = true)
+    }
+
+    private val serviceFallbackHighlightOverlay by lazy {
+        TapMindScreenHighlightOverlay(applicationContext, useApplicationOverlay = true)
     }
 
     private val lectureRecorder by lazy { LectureRecorderManager(applicationContext, bandManager) }
@@ -3180,6 +3188,115 @@ class TapMindAgentService : Service() {
                 okJson("Ringing alarm stopped.")
             }
 
+            // ===== SCREEN INSPECT & LIVE HIGHLIGHTER =====
+            "inspect_current_screen" -> {
+                val a11y = TapMindAccessibilityService.instance.value
+                    ?: return errJson("Accessibility Service OFF hai. Screen inspect aur highlight karne ke liye Accessibility Service ON karein.")
+                val snap = a11y.captureScreenSnapshot()
+                val dm = resources.displayMetrics
+                val sw = dm.widthPixels.coerceAtLeast(1)
+                val sh = dm.heightPixels.coerceAtLeast(1)
+                val itemsArr = org.json.JSONArray()
+                snap.elements
+                    .filter { it.label.isNotBlank() || it.isClickable || it.isEditable }
+                    .take(80)
+                    .forEach { el ->
+                        val nx = ((el.centerX.toFloat() / sw) * 1000f).toInt().coerceIn(0, 1000)
+                        val ny = ((el.centerY.toFloat() / sh) * 1000f).toInt().coerceIn(0, 1000)
+                        val nw = ((el.bounds.width().toFloat() / sw) * 1000f).toInt().coerceIn(10, 1000)
+                        val nh = ((el.bounds.height().toFloat() / sh) * 1000f).toInt().coerceIn(10, 1000)
+                        itemsArr.put(
+                            org.json.JSONObject().apply {
+                                put("id", el.id)
+                                put("label", el.label.take(120))
+                                put("category", el.semanticCategory())
+                                put("x", nx)
+                                put("y", ny)
+                                put("width", nw)
+                                put("height", nh)
+                            }
+                        )
+                    }
+                okJson(
+                    "Live screen scanned (${snap.elements.size} UI elements on ${snap.packageName})."
+                ) {
+                    put("packageName", snap.packageName)
+                    put("isOwnTapMindAppScreen", snap.isOwnTapMindAppScreen)
+                    put("elements", itemsArr)
+                }
+            }
+
+            "highlight_on_screen" -> {
+                val a11y = TapMindAccessibilityService.instance.value
+                val targetQuery = query.ifBlank {
+                    params.optString("name").trim().ifBlank { params.optString("label").trim() }
+                }
+                val displayLabel = params.optString("label").trim().ifBlank { targetQuery.ifBlank { "Yahan Dekhein" } }
+                val shapeStr = params.optString("shape").trim().uppercase()
+                val shape = when (shapeStr) {
+                    "PULSE_CIRCLE", "CIRCLE" -> HighlightShape.PULSE_CIRCLE
+                    "SPOTLIGHT_BOX", "SPOTLIGHT" -> HighlightShape.SPOTLIGHT_BOX
+                    else -> HighlightShape.ROUNDED_BOX
+                }
+                val spotlight = params.optBoolean("spotlight", shape == HighlightShape.SPOTLIGHT_BOX)
+                val durationMs = params.optLong("duration_ms", 5500L).coerceIn(800L, 20_000L)
+                val dm = resources.displayMetrics
+                val sw = dm.widthPixels.coerceAtLeast(1)
+                val sh = dm.heightPixels.coerceAtLeast(1)
+
+                var rectPx: RectF? = null
+                if (a11y != null && targetQuery.isNotBlank()) {
+                    val matched = a11y.findOrScrollToSubAgentTarget(
+                        targetElementId = if (params.has("id")) params.optInt("id", -1).takeIf { it >= 0 } else null,
+                        targetViewIdName = null,
+                        targetLabel = targetQuery,
+                        allowSameScreenIdMatch = true
+                    )
+                    if (matched != null && !matched.bounds.isEmpty) {
+                        rectPx = RectF(matched.bounds)
+                    }
+                }
+                if (rectPx == null && params.has("x") && params.has("y")) {
+                    val nx = params.optInt("x", 500)
+                    val ny = params.optInt("y", 500)
+                    val nw = if (params.has("width")) params.optInt("width") else null
+                    val nh = if (params.has("height")) params.optInt("height") else null
+                    rectPx = TapMindScreenHighlightOverlay.computeNormalizedRectPx(
+                        normX = nx,
+                        normY = ny,
+                        normWidth = nw,
+                        normHeight = nh,
+                        screenWidthPx = sw,
+                        screenHeightPx = sh
+                    )
+                }
+                if (rectPx == null || rectPx.isEmpty) {
+                    return errJson("Highlight target '${targetQuery}' screen par nahi mila. Pehle inspect_current_screen call karein ya x,y coordinates bhejein.")
+                }
+
+                val spec = ScreenHighlightSpec(
+                    rectPx = rectPx,
+                    label = displayLabel,
+                    accentColor = Color.rgb(0, 245, 212),
+                    shape = shape,
+                    dimBackground = spotlight
+                )
+                if (a11y != null) {
+                    a11y.showScreenHighlights(listOf(spec), durationMs = durationMs)
+                } else {
+                    serviceFallbackHighlightOverlay.showHighlights(listOf(spec), durationMs = durationMs)
+                }
+                AgentRuntimeState.update { it.copy(activeScreenHighlightLabel = displayLabel) }
+                okJson("Screen par '$displayLabel' highlight kar diya gaya hai (${durationMs / 1000}s).")
+            }
+
+            "clear_screen_highlight" -> {
+                TapMindScreenHighlightOverlay.clearAllGlobalHighlights()
+                serviceFallbackHighlightOverlay.clearHighlights()
+                AgentRuntimeState.update { it.copy(activeScreenHighlightLabel = "") }
+                okJson("Screen highlight hata diya gaya hai.")
+            }
+
             else -> errJson("Unknown app_control action: $action (category=$category)")
         }
     }
@@ -3391,7 +3508,12 @@ class TapMindAgentService : Service() {
         )
         runCatching {
             TapMindAccessibilityService.instance.value?.closeHudPreservingPermissions(explicitUserClose = true)
+            TapMindScreenHighlightOverlay.clearAllGlobalHighlights()
+            serviceFallbackHighlightOverlay.clearHighlights()
             serviceFallbackHudOverlay.hide(explicitUserClose = true)
+        }
+        AgentRuntimeState.update {
+            it.copy(demoMaxLiveFramesSentCount = 0, activeScreenHighlightLabel = "")
         }
         if (!shouldKeepWakeStandby) {
             runCatching {
@@ -3777,8 +3899,17 @@ class TapMindAgentService : Service() {
 
         var turn1: LiveTurnDecision? = null
         var turn1Err: Throwable? = null
-        // Zero auto-screenshot on Turn 1 — send FULL UI elements text; AI calls `inspect_screen_vision` only when needed!
-        val turn1Screenshot: Bitmap? = null
+        // When Demo Max Live Vision is active, immediately capture an #ID-annotated Turn 1 screenshot;
+        // otherwise keep Turn 1 ultra-lightweight (UI text tree + on-demand `inspect_screen_vision`).
+        val turn1Screenshot: Bitmap? = if (AgentRuntimeState.state.value.isDemoMaxStreamingEnabled) {
+            captureAnnotatedTurnScreenshot(
+                a11y = accessibilityService,
+                snapshot = initialSnap,
+                banner = "DEMO MAX LIVE • TURN 1"
+            )
+        } else {
+            null
+        }
         try {
             for (turn1Attempt in 1..2) {
                 try {
@@ -4097,7 +4228,8 @@ class TapMindAgentService : Service() {
             session.livePipe = null
             return null
         }
-        // Background 1 FPS video streaming removed — Vision is strictly ON-DEMAND via `inspect_screen_vision`!
+        // Start Demo Max change-driven live vision stream when Demo Max mode is toggled ON!
+        startLiveVideoStreamer(session, accessibilityService)
         return session
     }
 
@@ -4126,15 +4258,81 @@ class TapMindAgentService : Service() {
     }
 
     /**
-     * Disabled: 1 FPS background video streaming caused mobile 4G/5G uplink saturation and screenshot
-     * cooldown collisions. Vision is now strictly on-demand via the `inspect_screen_vision` skill.
+     * Demo Max Change-Driven Live Video Streamer:
+     * Streams crisp `#ID`-annotated screen frames via `realtimeInput.mediaChunks` ONLY when
+     * `isDemoMaxStreamingEnabled` is true, outside AI turn round-trips, respecting Android's
+     * hardware `takeScreenshot()` cooldown (~1.15s), and deduplicating static unchanged screens.
      */
     private fun startLiveVideoStreamer(
-        @Suppress("UNUSED_PARAMETER") session: AgentLoopSessionState,
-        @Suppress("UNUSED_PARAMETER") a11y: TapMindAccessibilityService
+        session: AgentLoopSessionState,
+        a11y: TapMindAccessibilityService
     ) {
         session.liveVideoStreamJob?.cancel()
         session.liveVideoStreamJob = null
+        if (!AgentRuntimeState.state.value.isDemoMaxStreamingEnabled ||
+            session.livePipe?.supportsLiveVideoStream != true
+        ) {
+            return
+        }
+        session.liveVideoStreamJob = serviceScope.launch(Dispatchers.IO) {
+            var lastFrameFp = 0L
+            var lastEventMarker = -1L
+            while (isActive &&
+                AgentRuntimeState.state.value.isDemoMaxStreamingEnabled &&
+                session.livePipe?.isConnected == true
+            ) {
+                delay(350L)
+                if (AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING) continue
+                if (session.awaitingAiTurnResponse) continue
+                if (TapMindAccessibilityService.isSyntheticAiTouchWindowActive()) continue
+                val sinceLastShot = System.currentTimeMillis() - a11y.getLastScreenshotTimestampMs()
+                if (sinceLastShot in 0L until 1150L) continue
+
+                val snap = runCatching { a11y.captureScreenSnapshot() }.getOrNull() ?: continue
+                if (snap.isOwnTapMindAppScreen || snap.isSensitiveScreen) continue
+                val marker = a11y.captureUiEventMarker()
+                val rawBmp = a11y.captureScreenBitmap(
+                    maxDimPx = 640,
+                    hideHudDuringCapture = true,
+                    waitForCooldownIfNeeded = false
+                ) ?: continue
+
+                var annotatedBmp: Bitmap? = null
+                try {
+                    val fp = computeBitmapSampleFingerprint(rawBmp)
+                    if (fp == lastFrameFp && marker == lastEventMarker) {
+                        continue
+                    }
+                    lastFrameFp = fp
+                    lastEventMarker = marker
+
+                    annotatedBmp = a11y.createAnnotatedElementsBitmap(
+                        rawScreenshot = rawBmp,
+                        snapshot = snap,
+                        sliceBannerText = "DEMO MAX LIVE STREAM"
+                    ) ?: rawBmp
+
+                    val baos = ByteArrayOutputStream()
+                    annotatedBmp.compress(Bitmap.CompressFormat.JPEG, 52, baos)
+                    val jpegBytes = baos.toByteArray()
+                    if (jpegBytes.isNotEmpty()) {
+                        session.livePipe?.pushLiveVideoFrame(jpegBytes)
+                        AgentRuntimeState.update {
+                            it.copy(demoMaxLiveFramesSentCount = it.demoMaxLiveFramesSentCount + 1)
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    Log.w(TAG, "Demo Max live frame stream warning: ${err.message}")
+                } finally {
+                    if (annotatedBmp != null && annotatedBmp !== rawBmp) {
+                        runCatching { annotatedBmp.recycle() }
+                    }
+                    runCatching { rawBmp.recycle() }
+                }
+            }
+        }
     }
 
     private fun computeBitmapSampleFingerprint(bmp: Bitmap): Long {
@@ -4395,24 +4593,32 @@ class TapMindAgentService : Service() {
 
         val forceVisualNow = session.forceVisualAuditNextTurn
         session.forceVisualAuditNextTurn = false
-        // Strictly ON-DEMAND Vision: only auto-capture if explicitly forced OR screen has 0 readable UI elements;
-        // otherwise send FULL Accessibility UI elements text (AI calls `inspect_screen_vision` whenever it needs eyes)!
-        val attachVisionScreenshot = forceVisualNow || snapshot.elements.isEmpty()
+        val isDemoMaxStreaming = AgentRuntimeState.state.value.isDemoMaxStreamingEnabled
+        // In Demo Max mode, attach crisp #ID-annotated frames on every external step for zero-guess vision;
+        // otherwise keep ON-DEMAND Vision (forced OR 0 UI elements OR AI calls `inspect_screen_vision`).
+        val attachVisionScreenshot = forceVisualNow ||
+            snapshot.elements.isEmpty() ||
+            (isDemoMaxStreaming && !snapshot.isOwnTapMindAppScreen)
         val fullPageSliceScreenshots: List<Pair<String, Bitmap>> = if (attachVisionScreenshot) {
             val rawBmp = liveA11y.captureScreenBitmap(
                 maxDimPx = 720,
                 hideHudDuringCapture = true,
                 waitForCooldownIfNeeded = true
             )
+            val sliceBanner = when {
+                forceVisualNow -> "STATUS & VERIFICATION AUDIT"
+                isDemoMaxStreaming -> "DEMO MAX LIVE • STEP ${session.stepNum}"
+                else -> "LIVE VIEWPORT"
+            }
             val annotated = liveA11y.createAnnotatedElementsBitmap(
                 rawScreenshot = rawBmp,
                 snapshot = snapshot,
-                sliceBannerText = if (forceVisualNow) "STATUS & VERIFICATION AUDIT" else "LIVE VIEWPORT"
+                sliceBannerText = sliceBanner
             ) ?: rawBmp
             if (annotated !== rawBmp) {
                 runCatching { rawBmp?.recycle() }
             }
-            if (annotated != null) listOf("LIVE VIEWPORT" to annotated) else emptyList()
+            if (annotated != null) listOf(sliceBanner to annotated) else emptyList()
         } else {
             emptyList()
         }
@@ -4434,7 +4640,12 @@ class TapMindAgentService : Service() {
         val elapsedMins = ((System.currentTimeMillis() - session.taskStartTimeMs) / 60_000L).coerceAtLeast(0L)
         val elapsedBadgeSuffix = if (elapsedMins > 0) " • ${elapsedMins}m" else ""
         val (curStep, totalSteps) = currentStepProgress(session)
-        val modeLabel = if (forceVisualNow) "Audit" else if (attachVisionScreenshot) "Vision" else "Turbo"
+        val modeLabel = when {
+            forceVisualNow -> "Audit"
+            isDemoMaxStreaming -> "DemoMax⚡"
+            attachVisionScreenshot -> "Vision"
+            else -> "Turbo"
+        }
 
         AgentRuntimeState.update {
             it.copy(
@@ -5582,6 +5793,7 @@ class TapMindAgentService : Service() {
                 decision.action == AgentActionType.DEVICE_UTILITY ||
                 decision.action == AgentActionType.KEY_PRESS ||
                 decision.action == AgentActionType.SWIPE ||
+                decision.action == AgentActionType.HIGHLIGHT_SCREEN ||
                 decision.action == AgentActionType.WAIT -> true
             decision.action == AgentActionType.DIAL_NUMBER ||
                 decision.action == AgentActionType.SEND_SMS ||
@@ -5988,9 +6200,28 @@ class TapMindAgentService : Service() {
             AgentActionType.INSPECT_APP -> "Inspect ${decision.appNameOrPackage ?: "app"}"
             AgentActionType.BACK -> "Back"
             AgentActionType.HOME -> "Home"
+            AgentActionType.HIGHLIGHT_SCREEN -> "Highlight ${label ?: decision.text ?: "screen"}".trim()
             AgentActionType.WAIT -> "Wait ${decision.waitSeconds ?: 1}s"
             else -> decision.action.name.lowercase().replaceFirstChar { it.uppercase() }
         }
+    }
+
+    private suspend fun flashTargetHighlightBeforeAction(
+        a11y: TapMindAccessibilityService,
+        rect: Rect?,
+        label: String
+    ) {
+        val stateNow = AgentRuntimeState.state.value
+        if ((!stateNow.isScreenHighlighterEnabled && !stateNow.isDemoMaxStreamingEnabled) || rect == null || rect.isEmpty) {
+            return
+        }
+        a11y.flashTargetHighlight(
+            rect = rect,
+            label = label.take(36),
+            accentColor = Color.rgb(0, 245, 212),
+            durationMs = 280L
+        )
+        delay(180L)
     }
 
     private suspend fun executeDecisionOnDevice(
@@ -6042,6 +6273,8 @@ class TapMindAgentService : Service() {
             AgentActionType.CLICK -> {
                 val id = decision.elementId
                 if (id != null) {
+                    val bounds = a11y.getSnapshotElementBounds(id)
+                    flashTargetHighlightBeforeAction(a11y, bounds, decision.targetLabel ?: "Tap #$id")
                     val ok = a11y.clickElementExact(id, forcePhysicalTouch = true)
                     if (ok) {
                         "Physical-touch clicked element #$id"
@@ -6058,6 +6291,13 @@ class TapMindAgentService : Service() {
                     }
                 } else if (decision.x != null && decision.y != null) {
                     val (px, py) = resolveScreenTapPixels(decision.x, decision.y)
+                    val tapRect = Rect(
+                        (px - 60f).toInt().coerceAtLeast(0),
+                        (py - 45f).toInt().coerceAtLeast(0),
+                        (px + 60f).toInt(),
+                        (py + 45f).toInt()
+                    )
+                    flashTargetHighlightBeforeAction(a11y, tapRect, decision.targetLabel ?: "Tap")
                     val ok = a11y.dispatchTapGesture(px, py)
                     if (ok) "Tapped @(${px.toInt()}, ${py.toInt()})" else "Failed tap gesture"
                 } else {
@@ -6067,6 +6307,8 @@ class TapMindAgentService : Service() {
             AgentActionType.LONG_CLICK -> {
                 val id = decision.elementId
                 if (id != null) {
+                    val bounds = a11y.getSnapshotElementBounds(id)
+                    flashTargetHighlightBeforeAction(a11y, bounds, decision.targetLabel ?: "Hold #$id")
                     val ok = a11y.longClickElementExact(id)
                     if (ok) "Long-clicked element #$id" else "Failed long-click on #$id"
                 } else {
@@ -6075,6 +6317,8 @@ class TapMindAgentService : Service() {
             }
             AgentActionType.TYPE -> {
                 val query = decision.text.orEmpty()
+                val bounds = decision.elementId?.let { a11y.getSnapshotElementBounds(it) }
+                flashTargetHighlightBeforeAction(a11y, bounds, decision.targetLabel ?: "Type")
                 val ok = a11y.typeTextExact(
                     elementId = decision.elementId,
                     textToType = query,
@@ -6097,6 +6341,13 @@ class TapMindAgentService : Service() {
             }
             AgentActionType.TAP_XY -> {
                 val (px, py) = resolveScreenTapPixels(decision.x, decision.y)
+                val tapRect = Rect(
+                    (px - 60f).toInt().coerceAtLeast(0),
+                    (py - 45f).toInt().coerceAtLeast(0),
+                    (px + 60f).toInt(),
+                    (py + 45f).toInt()
+                )
+                flashTargetHighlightBeforeAction(a11y, tapRect, decision.targetLabel ?: "Tap")
                 val ok = a11y.dispatchTapGesture(px, py)
                 if (ok) "Tapped @(${px.toInt()}, ${py.toInt()})" else "Failed tap @(${px.toInt()}, ${py.toInt()})"
             }
@@ -6235,6 +6486,60 @@ class TapMindAgentService : Service() {
                 } else {
                     a11y.awaitUiEventOrChangeFast(500L)
                     "Waited briefly for UI"
+                }
+            }
+            AgentActionType.HIGHLIGHT_SCREEN -> {
+                val dm = resources.displayMetrics
+                val sw = dm.widthPixels.coerceAtLeast(1)
+                val sh = dm.heightPixels.coerceAtLeast(1)
+                val matchedNode = if (decision.elementId != null || !decision.targetLabel.isNullOrBlank() || !decision.targetViewIdName.isNullOrBlank()) {
+                    a11y.findOrScrollToSubAgentTarget(
+                        targetElementId = decision.elementId,
+                        targetViewIdName = decision.targetViewIdName,
+                        targetLabel = decision.targetLabel,
+                        allowSameScreenIdMatch = true
+                    )
+                } else {
+                    null
+                }
+                val rectPx = when {
+                    matchedNode != null && !matchedNode.bounds.isEmpty -> RectF(matchedNode.bounds)
+                    decision.x != null && decision.y != null -> TapMindScreenHighlightOverlay.computeNormalizedRectPx(
+                        normX = decision.x,
+                        normY = decision.y,
+                        normWidth = decision.width,
+                        normHeight = decision.height,
+                        screenWidthPx = sw,
+                        screenHeightPx = sh
+                    )
+                    else -> null
+                }
+                if (rectPx == null || rectPx.isEmpty) {
+                    "Failed to locate screen highlight target"
+                } else {
+                    val label = (decision.text ?: decision.targetLabel ?: matchedNode?.label ?: "Highlighted").trim().take(48)
+                    val shape = when (decision.highlightShape?.trim()?.uppercase()) {
+                        "PULSE_CIRCLE", "CIRCLE" -> HighlightShape.PULSE_CIRCLE
+                        "SPOTLIGHT_BOX", "SPOTLIGHT" -> HighlightShape.SPOTLIGHT_BOX
+                        else -> HighlightShape.ROUNDED_BOX
+                    }
+                    val dimBg = decision.spotlight || shape == HighlightShape.SPOTLIGHT_BOX
+                    val durationMs = (decision.durationMs ?: 4800).toLong().coerceIn(600L, 20_000L)
+                    a11y.showScreenHighlights(
+                        highlights = listOf(
+                            ScreenHighlightSpec(
+                                rectPx = rectPx,
+                                label = label,
+                                accentColor = Color.rgb(0, 245, 212),
+                                shape = shape,
+                                dimBackground = dimBg
+                            )
+                        ),
+                        durationMs = durationMs
+                    )
+                    AgentRuntimeState.update { it.copy(activeScreenHighlightLabel = label) }
+                    delay(380L)
+                    "Highlighted '$label' on screen (${durationMs / 1000}s)"
                 }
             }
             AgentActionType.ASK_USER,
@@ -7180,6 +7485,8 @@ class TapMindAgentService : Service() {
         lectureRecorder.cancelAndCleanup()
         releaseLongTaskWakeLock()
         TapMindAccessibilityService.instance.value?.hideTopHudBar()
+        TapMindScreenHighlightOverlay.clearAllGlobalHighlights()
+        serviceFallbackHighlightOverlay.clearHighlights()
         serviceFallbackHudOverlay.hide()
         voiceController.shutdown()
         serviceScope.cancel()
