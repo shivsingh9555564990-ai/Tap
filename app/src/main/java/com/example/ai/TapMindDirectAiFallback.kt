@@ -76,13 +76,30 @@ object TapMindDirectAiFallback {
 
     fun isFirebaseReady(@Suppress("UNUSED_PARAMETER") context: Context? = null): Boolean = false
 
-    fun hasUserDirectApiKey(): Boolean =
-        AiProviderConfigStore.current().groqProfile.orderedKeysForFailover().isNotEmpty()
+    fun hasUserDirectApiKey(): Boolean {
+        val current = AiProviderConfigStore.current()
+        return current.mode == AiProviderMode.CUSTOM_BASE_URL ||
+            current.activeProfile().orderedKeysForFailover().isNotEmpty()
+    }
 
     fun shouldPreferDirectUserKey(@Suppress("UNUSED_PARAMETER") context: Context? = null): Boolean = true
 
     fun missingSetupGuidanceHindi(): String =
         "🔑 Groq API Key सेव नहीं है। Settings (⚙️) में अपनी Groq Key (gsk_...) डालें — TapMind तुरंत चलेगा!"
+
+    fun missingGeminiNormalSetupGuidanceHindi(): String =
+        "🔑 Gemini Normal AI Key सेव नहीं है। Settings (⚙️) में Gemini AI चुनकर अपनी Gemini Key (AIza...) डालें — लाइव मॉडल्स तुरंत लोड हो जाएंगे!"
+
+    internal fun buildGeminiModelsListUrl(apiKey: String): String {
+        val encoded = java.net.URLEncoder.encode(apiKey.trim(), "UTF-8")
+        return "${AiProviderConfig.GEMINI_REST_BASE_URL}/models?key=$encoded"
+    }
+
+    internal fun buildGeminiGenerateContentUrl(modelId: String, apiKey: String): String {
+        val cleanModel = modelId.trim().removePrefix("models/")
+        val encoded = java.net.URLEncoder.encode(apiKey.trim(), "UTF-8")
+        return "${AiProviderConfig.GEMINI_REST_BASE_URL}/models/$cleanModel:generateContent?key=$encoded"
+    }
 
     internal fun buildChatCompletionsUrl(baseUrl: String = AiProviderConfig.GROQ_BASE_URL): String {
         val clean = baseUrl.trim().trimEnd('/').ifBlank { AiProviderConfig.GROQ_BASE_URL }
@@ -158,6 +175,42 @@ object TapMindDirectAiFallback {
             .sorted()
     }
 
+    /**
+     * Parses live `GET https://generativelanguage.googleapis.com/v1beta/models` response.
+     * Filters strictly for models that support `generateContent` and strips `models/` prefix.
+     * Zero hardcoded model names!
+     */
+    internal fun parseGeminiModelsResponse(rawJson: String): List<String> {
+        val trimmed = rawJson.trim()
+        if (trimmed.isBlank()) return emptyList()
+        val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: return emptyList()
+        val modelsArr = root.optJSONArray("models") ?: root.optJSONArray("data") ?: return emptyList()
+        val result = mutableListOf<String>()
+        for (i in 0 until modelsArr.length()) {
+            val item = modelsArr.optJSONObject(i) ?: continue
+            val rawName = item.optString("name").ifBlank { item.optString("id") }.trim()
+            val cleanId = rawName.removePrefix("models/").trim()
+            if (cleanId.isBlank()) continue
+            val methodsArr = item.optJSONArray("supportedGenerationMethods")
+            if (methodsArr != null && methodsArr.length() > 0) {
+                var supportsGenerateContent = false
+                for (m in 0 until methodsArr.length()) {
+                    if (methodsArr.optString(m).equals("generateContent", ignoreCase = true)) {
+                        supportsGenerateContent = true
+                        break
+                    }
+                }
+                if (!supportsGenerateContent) continue
+            }
+            val lower = cleanId.lowercase()
+            if (lower.contains("embedding") || lower.contains("aqa") || lower.contains("imagen")) {
+                continue
+            }
+            result.add(cleanId)
+        }
+        return result.distinct().sorted()
+    }
+
     internal fun isModelUnavailableError(httpErr: GroqHttpException): Boolean {
         if (httpErr.statusCode == 404) return true
         val combined = "${httpErr.message} ${httpErr.rawBody}".lowercase()
@@ -217,8 +270,8 @@ object TapMindDirectAiFallback {
     }
 
     /**
-     * Resolves the active model for Normal AI & Floating Orb (either Custom Base URL or Groq API),
-     * fetching live models from `<baseUrl>/models` when needed.
+     * Resolves the active model for Normal AI & Floating Orb (Groq API, Gemini REST API, or Custom Base URL),
+     * fetching live models when needed (zero hardcoded Normal AI models).
      */
     suspend fun resolveActiveNormalEndpointModelOrFetchLive(): String = withContext(Dispatchers.IO) {
         val currentCfg = AiProviderConfigStore.current()
@@ -233,10 +286,11 @@ object TapMindDirectAiFallback {
             return@withContext endpoint.selectedModel
         }
         if (cached.isNotEmpty()) {
-            val chosenCached = if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL) {
-                endpoint.selectedModel.ifBlank { cached.first() }
-            } else {
-                pickDefaultGroqModel(cached, endpoint.selectedModel)
+            val chosenCached = when (endpoint.mode) {
+                AiProviderMode.CUSTOM_BASE_URL,
+                AiProviderMode.GEMINI_API -> endpoint.selectedModel.ifBlank { cached.first() }
+                AiProviderMode.GROQ_API,
+                AiProviderMode.GEMINI_TASK_LIVE -> pickDefaultGroqModel(cached, endpoint.selectedModel)
             }
             AiProviderConfigStore.updateInMemoryOnly(
                 fetchedModels = cached,
@@ -248,22 +302,33 @@ object TapMindDirectAiFallback {
         if (endpoint.mode == AiProviderMode.GROQ_API && endpoint.apiKeys.isEmpty()) {
             throw IllegalStateException(missingSetupGuidanceHindi())
         }
-        val fetched = fetchModelsForEndpoint(
-            baseUrl = endpoint.baseUrl,
-            apiKeys = endpoint.apiKeys,
-            selectedKeyIndex = endpoint.selectedKeyIndex,
-            filterGroqChatOnly = (endpoint.mode == AiProviderMode.GROQ_API)
-        ).getOrElse { err ->
+        if (endpoint.mode == AiProviderMode.GEMINI_API && endpoint.apiKeys.isEmpty()) {
+            throw IllegalStateException(missingGeminiNormalSetupGuidanceHindi())
+        }
+        val fetched = if (endpoint.mode == AiProviderMode.GEMINI_API) {
+            fetchGeminiNormalModels(
+                apiKeys = endpoint.apiKeys,
+                selectedKeyIndex = endpoint.selectedKeyIndex
+            )
+        } else {
+            fetchModelsForEndpoint(
+                baseUrl = endpoint.baseUrl,
+                apiKeys = endpoint.apiKeys,
+                selectedKeyIndex = endpoint.selectedKeyIndex,
+                filterGroqChatOnly = (endpoint.mode == AiProviderMode.GROQ_API)
+            )
+        }.getOrElse { err ->
             throw IllegalStateException(
-                "Live models fetch failed (${endpoint.baseUrl}): ${err.message ?: "Check Base URL or internet"}",
+                "Live models fetch failed (${endpoint.baseUrl}): ${err.message ?: "Check API key or internet"}",
                 err
             )
         }
         val chosenLive = (
-            if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL) {
-                endpoint.selectedModel.ifBlank { fetched.models.firstOrNull().orEmpty() }
-            } else {
-                pickDefaultGroqModel(fetched.models, endpoint.selectedModel)
+            when (endpoint.mode) {
+                AiProviderMode.CUSTOM_BASE_URL,
+                AiProviderMode.GEMINI_API -> endpoint.selectedModel.ifBlank { fetched.models.firstOrNull().orEmpty() }
+                AiProviderMode.GROQ_API,
+                AiProviderMode.GEMINI_TASK_LIVE -> pickDefaultGroqModel(fetched.models, endpoint.selectedModel)
             }
         )
             .takeIf { it.isNotBlank() }
@@ -404,6 +469,63 @@ object TapMindDirectAiFallback {
             }
         }
         Result.failure(lastErr ?: IOException("Failed to fetch models from $modelsUrl"))
+    }
+
+    /**
+     * Fetches live available Gemini `generateContent` models directly from
+     * `GET https://generativelanguage.googleapis.com/v1beta/models?key=<apiKey>` with multi-key failover.
+     */
+    suspend fun fetchGeminiNormalModels(
+        apiKeys: List<String>,
+        selectedKeyIndex: Int = 0
+    ): Result<GroqFetchModelsResult> = withContext(Dispatchers.IO) {
+        val cleaned = apiKeys.map { it.trim() }.filter { it.isNotBlank() && !it.startsWith("gsk_") }
+        if (cleaned.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException(missingGeminiNormalSetupGuidanceHindi()))
+        }
+        val safeIdx = selectedKeyIndex.coerceIn(0, cleaned.lastIndex)
+        val ordered = buildList {
+            add(safeIdx to cleaned[safeIdx])
+            cleaned.forEachIndexed { idx, k -> if (idx != safeIdx) add(idx to k) }
+        }
+        var lastErr: Throwable? = null
+        for ((slotIdx, key) in ordered) {
+            currentCoroutineContext().ensureActive()
+            val t0 = System.currentTimeMillis()
+            val url = buildGeminiModelsListUrl(key)
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+                restHttpClient.newCall(req).execute().use { resp ->
+                    val rawBody = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val errMsg = extractGroqErrorMessage(rawBody)
+                        throw IOException("HTTP ${resp.code}: ${errMsg.ifBlank { rawBody.take(160) }}")
+                    }
+                    val models = parseGeminiModelsResponse(rawBody)
+                    if (models.isEmpty()) {
+                        throw IOException("No generateContent models returned by Gemini API.")
+                    }
+                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                    return@withContext Result.success(
+                        GroqFetchModelsResult(
+                            models = models,
+                            activeKeyIndex = slotIdx,
+                            latencyMs = latency
+                        )
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                lastErr = t
+                Log.w(TAG, "Gemini v1beta/models fetch failed (slot#${slotIdx + 1}): ${t.message}")
+            }
+        }
+        Result.failure(lastErr ?: IOException("Failed to fetch live Gemini models"))
     }
 
     internal fun extractGroqErrorMessage(rawBody: String): String {
@@ -571,9 +693,254 @@ object TapMindDirectAiFallback {
         )
     }
 
+    internal data class ParsedGeminiNormalResponse(
+        val text: String,
+        val functionCalls: List<JSONObject>,
+        val rawModelContent: JSONObject?
+    )
+
+    internal fun executeGeminiNormalGenerateContent(
+        client: OkHttpClient,
+        apiKey: String,
+        modelId: String,
+        requestBodyJson: String
+    ): JSONObject {
+        val url = buildGeminiGenerateContentUrl(modelId = modelId, apiKey = apiKey)
+        val req = Request.Builder()
+            .url(url)
+            .header("Content-Type", "application/json")
+            .post(requestBodyJson.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val rawBody = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val errMsg = extractGroqErrorMessage(rawBody)
+                throw GroqHttpException(
+                    statusCode = resp.code,
+                    rawBody = rawBody,
+                    message = "HTTP ${resp.code}${if (errMsg.isNotBlank()) ": ${errMsg.take(220)}" else ": ${rawBody.take(180)}"}"
+                )
+            }
+            val trimmed = rawBody.trim().trimStart('\uFEFF')
+            if (trimmed.isBlank()) throw IOException("Empty response body from Gemini API")
+            return JSONObject(trimmed)
+        }
+    }
+
+    internal fun parseGeminiNormalResponse(root: JSONObject): ParsedGeminiNormalResponse {
+        val firstCandidate = root.optJSONArray("candidates")?.optJSONObject(0)
+        val contentObj = firstCandidate?.optJSONObject("content")
+        val parts = contentObj?.optJSONArray("parts")
+        val visibleText = StringBuilder()
+        val anyTextFallback = StringBuilder()
+        val calls = mutableListOf<JSONObject>()
+        if (parts != null) {
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                val fnCall = part.optJSONObject("functionCall")
+                if (fnCall != null) {
+                    calls.add(fnCall)
+                }
+                val partText = part.optString("text")
+                if (partText.isNotBlank()) {
+                    anyTextFallback.append(partText)
+                    if (!part.optBoolean("thought", false)) {
+                        visibleText.append(partText)
+                    }
+                }
+            }
+        }
+        val cleanText = stripReasoningThinkTags(
+            visibleText.toString().ifBlank { anyTextFallback.toString() }
+        )
+        return ParsedGeminiNormalResponse(
+            text = cleanText,
+            functionCalls = calls,
+            rawModelContent = contentObj
+        )
+    }
+
+    internal fun convertOpenAiToolsToGeminiTools(openAiTools: JSONArray): JSONArray {
+        val decls = JSONArray()
+        for (i in 0 until openAiTools.length()) {
+            val item = openAiTools.optJSONObject(i) ?: continue
+            val fn = item.optJSONObject("function") ?: continue
+            val name = fn.optString("name").trim()
+            if (name.isBlank()) continue
+            val decl = JSONObject()
+                .put("name", name)
+                .put("description", fn.optString("description"))
+            val params = fn.optJSONObject("parameters")
+            if (params != null) {
+                decl.put("parameters", JSONObject(params.toString()))
+            }
+            decls.put(decl)
+        }
+        return JSONArray().put(JSONObject().put("functionDeclarations", decls))
+    }
+
+    private suspend fun generateTextWithGeminiNormal(
+        systemPrompt: String,
+        userPrompt: String,
+        enableGoogleSearch: Boolean,
+        temperature: Double
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        val geminiKeys = AiProviderConfigStore.current().geminiNormalProfile.orderedKeysForFailover()
+        if (geminiKeys.isEmpty()) {
+            throw IllegalStateException(missingGeminiNormalSetupGuidanceHindi())
+        }
+
+        var modelId = resolveActiveNormalEndpointModelOrFetchLive()
+        var recoveredUnavailableModel = false
+        val geminiTools = if (enableGoogleSearch) {
+            val openAiSearchTool = JSONArray().put(
+                JSONObject()
+                    .put("type", "function")
+                    .put(
+                        "function",
+                        JSONObject()
+                            .put("name", TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH)
+                            .put(
+                                "description",
+                                "Search live Google News & Web for current facts, schedules, scores, news, weather, or prices."
+                            )
+                            .put(
+                                "parameters",
+                                JSONObject()
+                                    .put("type", "object")
+                                    .put(
+                                        "properties",
+                                        JSONObject().put(
+                                            "query",
+                                            JSONObject()
+                                                .put("type", "string")
+                                                .put("description", "Complete English search query")
+                                        )
+                                    )
+                                    .put("required", JSONArray().put("query"))
+                            )
+                    )
+            )
+            convertOpenAiToolsToGeminiTools(openAiSearchTool)
+        } else null
+
+        var lastError: Throwable? = null
+        for (key in geminiKeys) {
+            currentCoroutineContext().ensureActive()
+            try {
+                val contents = JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
+                )
+                var allowTools = geminiTools != null
+                for (round in 0..3) {
+                    val bodyObj = JSONObject().apply {
+                        if (systemPrompt.isNotBlank()) {
+                            put(
+                                "systemInstruction",
+                                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+                            )
+                        }
+                        put("contents", contents)
+                        put("generationConfig", JSONObject().put("temperature", temperature))
+                        if (allowTools && geminiTools != null) {
+                            put("tools", geminiTools)
+                        }
+                    }
+
+                    val respJson = try {
+                        executeGeminiNormalGenerateContent(
+                            client = restHttpClient,
+                            apiKey = key,
+                            modelId = modelId,
+                            requestBodyJson = bodyObj.toString()
+                        )
+                    } catch (httpErr: GroqHttpException) {
+                        if (isModelUnavailableError(httpErr) && !recoveredUnavailableModel) {
+                            val fetched = fetchGeminiNormalModels(listOf(key), 0).getOrNull()
+                            val replacement = fetched?.models?.firstOrNull { !it.equals(modelId, ignoreCase = true) }
+                                ?: fetched?.models?.firstOrNull()
+                            if (!replacement.isNullOrBlank()) {
+                                modelId = replacement
+                                recoveredUnavailableModel = true
+                                AiProviderConfigStore.updateInMemoryOnly(
+                                    fetchedModels = fetched?.models.orEmpty(),
+                                    selectedModel = replacement,
+                                    targetMode = AiProviderMode.GEMINI_API
+                                )
+                                continue
+                            }
+                        }
+                        if (httpErr.statusCode == 400 && allowTools &&
+                            (httpErr.rawBody.contains("tool", ignoreCase = true) ||
+                                httpErr.rawBody.contains("function", ignoreCase = true))
+                        ) {
+                            allowTools = false
+                            continue
+                        }
+                        throw httpErr
+                    }
+
+                    val parsed = parseGeminiNormalResponse(respJson)
+                    if (parsed.functionCalls.isNotEmpty() && round < 2) {
+                        if (parsed.rawModelContent != null) {
+                            contents.put(parsed.rawModelContent)
+                        }
+                        val responseParts = JSONArray()
+                        for (fc in parsed.functionCalls) {
+                            val fnName = fc.optString("name").trim()
+                            val argsObj = fc.optJSONObject("args") ?: JSONObject()
+                            val toolPayloadObj = if (fnName == TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH ||
+                                fnName == "google_search"
+                            ) {
+                                val query = argsObj.optString("query").trim().ifBlank { userPrompt }
+                                val searchRes = withTimeoutOrNull(9_500L) {
+                                    TapMindLiveGoogleSearchEngine.searchLiveGoogle(query)
+                                } ?: LiveGoogleSearchResult(
+                                    query = query,
+                                    summaryText = "Live search timed out quickly; answer clearly or note offline issue.",
+                                    succeeded = false
+                                )
+                                allowTools = false
+                                JSONObject()
+                                    .put("status", if (searchRes.succeeded) "ok" else "error")
+                                    .put("query", query)
+                                    .put("results", searchRes.toToolPayloadText(maxChars = 2400))
+                            } else {
+                                JSONObject().put("status", "unsupported_tool")
+                            }
+                            responseParts.put(
+                                JSONObject().put(
+                                    "functionResponse",
+                                    JSONObject()
+                                        .put("name", fnName)
+                                        .put("response", toolPayloadObj)
+                                )
+                            )
+                        }
+                        contents.put(JSONObject().put("role", "user").put("parts", responseParts))
+                        continue
+                    }
+
+                    if (parsed.text.isNotBlank()) {
+                        return@withContext parsed.text to "Gemini ⚡ ${AiProviderConfig.shortModelDisplayName(modelId)}"
+                    }
+                    throw IOException("Empty response from Gemini ($modelId)")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                lastError = t
+                Log.w(TAG, "Gemini ($modelId) text failed: ${t.message}")
+            }
+        }
+        throw lastError ?: IOException("Gemini ($modelId) request failed")
+    }
+
     /**
-     * Generates a complete non-streaming text response strictly via Groq `/chat/completions`
-     * using the user's selected Groq model (`endpoint.selectedModel`).
+     * Generates a complete non-streaming text response using the active Normal AI provider
+     * (Gemini Normal REST, Custom Base URL, or Groq `/chat/completions`).
      */
     suspend fun generateTextWithUserKey(
         systemPrompt: String,
@@ -581,12 +948,34 @@ object TapMindDirectAiFallback {
         enableGoogleSearch: Boolean = true,
         temperature: Double = 0.35
     ): Pair<String, String> = withContext(Dispatchers.IO) {
-        val groqKeys = AiProviderConfigStore.current().groqProfile.orderedKeysForFailover()
-        if (groqKeys.isEmpty()) {
-            throw IllegalStateException(missingSetupGuidanceHindi())
+        val activeEndpoint = AiProviderConfigStore.resolveEndpoint()
+        if (activeEndpoint.mode == AiProviderMode.GEMINI_API) {
+            return@withContext generateTextWithGeminiNormal(
+                systemPrompt = systemPrompt,
+                userPrompt = userPrompt,
+                enableGoogleSearch = enableGoogleSearch,
+                temperature = temperature
+            )
         }
 
-        var modelId = resolveActiveGroqModelOrFetchLive()
+        val useCustom = activeEndpoint.mode == AiProviderMode.CUSTOM_BASE_URL
+        val requestKeys: List<String> = if (useCustom) {
+            activeEndpoint.apiKeys.ifEmpty { listOf("") }
+        } else {
+            val groqKeys = AiProviderConfigStore.current().groqProfile.orderedKeysForFailover()
+            if (groqKeys.isEmpty()) {
+                throw IllegalStateException(missingSetupGuidanceHindi())
+            }
+            groqKeys
+        }
+        val targetBaseUrl = if (useCustom) activeEndpoint.baseUrl else AiProviderConfig.GROQ_BASE_URL
+        val providerPrefix = if (useCustom) "SuperAvon ⚡" else "Groq ⚡"
+
+        var modelId = if (useCustom) {
+            resolveActiveNormalEndpointModelOrFetchLive()
+        } else {
+            resolveActiveGroqModelOrFetchLive()
+        }
         var recoveredUnavailableModel = false
         val toolsArray = if (enableGoogleSearch) {
             JSONArray().put(
@@ -620,7 +1009,7 @@ object TapMindDirectAiFallback {
         } else null
 
         var lastError: Throwable? = null
-        for (key in groqKeys) {
+        for (key in requestKeys) {
             currentCoroutineContext().ensureActive()
             try {
                 val messages = JSONArray().apply {
@@ -647,10 +1036,11 @@ object TapMindDirectAiFallback {
                         executeGroqChatCompletion(
                             client = restHttpClient,
                             apiKey = key,
-                            requestBodyJson = bodyObj.toString()
+                            requestBodyJson = bodyObj.toString(),
+                            baseUrl = targetBaseUrl
                         )
                     } catch (httpErr: GroqHttpException) {
-                        if (isModelUnavailableError(httpErr) && !recoveredUnavailableModel) {
+                        if (!useCustom && isModelUnavailableError(httpErr) && !recoveredUnavailableModel) {
                             val replacement = recoverLiveModelAfterModelNotFound(key, modelId)
                             if (!replacement.isNullOrBlank()) {
                                 modelId = replacement
@@ -713,9 +1103,9 @@ object TapMindDirectAiFallback {
                     }
 
                     if (parsed.text.isNotBlank()) {
-                        return@withContext parsed.text to "Groq ⚡ ${AiProviderConfig.shortModelDisplayName(modelId)}"
+                        return@withContext parsed.text to "$providerPrefix ${AiProviderConfig.shortModelDisplayName(modelId)}"
                     }
-                    throw IOException("Empty response from Groq ($modelId)")
+                    throw IOException("Empty response from $providerPrefix ($modelId)")
                 }
             } catch (ce: CancellationException) {
                 throw ce

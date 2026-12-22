@@ -74,7 +74,9 @@ import com.example.band.BandButtonTapRouter
 import com.example.band.BandCueTone
 import com.example.band.DynamicTaskStepVoiceBuilder
 import com.example.band.LocalUtilityMatch
+import com.example.band.StrictOfflineVoiceCommand
 import com.example.band.TapMindBluetoothBandManager
+import com.example.band.TapMindMediaButtonReceiver
 import com.example.band.TapMindUtilityEngine
 import com.example.notes.LectureRecorderManager
 import com.example.notes.NotesPdfGenerator
@@ -91,6 +93,7 @@ class TapMindAgentService : Service() {
     private var lectureTickerJob: Job? = null
     private var alwaysOnLiveJob: Job? = null
     private var floatingVoiceCaptureJob: Job? = null
+    private var pushToTalkJob: Job? = null
     @Volatile
     private var isSkydiveContinuousVoiceArmed: Boolean = false
     private var longTaskWakeLock: PowerManager.WakeLock? = null
@@ -99,22 +102,60 @@ class TapMindAgentService : Service() {
     private var pendingBandTapRunnable: Runnable? = null
     private val bandTapRouter by lazy {
         BandButtonTapRouter(
-            tapWindowMs = 480L,
-            bounceDebounceMs = 65L,
-            scheduleFlush = { delayMs, action ->
-                pendingBandTapRunnable?.let { bandTapHandler.removeCallbacks(it) }
-                val r = Runnable { action() }
-                pendingBandTapRunnable = r
-                bandTapHandler.postDelayed(r, delayMs)
-            },
+            tapWindowMs = 0L,
+            bounceDebounceMs = 110L,
+            scheduleFlush = { _, _ -> },
             cancelPendingFlush = {
                 pendingBandTapRunnable?.let { bandTapHandler.removeCallbacks(it) }
                 pendingBandTapRunnable = null
             },
-            onSingleTap = { handleBandSingleTap() },
-            onDoubleTap = { handleBandDoubleTapSos() },
-            onTripleTap = { handleBandTripleTapOfflineStatus() }
+            onSingleTap = { handleBandSingleTap() }
         )
+    }
+    private val bandDisconnectKillListener: () -> Unit = {
+        bandTapHandler.post {
+            pushToTalkJob?.cancel()
+            pushToTalkJob = null
+            voiceController.cancelPushToTalkImmediately()
+            floatingVoiceCaptureJob?.cancel()
+            floatingVoiceCaptureJob = null
+            normalLiveVoiceLoopJob?.cancel()
+            normalLiveVoiceLoopJob = null
+            taskLiveVoiceLoopJob?.cancel()
+            taskLiveVoiceLoopJob = null
+            normalAiJob?.cancel()
+            normalAiJob = null
+            executionJob?.cancel()
+            executionJob = null
+            voiceController.stopSpeaking()
+            GeminiMaleVoiceTtsEngine.getInstance(applicationContext).stopSpeaking()
+            bandMediaSession?.isActive = false
+            AgentRuntimeState.update {
+                it.copy(
+                    isListeningVoice = false,
+                    isNormalAiResponding = false,
+                    isNormalLiveVoiceLoopActive = false,
+                    isTaskLiveVoiceLoopActive = false,
+                    isFloatingSkydiveActive = false,
+                    isFloatingListeningGlow = false,
+                    normalLivePartialTranscript = "",
+                    activeActionBadge = "LOCKED 🔒",
+                    liveStatusLine = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})"
+                )
+            }
+            runCatching {
+                TapMindAccessibilityService.instance.value?.closeHudPreservingPermissions(explicitUserClose = false)
+                TapMindScreenHighlightOverlay.clearAllGlobalHighlights()
+                serviceFallbackHighlightOverlay.clearHighlights()
+                serviceFallbackHudOverlay.hide(explicitUserClose = false)
+            }
+        }
+    }
+    private val bandAuthorizedConnectListener: () -> Unit = {
+        bandTapHandler.post {
+            setupBandMediaSession()
+            claimMediaButtonAudioFocusIfIdle()
+        }
     }
     private val alarmLock = Any()
     private var alarmMediaPlayer: MediaPlayer? = null
@@ -431,9 +472,14 @@ class TapMindAgentService : Service() {
         AiProviderConfigStore.init(applicationContext)
         AgentRuntimeState.ensureVaultLoaded(applicationContext)
         bandManager.startMonitoring()
+        bandManager.registerDisconnectKillSwitch(bandDisconnectKillListener)
+        bandManager.registerAuthorizedConnectListener(bandAuthorizedConnectListener)
         createNotificationChannel()
         registerUserUnlockReceiver()
         setupBandMediaSession()
+        if (bandManager.refreshState().isAppUnlockedForBand) {
+            claimMediaButtonAudioFocusIfIdle()
+        }
         syncActivationModeEngine()
         prewarmTaskSocketAndAppsInBackground(connectSocketOnlyIfTaskMode = true)
     }
@@ -488,12 +534,28 @@ class TapMindAgentService : Service() {
     }
 
     /**
-     * Intercepts M3 Mini Bluetooth Speaker tactile 1-click button presses (Play/Pause/Hook)
-     * so users can trigger voice AI or stop/start class recording straight from their wrist!
+     * Intercepts Mini boost 4 Bluetooth tactile 1-click button presses (Play/Pause/Stop/Hook)
+     * reliably even while the phone screen is locked.
      */
     private fun setupBandMediaSession() {
         runCatching {
+            bandMediaSession?.let { existing ->
+                runCatching {
+                    existing.isActive = false
+                    existing.release()
+                }
+            }
             val session = MediaSession(applicationContext, "TapMindSmartBandButtonSession")
+            val mediaButtonPendingIntent = PendingIntent.getBroadcast(
+                applicationContext,
+                909,
+                Intent(applicationContext, TapMindMediaButtonReceiver::class.java).apply {
+                    action = Intent.ACTION_MEDIA_BUTTON
+                    setPackage(packageName)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            session.setMediaButtonReceiver(mediaButtonPendingIntent)
             session.setCallback(object : MediaSession.Callback() {
                 override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
                     val event = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -507,7 +569,8 @@ class TapMindAgentService : Service() {
                             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
                             KeyEvent.KEYCODE_HEADSETHOOK,
                             KeyEvent.KEYCODE_MEDIA_PLAY,
-                            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                            KeyEvent.KEYCODE_MEDIA_PAUSE,
+                            KeyEvent.KEYCODE_MEDIA_STOP -> {
                                 handleSmartBandPhysicalButtonClick()
                                 return true
                             }
@@ -523,12 +586,17 @@ class TapMindAgentService : Service() {
                 override fun onPause() {
                     handleSmartBandPhysicalButtonClick()
                 }
+
+                override fun onStop() {
+                    handleSmartBandPhysicalButtonClick()
+                }
             })
             val state = PlaybackState.Builder()
                 .setActions(
                     PlaybackState.ACTION_PLAY or
                         PlaybackState.ACTION_PAUSE or
-                        PlaybackState.ACTION_PLAY_PAUSE
+                        PlaybackState.ACTION_PLAY_PAUSE or
+                        PlaybackState.ACTION_STOP
                 )
                 .setState(PlaybackState.STATE_PAUSED, 0L, 1.0f)
                 .build()
@@ -540,7 +608,45 @@ class TapMindAgentService : Service() {
         }
     }
 
+    private fun claimMediaButtonAudioFocusIfIdle() {
+        runCatching {
+            if (!bandManager.refreshState().isAppUnlockedForBand) return
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (audioManager.isMusicActive) return
+            val focusListener = AudioManager.OnAudioFocusChangeListener { }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener(focusListener)
+                    .setAcceptsDelayedFocusGain(false)
+                    .build()
+                audioManager.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.requestAudioFocus(
+                    focusListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN
+                )
+            }
+        }
+    }
+
     private fun handleSmartBandPhysicalButtonClick() {
+        val bandState = bandManager.refreshState()
+        if (!bandState.isAppUnlockedForBand) {
+            AgentRuntimeState.update {
+                it.copy(
+                    activeActionBadge = "UNVERIFIED 🔒",
+                    lastBandAudioBlockedNotice = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})"
+                )
+            }
+            return
+        }
         if (lectureRecorder.isRecording) {
             stopLectureRecordingAndGeneratePdf()
             return
@@ -549,61 +655,177 @@ class TapMindAgentService : Service() {
     }
 
     /**
-     * 1-Tap on Bluetooth speaker/band button:
-     * - Automatically wakes minimized Floating Round Orb / HUD without tapping the screen (when unlocked).
-     * - Also runs seamlessly in the background when the phone is locked (audio stays strictly BT-only).
+     * 0ms Instant Single-Click Push-to-Talk Toggle:
+     * - 1st Click: Opens mic continuously and accumulates speech across pauses until 2nd click.
+     * - 2nd Click: Immediately stops & flushes mic 100% OFF and sends exact 1->SOS, 2->Offline Status, or text->Normal AI.
      */
     private fun handleBandSingleTap() {
+        val bandState = bandManager.refreshState()
+        if (!bandState.isAppUnlockedForBand) {
+            AgentRuntimeState.update {
+                it.copy(
+                    activeActionBadge = "UNVERIFIED 🔒",
+                    lastBandAudioBlockedNotice = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})"
+                )
+            }
+            return
+        }
         clearUserHardKillGate()
         runCatching {
             TapMindAccessibilityService.instance.value?.allowHudAfterUserClose()
             serviceFallbackHudOverlay.allowShowAfterNewUserStart()
         }
+        acquireLongTaskWakeLock()
+
+        if (voiceController.isPushToTalkActive) {
+            stopPushToTalkSessionAndDispatch()
+        } else {
+            startPushToTalkSession()
+        }
+    }
+
+    private fun startPushToTalkSession() {
+        pushToTalkJob?.cancel()
+        floatingVoiceCaptureJob?.cancel()
+        normalAiJob?.cancel()
+        voiceController.stopSpeaking()
+
         val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         val isPhoneUnlocked = km?.isKeyguardLocked != true
         val st = AgentRuntimeState.state.value
+        val showHudNow = isPhoneUnlocked || st.isFloatingSkydiveActive
+        val langTag = if (st.translatorMode == TranslatorDirection.EN_TO_HI) "en-IN" else "hi-IN"
 
-        if (st.isFloatingSkydiveActive) {
-            triggerFloatingOrbTapInService(playBtStartCue = true)
-            return
-        }
-
-        val mode = st.activeAppMode
         promoteToForeground(
-            title = "TapMind Band • 1-Click 🎙️",
-            body = if (mode == TapMindAppMode.NORMAL_MODE) "हाँ, मैं सुन रहा हूँ, बोलिए..." else "बोलिए क्या करना है...",
-            badge = "BAND BTN 🎙️",
+            title = "TapMind • 🎙️ Continuous Mic ON",
+            body = "हाँ, मैं सुन रहा हूँ... बोलते रहें, फिर बटन दबाकर भेजें",
+            badge = "MIC ON 🎙️",
             isPaused = false,
             isRunning = true,
-            showHud = isPhoneUnlocked,
+            showHud = showHudNow,
             includeMicrophone = true
         )
-        if (mode == TapMindAppMode.NORMAL_MODE) {
-            triggerNormalModeVoiceTurn(showHudWhenUnlocked = isPhoneUnlocked)
-        } else {
-            triggerAssistantWakeupPopupAndListen()
+        AgentRuntimeState.update {
+            it.copy(
+                isListeningVoice = true,
+                isFloatingListeningGlow = it.isFloatingSkydiveActive,
+                normalLivePartialTranscript = "",
+                liveStatusLine = "🎙️ सुन रहा हूँ... फिर बटन दबाने पर भेज देगा",
+                activeActionBadge = "MIC ON 🎙️"
+            )
+        }
+        if (st.isFloatingSkydiveActive && showHudNow) {
+            refreshFloatingOrbOverlayState(
+                badgeOverride = "MIC ON 🎙️",
+                statusOverride = "सुन रहा हूँ... फिर बटन दबाकर भेजें",
+                listeningGlowOverride = true
+            )
+        }
+
+        pushToTalkJob = serviceScope.launch {
+            voiceController.playToneAndSpeakAndWait(
+                tone = BandCueTone.MIC_START_CHIME,
+                devanagariText = "हाँ, मैं सुन रहा हूँ, बोलिए।",
+                flushQueue = true
+            )
+            val started = voiceController.startContinuousPushToTalk(
+                languageTag = langTag,
+                onPartialTranscript = { partial ->
+                    AgentRuntimeState.update {
+                        it.copy(
+                            normalLivePartialTranscript = partial,
+                            liveStatusLine = "🎙️ ${partial.takeLast(80)}"
+                        )
+                    }
+                    if (AgentRuntimeState.state.value.isFloatingSkydiveActive && showHudNow) {
+                        refreshFloatingOrbOverlayState(
+                            badgeOverride = "MIC ON 🎙️",
+                            statusOverride = partial.takeLast(44),
+                            listeningGlowOverride = true
+                        )
+                    }
+                }
+            )
+            if (!started) {
+                AgentRuntimeState.update {
+                    it.copy(
+                        isListeningVoice = false,
+                        isFloatingListeningGlow = false,
+                        liveStatusLine = "🎙️ Mic permission या SpeechRecognizer उपलब्ध नहीं है",
+                        activeActionBadge = "MIC ERROR"
+                    )
+                }
+                if (AgentRuntimeState.state.value.isFloatingSkydiveActive) {
+                    refreshFloatingOrbOverlayState(badgeOverride = "IDLE", listeningGlowOverride = false)
+                }
+                restoreWakeWordStandbyIfEnabled(delayMs = 350L)
+            }
         }
     }
 
-    /**
-     * 2-Tap on Bluetooth button -> Emergency SOS with Live GPS + saved contact Send screen.
-     */
-    private fun handleBandDoubleTapSos() {
-        clearUserHardKillGate()
-        serviceScope.launch {
-            voiceController.playBandToneNonBlocking(BandCueTone.SOS_ALERT_CHIME, flushQueue = true)
-            triggerEmergencySosInService(skipLeadingTone = true)
-        }
-    }
+    private fun stopPushToTalkSessionAndDispatch() {
+        pushToTalkJob?.cancel()
+        pushToTalkJob = serviceScope.launch {
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val isPhoneUnlocked = km?.isKeyguardLocked != true
+            val spokenRaw = voiceController.stopAndFlushPushToTalk()
+            val clean = spokenRaw.trim()
+            val isFloatingNow = AgentRuntimeState.state.value.isFloatingSkydiveActive
+            AgentRuntimeState.update {
+                it.copy(
+                    isListeningVoice = false,
+                    isFloatingListeningGlow = false,
+                    normalLivePartialTranscript = ""
+                )
+            }
+            if (isFloatingNow && isPhoneUnlocked) {
+                refreshFloatingOrbOverlayState(listeningGlowOverride = false)
+            }
 
-    /**
-     * 3-Tap on Bluetooth button -> Offline phone battery %, charging, time, date, & BT status.
-     */
-    private fun handleBandTripleTapOfflineStatus() {
-        clearUserHardKillGate()
-        serviceScope.launch {
-            voiceController.playBandToneNonBlocking(BandCueTone.STATUS_INFO_CHIME, flushQueue = true)
-            runOfflineUtilitySummaryInService(skipLeadingTone = true)
+            if (clean.isBlank()) {
+                AgentRuntimeState.update {
+                    it.copy(
+                        liveStatusLine = "🎙️ कोई आवाज़ नहीं मिली — दोबारा बटन दबाकर बोलें",
+                        activeActionBadge = "IDLE"
+                    )
+                }
+                restoreWakeWordStandbyIfEnabled(delayMs = 350L)
+                return@launch
+            }
+
+            when (BandButtonTapRouter.classifyStrictOfflineVoiceCommand(clean)) {
+                StrictOfflineVoiceCommand.OFFLINE_SOS -> {
+                    voiceController.playBandToneNonBlocking(BandCueTone.SOS_ALERT_CHIME, flushQueue = true)
+                    triggerEmergencySosInService(skipLeadingTone = true)
+                    return@launch
+                }
+                StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
+                    voiceController.playBandToneNonBlocking(BandCueTone.STATUS_INFO_CHIME, flushQueue = true)
+                    runOfflineUtilitySummaryInService(skipLeadingTone = true)
+                    return@launch
+                }
+                StrictOfflineVoiceCommand.NONE -> Unit
+            }
+
+            if (!TapMindVoiceController.isValidVoiceUtterance(clean)) {
+                AgentRuntimeState.update {
+                    it.copy(
+                        liveStatusLine = "🎙️ स्पष्ट आवाज़ नहीं मिली — दोबारा बोलें",
+                        activeActionBadge = "IDLE"
+                    )
+                }
+                restoreWakeWordStandbyIfEnabled(delayMs = 350L)
+                return@launch
+            }
+
+            // Always enter Normal Mode AI by default; Normal AI auto-dispatches tasks to Task Mode when needed.
+            AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.NORMAL_MODE)
+            if (isFloatingNow) {
+                handleFloatingSkydiveUserTurn(clean, fromVoice = true)
+            } else {
+                chatRepository.addNormalUserMessage("🎙️ $clean")
+                handleNormalModeMessage(clean, fromVoice = true, showHudOverlay = isPhoneUnlocked)
+            }
         }
     }
 
@@ -637,62 +859,60 @@ class TapMindAgentService : Service() {
         }
         isHardKilledByUser = false
         promoteToForeground(
-            title = "TapMind • 🎙️ \"Hey Remind\" Ready",
-            body = "बंद ऐप में भी \"Hey Remind\" बोलें — सीधे Top HUD Bar + Mic खुलेगा",
-            badge = "HEY REMIND 🎙️",
+            title = "TapMind • 🎙️ \"Hey Mind\" Ready",
+            body = "बंद ऐप में भी \"Hey Mind\" बोलें — सीधे माइक खुलेगा",
+            badge = "HEY MIND 🎙️",
             isPaused = false,
             isRunning = AgentRuntimeState.state.value.isActiveOrPaused,
             showHud = false,
             includeMicrophone = true
         )
         voiceController.startHeyMindWakeWordListening { inlineCommand ->
+            if (!bandManager.refreshState().isAppUnlockedForBand) {
+                return@startHeyMindWakeWordListening
+            }
             clearUserHardKillGate()
             val live = AgentRuntimeState.state.value
+            val cleanInline = inlineCommand.trim()
+            val strictCmd = BandButtonTapRouter.classifyStrictOfflineVoiceCommand(cleanInline)
+            if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_SOS) {
+                triggerEmergencySosInService()
+                return@startHeyMindWakeWordListening
+            }
+            if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_STATUS) {
+                runOfflineUtilitySummaryInService()
+                return@startHeyMindWakeWordListening
+            }
             if (live.isFloatingSkydiveActive) {
                 isSkydiveContinuousVoiceArmed = true
                 // Floating Skydive Dual-Brain mode: NEVER cancel running executionJob!
-                if (inlineCommand.isNotBlank() && TapMindVoiceController.isValidVoiceUtterance(inlineCommand)) {
-                    handleFloatingSkydiveUserTurn(inlineCommand, fromVoice = true)
+                if (cleanInline.isNotBlank() && TapMindVoiceController.isValidVoiceUtterance(cleanInline)) {
+                    handleFloatingSkydiveUserTurn(cleanInline, fromVoice = true)
                 } else {
                     captureFloatingVoiceCommandAndRoute()
                 }
                 return@startHeyMindWakeWordListening
             }
 
-            val currentMode = live.activeAppMode
-            // ALWAYS wake straight into the Top HUD Bar + Mic over the current screen — NEVER launch MainActivity Home Screen!
-            if (inlineCommand.isNotBlank()) {
+            if (cleanInline.isNotBlank() && TapMindVoiceController.isValidVoiceUtterance(cleanInline)) {
+                val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                val isPhoneUnlocked = km?.isKeyguardLocked != true
                 promoteToForeground(
-                    title = "TapMind • Hey Remind ⚡",
-                    body = inlineCommand,
-                    badge = "HEY REMIND ⚡",
+                    title = "TapMind • Hey Mind ⚡",
+                    body = cleanInline,
+                    badge = "HEY MIND ⚡",
                     isPaused = false,
                     isRunning = true,
-                    showHud = true,
+                    showHud = isPhoneUnlocked,
                     includeMicrophone = true
                 )
-                if (currentMode == TapMindAppMode.NORMAL_MODE) {
-                    serviceScope.launch {
-                        chatRepository.addNormalUserMessage("🎙️ Hey Remind: $inlineCommand")
-                    }
-                    handleNormalModeMessage(inlineCommand, fromVoice = true, showHudOverlay = true)
-                } else {
-                    serviceScope.launch {
-                        chatRepository.addUserMessage("🎙️ Hey Remind: $inlineCommand")
-                    }
-                    launchAgentTask(inlineCommand, fromNotification = false)
+                AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.NORMAL_MODE)
+                serviceScope.launch {
+                    chatRepository.addNormalUserMessage("🎙️ Hey Mind: $cleanInline")
                 }
+                handleNormalModeMessage(cleanInline, fromVoice = true, showHudOverlay = isPhoneUnlocked)
             } else {
-                promoteToForeground(
-                    title = "TapMind • \"Hey Remind\" Awake 🎙️",
-                    body = "जी बोलिए, मैं सुन रहा हूँ...",
-                    badge = "LISTENING 🎙️",
-                    isPaused = false,
-                    isRunning = true,
-                    showHud = true,
-                    includeMicrophone = true
-                )
-                triggerAssistantWakeupPopupAndListen()
+                startPushToTalkSession()
             }
         }
     }
@@ -778,6 +998,7 @@ class TapMindAgentService : Service() {
         val action = intent?.action
         when (action) {
             ACTION_START_TASK -> {
+                if (!bandManager.refreshState().isAppUnlockedForBand) return START_STICKY
                 val command = intent.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
                 val fromNotification = intent.getBooleanExtra(EXTRA_FROM_NOTIFICATION, false)
                 if (command.isNotBlank()) {
@@ -794,6 +1015,7 @@ class TapMindAgentService : Service() {
                 }
             }
             ACTION_ASSISTANT_WAKEUP -> {
+                if (!bandManager.refreshState().isAppUnlockedForBand) return START_STICKY
                 clearUserHardKillGate()
                 promoteToForeground(
                     title = "TapMind Assistant Awake 🎙️",
@@ -807,6 +1029,7 @@ class TapMindAgentService : Service() {
                 triggerAssistantWakeupPopupAndListen()
             }
             ACTION_VOICE_LISTEN -> {
+                if (!bandManager.refreshState().isAppUnlockedForBand) return START_STICKY
                 clearUserHardKillGate()
                 promoteToForeground(
                     title = "TapMind • 🎙️ सुन रहा हूँ",
@@ -822,10 +1045,12 @@ class TapMindAgentService : Service() {
             ACTION_TOGGLE_WAKE_WORD -> {
                 val nowEnabled = AgentRuntimeState.toggleHeyMindWakeWord(applicationContext)
                 if (nowEnabled) {
-                    if (PermissionUtils.isMicrophonePermissionGranted(applicationContext)) {
+                    if (PermissionUtils.isMicrophonePermissionGranted(applicationContext) &&
+                        bandManager.refreshState().isAppUnlockedForBand
+                    ) {
                         AgentRuntimeState.setActivationMode(applicationContext, BandActivationMode.WAKE_WORD)
                         startHeyMindHotwordEngine()
-                        voiceController.speakDevanagariNonBlocking("हे रिमाइंड वेकअप वर्ड चालू हो गया है।")
+                        voiceController.speakDevanagariNonBlocking("हे माइंड वेकअप वर्ड चालू हो गया है।")
                     } else {
                         AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
                     }
@@ -907,6 +1132,7 @@ class TapMindAgentService : Service() {
                 executeEmergencyHardKill()
             }
             ACTION_START_NORMAL -> {
+                if (!bandManager.refreshState().isAppUnlockedForBand) return START_STICKY
                 val prompt = intent.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
                 if (prompt.isNotBlank()) {
                     clearUserHardKillGate()
@@ -925,19 +1151,17 @@ class TapMindAgentService : Service() {
                 val prompt = intent.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
                 val fromVoice = intent.getBooleanExtra(EXTRA_FROM_VOICE, false)
                 if (prompt.isNotBlank()) {
+                    if (!bandManager.refreshState().isAppUnlockedForBand) return START_STICKY
                     clearUserHardKillGate()
-                    if (AgentRuntimeState.state.value.activeAppMode == TapMindAppMode.NORMAL_MODE) {
-                        serviceScope.launch {
-                            chatRepository.addNormalUserMessage(if (fromVoice) "🎙️ $prompt" else prompt)
-                        }
-                        handleNormalModeMessage(prompt, fromVoice = fromVoice)
-                    } else {
-                        serviceScope.launch {
-                            chatRepository.addUserMessage(if (fromVoice) "🎙️ $prompt" else prompt)
-                        }
-                        launchAgentTask(prompt, fromNotification = false)
+                    AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.NORMAL_MODE)
+                    serviceScope.launch {
+                        chatRepository.addNormalUserMessage(if (fromVoice) "🎙️ $prompt" else prompt)
                     }
+                    handleNormalModeMessage(prompt, fromVoice = fromVoice)
                 }
+            }
+            ACTION_MEDIA_BUTTON_CLICK -> {
+                handleSmartBandPhysicalButtonClick()
             }
             ACTION_CONNECT_NORMAL_LIVE_WS -> {
                 val startVoice = intent.getBooleanExtra(EXTRA_START_VOICE_LOOP, true)
@@ -947,6 +1171,7 @@ class TapMindAgentService : Service() {
                 disconnectNormalLiveWsSession()
             }
             ACTION_CONNECT_TASK_LIVE_WS -> {
+                if (!bandManager.refreshState().isAppUnlockedForBand) return START_STICKY
                 val startVoice = intent.getBooleanExtra(EXTRA_START_VOICE_LOOP, true)
                 connectTaskLiveWsSession(startVoiceLoop = startVoice)
             }
@@ -1024,12 +1249,15 @@ class TapMindAgentService : Service() {
                 prewarmTaskSocketAndAppsInBackground(connectSocketOnlyIfTaskMode = false)
             }
             ACTION_ENTER_FLOATING_SKYDIVE -> {
+                if (!bandManager.refreshState().isAppUnlockedForBand) return START_STICKY
                 enterFloatingSkydiveSession()
             }
             ACTION_FLOATING_ORB_TAP -> {
+                if (!bandManager.refreshState().isAppUnlockedForBand) return START_STICKY
                 triggerFloatingOrbTapInService()
             }
             ACTION_FLOATING_TEXT_COMMAND -> {
+                if (!bandManager.refreshState().isAppUnlockedForBand) return START_STICKY
                 val cmd = intent.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
                 if (cmd.isNotBlank()) {
                     clearUserHardKillGate()
@@ -1082,16 +1310,24 @@ class TapMindAgentService : Service() {
         val bandState = bandManager.refreshState()
         if (!bandState.isAppUnlockedForBand) {
             serviceScope.launch {
-                val lockMsg = "🔒 Smart Band Hardware Lock ON है — पहले Bluetooth Band कनेक्ट करें या Band Hub में Lock ऑफ़ करें।"
-                chatRepository.addNormalSystemMessage(lockMsg, badge = "BAND LOCKED 🔒")
+                val lockMsg = "🔒 Unverified Device — App सिर्फ़ Mini boost 4 (41:42:1B:85:1D:85) कनेक्ट होने पर ही अनलॉक होता है।"
+                chatRepository.addNormalSystemMessage(lockMsg, badge = "UNVERIFIED 🔒")
             }
             return
         }
 
         val canUseMic = startVoiceLoop && PermissionUtils.isMicrophonePermissionGranted(applicationContext)
         val endpointNow = AiProviderConfigStore.resolveEndpoint()
-        val providerTag = if (endpointNow.mode == com.example.ai.AiProviderMode.CUSTOM_BASE_URL) "SuperAvon" else "Groq"
-        val badgeTag = if (endpointNow.mode == com.example.ai.AiProviderMode.CUSTOM_BASE_URL) "SUPERAVON ⚡" else "GROQ ⚡"
+        val providerTag = when (endpointNow.mode) {
+            com.example.ai.AiProviderMode.GEMINI_API -> "Gemini AI"
+            com.example.ai.AiProviderMode.CUSTOM_BASE_URL -> "SuperAvon"
+            else -> "Groq"
+        }
+        val badgeTag = when (endpointNow.mode) {
+            com.example.ai.AiProviderMode.GEMINI_API -> "GEMINI AI ⚡"
+            com.example.ai.AiProviderMode.CUSTOM_BASE_URL -> "SUPERAVON ⚡"
+            else -> "GROQ ⚡"
+        }
         val chosenModelShort = com.example.ai.AiProviderConfig.shortModelDisplayName(endpointNow.selectedModel)
         promoteToForeground(
             title = "TapMind Normal AI ⚡",
@@ -1113,8 +1349,16 @@ class TapMindAgentService : Service() {
             }
             val info = normalLiveWsEngine.connect(forceReconnect = false, forceLiveWebSocket = false)
             val resolvedNow = AiProviderConfigStore.resolveEndpoint()
-            val finalProviderTag = if (resolvedNow.mode == com.example.ai.AiProviderMode.CUSTOM_BASE_URL) "SuperAvon" else "Groq"
-            val finalBadgeTag = if (resolvedNow.mode == com.example.ai.AiProviderMode.CUSTOM_BASE_URL) "SUPERAVON ⚡" else "GROQ ⚡"
+            val finalProviderTag = when (resolvedNow.mode) {
+                com.example.ai.AiProviderMode.GEMINI_API -> "Gemini AI"
+                com.example.ai.AiProviderMode.CUSTOM_BASE_URL -> "SuperAvon"
+                else -> "Groq"
+            }
+            val finalBadgeTag = when (resolvedNow.mode) {
+                com.example.ai.AiProviderMode.GEMINI_API -> "GEMINI AI ⚡"
+                com.example.ai.AiProviderMode.CUSTOM_BASE_URL -> "SUPERAVON ⚡"
+                else -> "GROQ ⚡"
+            }
             val modelShort = com.example.ai.AiProviderConfig.shortModelDisplayName(info.modelName)
             val searchTag = if (info.googleSearchEnabled) " • Live Search" else ""
             AgentRuntimeState.update {
@@ -1132,11 +1376,16 @@ class TapMindAgentService : Service() {
                     activeActionBadge = finalBadgeTag
                 )
             }
+            val defaultMissingGuidance = if (resolvedNow.mode == com.example.ai.AiProviderMode.GEMINI_API) {
+                com.example.ai.TapMindDirectAiFallback.missingGeminiNormalSetupGuidanceHindi()
+            } else {
+                com.example.ai.TapMindDirectAiFallback.missingSetupGuidanceHindi()
+            }
             chatRepository.addNormalSystemMessage(
                 text = if (info.connected) {
                     "⚡ Normal AI तैयार ($finalProviderTag • $modelShort)$searchTag। एक बार में पूरा जवाब मिलेगा!"
                 } else {
-                    info.fallbackNote.ifBlank { com.example.ai.TapMindDirectAiFallback.missingSetupGuidanceHindi() }
+                    info.fallbackNote.ifBlank { defaultMissingGuidance }
                 },
                 badge = if (info.connected) finalBadgeTag else "KEY NEEDED 🔑"
             )
@@ -1168,8 +1417,14 @@ class TapMindAgentService : Service() {
                 )
                 if (!isActive || !AgentRuntimeState.state.value.isNormalLiveWsConnected) break
                 val cleanSpoken = spoken?.trim().orEmpty()
-                // Smart Noise Filter: ignore background noise / 1-char blips / fillers; only send valid speech!
-                if (TapMindVoiceController.isValidVoiceUtterance(cleanSpoken)) {
+                val strictCmd = BandButtonTapRouter.classifyStrictOfflineVoiceCommand(cleanSpoken)
+                if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_SOS) {
+                    triggerEmergencySosInService()
+                    delay(380L)
+                } else if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_STATUS) {
+                    runOfflineUtilitySummaryInService()
+                    delay(380L)
+                } else if (TapMindVoiceController.isValidVoiceUtterance(cleanSpoken)) {
                     chatRepository.addNormalUserMessage("🎙️ $cleanSpoken")
                     handleNormalModeMessage(cleanSpoken, fromVoice = true)
                     normalAiJob?.join()
@@ -1311,20 +1566,19 @@ class TapMindAgentService : Service() {
                 )
                 if (!isActive || !AgentRuntimeState.state.value.isTaskLiveWsConnected) break
                 val cleanSpoken = spoken?.trim().orEmpty()
-                if (TapMindVoiceController.isValidVoiceUtterance(cleanSpoken)) {
-                    AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.TASK_MODE)
-                    chatRepository.addUserMessage("🎙️ $cleanSpoken")
-                    promoteToForeground(
-                        title = "TapMind Task Live ⚡",
-                        body = cleanSpoken,
-                        badge = "TASK LIVE ⚡",
-                        isPaused = false,
-                        isRunning = true,
-                        showHud = true,
-                        includeMicrophone = true
-                    )
-                    launchAgentTask(cleanSpoken, fromNotification = false)
-                    delay(1200L)
+                val strictCmd = BandButtonTapRouter.classifyStrictOfflineVoiceCommand(cleanSpoken)
+                if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_SOS) {
+                    triggerEmergencySosInService()
+                    delay(500L)
+                } else if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_STATUS) {
+                    runOfflineUtilitySummaryInService()
+                    delay(500L)
+                } else if (TapMindVoiceController.isValidVoiceUtterance(cleanSpoken)) {
+                    AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.NORMAL_MODE)
+                    chatRepository.addNormalUserMessage("🎙️ $cleanSpoken")
+                    handleNormalModeMessage(cleanSpoken, fromVoice = true)
+                    normalAiJob?.join()
+                    delay(450L)
                 } else {
                     delay(350L)
                 }
@@ -1373,17 +1627,30 @@ class TapMindAgentService : Service() {
         val bandState = bandManager.refreshState()
         if (!bandState.isAppUnlockedForBand) {
             serviceScope.launch {
-                val lockMsg = "🔒 TapMind Smart Band Locked: कृपया अपना अधिकृत Bluetooth Band (${bandState.authorizedBandName.ifBlank { "M3 Speaker" }}) कनेक्ट करें या Band Hub में Hardware Lock ऑफ़ करें।"
-                chatRepository.addNormalSystemMessage(text = lockMsg, badge = "BAND LOCKED 🔒")
+                val lockMsg = "🔒 Unverified Device: पहले Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) कनेक्ट करें।"
+                chatRepository.addNormalSystemMessage(text = lockMsg, badge = "UNVERIFIED 🔒")
                 AgentRuntimeState.update {
                     it.copy(
-                        liveStatusLine = "🔒 Band Disconnected — Connect M3 Band",
-                        activeActionBadge = "BAND LOCKED 🔒",
+                        liveStatusLine = "🔒 Unverified Device — Connect Mini boost 4",
+                        activeActionBadge = "UNVERIFIED 🔒",
                         lastBandAudioBlockedNotice = lockMsg
                     )
                 }
             }
             return
+        }
+
+        // Strict offline shortcuts ONLY on exact "1" (SOS) and exact "2" (Date/Time/Battery/BT status)
+        when (BandButtonTapRouter.classifyStrictOfflineVoiceCommand(userText)) {
+            StrictOfflineVoiceCommand.OFFLINE_SOS -> {
+                triggerEmergencySosInService()
+                return
+            }
+            StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
+                runOfflineUtilitySummaryInService()
+                return
+            }
+            StrictOfflineVoiceCommand.NONE -> Unit
         }
 
         // Emergency SOS safety & Switch-to-Task-Mode shortcuts work immediately offline & online without delay
@@ -1719,7 +1986,12 @@ class TapMindAgentService : Service() {
             }
 
             val clean = spoken?.trim().orEmpty()
-            if (clean.isNotBlank() && TapMindVoiceController.isValidVoiceUtterance(clean)) {
+            val strictCmd = BandButtonTapRouter.classifyStrictOfflineVoiceCommand(clean)
+            if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_SOS) {
+                triggerEmergencySosInService()
+            } else if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_STATUS) {
+                runOfflineUtilitySummaryInService()
+            } else if (clean.isNotBlank() && TapMindVoiceController.isValidVoiceUtterance(clean)) {
                 handleFloatingSkydiveUserTurn(clean, fromVoice = true)
             } else {
                 if (isSkydiveContinuousVoiceArmed && !isHardKilledByUser) {
@@ -1732,7 +2004,7 @@ class TapMindAgentService : Service() {
     private fun handleFloatingSkydiveUserTurn(userText: String, fromVoice: Boolean) {
         val bandState = bandManager.refreshState()
         if (!bandState.isAppUnlockedForBand) {
-            val lockMsg = "🔒 Smart Band (${bandState.authorizedBandName.ifBlank { "M3 Speaker" }}) कनेक्ट करें या Hardware Lock ऑफ़ करें।"
+            val lockMsg = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})."
             AgentRuntimeState.update {
                 it.copy(
                     floatingReplyText = lockMsg,
@@ -1745,6 +2017,37 @@ class TapMindAgentService : Service() {
                 restoreWakeWordStandbyIfEnabled(delayMs = 400L)
             }
             return
+        }
+
+        when (BandButtonTapRouter.classifyStrictOfflineVoiceCommand(userText)) {
+            StrictOfflineVoiceCommand.OFFLINE_SOS -> {
+                triggerEmergencySosInService()
+                AgentRuntimeState.update {
+                    it.copy(
+                        isNormalAiResponding = false,
+                        floatingReplyText = "🚨 Emergency SOS trigger kar diya gaya hai!",
+                        floatingReplySeq = it.floatingReplySeq + 1L,
+                        floatingStatusSummary = ""
+                    )
+                }
+                refreshFloatingOrbOverlayState()
+                return
+            }
+            StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
+                runOfflineUtilitySummaryInService()
+                val report = TapMindUtilityEngine.buildOfflineStatusReport(applicationContext)
+                AgentRuntimeState.update {
+                    it.copy(
+                        isNormalAiResponding = false,
+                        floatingReplyText = report.displayText,
+                        floatingReplySeq = it.floatingReplySeq + 1L,
+                        floatingStatusSummary = ""
+                    )
+                }
+                refreshFloatingOrbOverlayState()
+                return
+            }
+            StrictOfflineVoiceCommand.NONE -> Unit
         }
 
         normalAiJob?.cancel()
@@ -2402,6 +2705,7 @@ class TapMindAgentService : Service() {
     }
 
     private fun triggerEmergencySosInService(skipLeadingTone: Boolean = false) {
+        if (!bandManager.refreshState().isAppUnlockedForBand) return
         serviceScope.launch {
             if (!skipLeadingTone) {
                 voiceController.playBandToneNonBlocking(BandCueTone.SOS_ALERT_CHIME, flushQueue = true)
@@ -2428,6 +2732,7 @@ class TapMindAgentService : Service() {
     }
 
     private fun runOfflineUtilitySummaryInService(skipLeadingTone: Boolean = false) {
+        if (!bandManager.refreshState().isAppUnlockedForBand) return
         serviceScope.launch {
             if (!skipLeadingTone) {
                 voiceController.playBandToneNonBlocking(BandCueTone.STATUS_INFO_CHIME, flushQueue = true)
@@ -3157,7 +3462,7 @@ class TapMindAgentService : Service() {
                 val enabled = params.optBoolean("enabled", true)
                 AgentRuntimeState.setHeyMindWakeWordEnabled(applicationContext, enabled)
                 withContext(Dispatchers.Main) { syncActivationModeEngine() }
-                okJson(if (enabled) "Hey Remind wake word ON kar diya gaya hai." else "Hey Remind wake word OFF kar diya gaya hai.")
+                okJson(if (enabled) "Hey Mind wake word ON kar diya gaya hai." else "Hey Mind wake word OFF kar diya gaya hai.")
             }
 
             "new_normal_chat" -> {
@@ -3442,7 +3747,7 @@ class TapMindAgentService : Service() {
                         AgentRuntimeState.resetToIdle(standbyHindi)
                         updateLiveNotificationAndHud(
                             title = "TapMind • Standby Ready",
-                            body = "जब ज़रूरत हो \"Hey Remind\" बोलें या 🎙️ दबाएँ।",
+                            body = "जब ज़रूरत हो \"Hey Mind\" बोलें या 🎙️ दबाएँ।",
                             badge = "READY",
                             isPaused = false,
                             isRunning = false,
@@ -3458,7 +3763,7 @@ class TapMindAgentService : Service() {
             } else {
                 updateLiveNotificationAndHud(
                     title = "TapMind • Ready on Screen",
-                    body = "आवाज़ नहीं मिली — \"Hey Remind\" बोलें या ऊपर 🎙️ दबाएँ।",
+                    body = "आवाज़ नहीं मिली — \"Hey Mind\" बोलें या ऊपर 🎙️ दबाएँ।",
                     badge = "READY 🎙️",
                     isPaused = false,
                     isRunning = false,
@@ -3531,7 +3836,7 @@ class TapMindAgentService : Service() {
             runCatching {
                 chatRepository.addSystemMessage(
                     text = if (shouldKeepWakeStandby) {
-                        "✖ Active task/HUD closed. \"Hey Remind\" background wake listener stays Ready!"
+                        "✖ Active task/HUD closed. \"Hey Mind\" background wake listener stays Ready!"
                     } else {
                         "✖ Closed by user. AI & notification bar turned off cleanly (all permissions & history preserved)."
                     },
@@ -3672,6 +3977,32 @@ class TapMindAgentService : Service() {
     )
 
     private fun launchAgentTask(initialUserCommand: String, fromNotification: Boolean) {
+        val bandState = bandManager.refreshState()
+        if (!bandState.isAppUnlockedForBand) {
+            serviceScope.launch {
+                val lockMsg = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) to run tasks."
+                chatRepository.addSystemMessage(lockMsg, badge = "UNVERIFIED 🔒")
+                AgentRuntimeState.update {
+                    it.copy(
+                        liveStatusLine = lockMsg,
+                        activeActionBadge = "UNVERIFIED 🔒",
+                        lastBandAudioBlockedNotice = lockMsg
+                    )
+                }
+            }
+            return
+        }
+        when (BandButtonTapRouter.classifyStrictOfflineVoiceCommand(initialUserCommand)) {
+            StrictOfflineVoiceCommand.OFFLINE_SOS -> {
+                triggerEmergencySosInService()
+                return
+            }
+            StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
+                runOfflineUtilitySummaryInService()
+                return
+            }
+            StrictOfflineVoiceCommand.NONE -> Unit
+        }
         // Smart Lock-Aware Task Execution (Pocket Mode):
         // If phone screen is locked during a Mobile Task (Mode 1), queue the command, alert strictly on Band,
         // and auto-execute immediately when the user unlocks the phone (ACTION_USER_PRESENT)!
@@ -7319,7 +7650,7 @@ class TapMindAgentService : Service() {
                 builder.addAction(replyAction)
                 builder.addAction(
                     android.R.drawable.ic_lock_silent_mode,
-                    "🔕 Remind OFF",
+                    "🔕 Mind OFF",
                     pauseWakePendingIntent
                 )
             }
@@ -7461,12 +7792,18 @@ class TapMindAgentService : Service() {
             activeInstance = null
         }
         runCatching { unregisterReceiver(userUnlockReceiver) }
+        bandManager.unregisterDisconnectKillSwitch(bandDisconnectKillListener)
+        bandManager.unregisterAuthorizedConnectListener(bandAuthorizedConnectListener)
         runCatching {
             bandTapRouter.reset()
             bandMediaSession?.isActive = false
             bandMediaSession?.release()
             bandMediaSession = null
         }
+        pushToTalkJob?.cancel()
+        pushToTalkJob = null
+        floatingVoiceCaptureJob?.cancel()
+        floatingVoiceCaptureJob = null
         studyTimerJob?.cancel()
         cancelAlarmBackupSchedule()
         stopAlarmAudioAndVibrationOnly()
@@ -7543,6 +7880,7 @@ class TapMindAgentService : Service() {
         const val ACTION_ENTER_FLOATING_SKYDIVE = "com.example.tapmind.ACTION_ENTER_FLOATING_SKYDIVE"
         const val ACTION_FLOATING_ORB_TAP = "com.example.tapmind.ACTION_FLOATING_ORB_TAP"
         const val ACTION_FLOATING_TEXT_COMMAND = "com.example.tapmind.ACTION_FLOATING_TEXT_COMMAND"
+        const val ACTION_MEDIA_BUTTON_CLICK = "com.example.tapmind.ACTION_MEDIA_BUTTON_CLICK"
 
         const val EXTRA_COMMAND = "extra_command"
         const val EXTRA_FROM_NOTIFICATION = "extra_from_notification"
@@ -7553,6 +7891,22 @@ class TapMindAgentService : Service() {
         const val EXTRA_LANG_TAG = "extra_lang_tag"
         const val EXTRA_TIMER_SECONDS = "extra_timer_seconds"
         const val KEY_NOTIFICATION_REPLY = "key_tapmind_notification_reply"
+
+        fun dispatchHardwareMediaButtonClick(context: Context) {
+            val appCtx = context.applicationContext
+            val live = activeInstance
+            if (live != null) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    live.handleSmartBandPhysicalButtonClick()
+                }
+                return
+            }
+            val intent = Intent(appCtx, TapMindAgentService::class.java).apply {
+                action = ACTION_MEDIA_BUTTON_CLICK
+            }
+            runCatching { ContextCompat.startForegroundService(appCtx, intent) }
+                .onFailure { runCatching { appCtx.startService(intent) } }
+        }
 
         internal fun formatSequentialQueueBanner(queuePosition: Int, taskLabel: String): String {
             val clean = taskLabel.trim()

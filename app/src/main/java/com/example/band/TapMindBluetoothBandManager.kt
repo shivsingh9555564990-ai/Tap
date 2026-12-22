@@ -52,35 +52,34 @@ data class BandControlOutcome(
 data class BluetoothBandState(
     val isBluetoothOn: Boolean = false,
     val hasBluetoothPermission: Boolean = false,
-    val hardwareLockEnabled: Boolean = false,
-    val authorizedBandName: String = "",
-    val authorizedBandAddress: String = "",
+    val hardwareLockEnabled: Boolean = true,
+    val authorizedBandName: String = TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME,
+    val authorizedBandAddress: String = TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC,
     val connectedAudioDeviceName: String = "",
     val connectedAudioDeviceAddress: String = "",
     val isAnyBluetoothAudioConnected: Boolean = false,
     val isAuthorizedBandConnected: Boolean = false,
     val isBandScoMicActive: Boolean = false,
     val pairedDevices: List<PairedBandDevice> = emptyList(),
-    val statusSummary: String = "M3 Band Disconnected • Phone Speaker Muted"
+    val statusSummary: String = "Unverified • Connect Mini boost 4 (41:42:1B:85:1D:85)"
 ) {
     /**
-     * Audio output is strictly allowed ONLY when a valid Bluetooth Band audio device is connected.
-     * Phone built-in speaker is NEVER allowed under any circumstance.
+     * Audio output is strictly allowed ONLY when Mini boost 4 (41:42:1B:85:1D:85) is verified connected.
+     * Phone built-in speaker and any unauthorized Bluetooth device are NEVER allowed.
      */
     val isAudioOutputPermitted: Boolean
         get() = isAuthorizedBandConnected
 
     /**
-     * Normal Band AI Mode / Hardware-Locked requests require the authorized Band to be connected
-     * when hardware lock is ON.
+     * Entire app unlock requires verified hardware MAC match (41:42:1B:85:1D:85).
      */
     val isAppUnlockedForBand: Boolean
-        get() = if (hardwareLockEnabled) isAuthorizedBandConnected else true
+        get() = isAuthorizedBandConnected
 }
 
 /**
- * Manages hardware-locked Bluetooth Smart Band (e.g., M3 Mini Bluetooth Speaker) connectivity,
- * real-time AudioDeviceCallback monitoring, SCO mic routing, and instant disconnect kill-switch.
+ * Manages strict MAC-locked Bluetooth Smart Band (`Mini boost 4` / `41:42:1B:85:1D:85`) verification,
+ * real-time AudioDeviceCallback + BluetoothProfile monitoring, SCO mic routing, and instant disconnect kill-switch.
  */
 class TapMindBluetoothBandManager private constructor(private val appContext: Context) {
 
@@ -93,6 +92,14 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
     val state: StateFlow<BluetoothBandState> = _state.asStateFlow()
 
     private val disconnectListeners = CopyOnWriteArrayList<() -> Unit>()
+    private val connectListeners = CopyOnWriteArrayList<() -> Unit>()
+    private val connectedProfileAddresses = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile
+    private var a2dpProxy: BluetoothA2dp? = null
+
+    @Volatile
+    private var headsetProxy: BluetoothHeadset? = null
 
     @Volatile
     private var isMonitoringStarted = false
@@ -100,12 +107,29 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
     @Volatile
     private var scoMicActive = false
 
-    private val audioDeviceCallback = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-            refreshState()
+    private val profileServiceListener = object : BluetoothProfile.ServiceListener {
+        @SuppressLint("MissingPermission")
+        override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+            if (profile == BluetoothProfile.A2DP) {
+                a2dpProxy = proxy as? BluetoothA2dp
+            } else if (profile == BluetoothProfile.HEADSET) {
+                headsetProxy = proxy as? BluetoothHeadset
+            }
+            syncConnectedProfileAddresses()
+            val wasAuthorized = _state.value.isAuthorizedBandConnected
+            val updated = refreshState()
+            if (!wasAuthorized && updated.isAuthorizedBandConnected) {
+                notifyAuthorizedConnected()
+            }
         }
 
-        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+        override fun onServiceDisconnected(profile: Int) {
+            if (profile == BluetoothProfile.A2DP) {
+                a2dpProxy = null
+            } else if (profile == BluetoothProfile.HEADSET) {
+                headsetProxy = null
+            }
+            syncConnectedProfileAddresses()
             val wasPermitted = _state.value.isAudioOutputPermitted
             refreshState()
             if (wasPermitted && !_state.value.isAudioOutputPermitted) {
@@ -114,7 +138,28 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
         }
     }
 
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            val wasAuthorized = _state.value.isAuthorizedBandConnected
+            syncConnectedProfileAddresses()
+            val updated = refreshState()
+            if (!wasAuthorized && updated.isAuthorizedBandConnected) {
+                notifyAuthorizedConnected()
+            }
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            val wasPermitted = _state.value.isAudioOutputPermitted
+            syncConnectedProfileAddresses()
+            refreshState()
+            if (wasPermitted && !_state.value.isAudioOutputPermitted) {
+                triggerEmergencyDisconnectKillSwitch()
+            }
+        }
+    }
+
     private val bluetoothReceiver = object : BroadcastReceiver() {
+        @SuppressLint("MissingPermission")
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
             when (action) {
@@ -123,20 +168,34 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
                 BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
                 BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
                     val wasPermitted = _state.value.isAudioOutputPermitted
-                    refreshState()
-                    if (wasPermitted && !_state.value.isAudioOutputPermitted) {
+                    val wasAuthorized = _state.value.isAuthorizedBandConnected
+                    syncConnectedProfileAddresses()
+                    val updated = refreshState()
+                    if (wasPermitted && !updated.isAudioOutputPermitted) {
                         triggerEmergencyDisconnectKillSwitch()
+                    } else if (!wasAuthorized && updated.isAuthorizedBandConnected) {
+                        notifyAuthorizedConnected()
                     }
                 }
                 BluetoothDevice.ACTION_ACL_CONNECTED,
                 BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
-                    refreshState()
+                    val wasAuthorized = _state.value.isAuthorizedBandConnected
+                    syncConnectedProfileAddresses()
+                    val updated = refreshState()
+                    if (!wasAuthorized && updated.isAuthorizedBandConnected) {
+                        notifyAuthorizedConnected()
+                    }
                 }
             }
         }
     }
 
     init {
+        prefs.edit()
+            .putString(KEY_AUTH_BAND_NAME, AUTHORIZED_BAND_NAME)
+            .putString(KEY_AUTH_BAND_ADDRESS, AUTHORIZED_BAND_MAC)
+            .putBoolean(KEY_HARDWARE_LOCK, true)
+            .apply()
         startMonitoring()
         refreshState()
     }
@@ -151,12 +210,44 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
         disconnectListeners.remove(listener)
     }
 
+    fun registerAuthorizedConnectListener(listener: () -> Unit) {
+        if (!connectListeners.contains(listener)) {
+            connectListeners.add(listener)
+        }
+    }
+
+    fun unregisterAuthorizedConnectListener(listener: () -> Unit) {
+        connectListeners.remove(listener)
+    }
+
+    private fun notifyAuthorizedConnected() {
+        connectListeners.forEach { listener ->
+            runCatching { listener.invoke() }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun syncConnectedProfileAddresses() {
+        connectedProfileAddresses.clear()
+        if (!hasBluetoothConnectPermission()) return
+        runCatching {
+            a2dpProxy?.connectedDevices.orEmpty().forEach { dev ->
+                dev.address?.trim()?.uppercase()?.takeIf { it.isNotBlank() }?.let { connectedProfileAddresses.add(it) }
+            }
+        }
+        runCatching {
+            headsetProxy?.connectedDevices.orEmpty().forEach { dev ->
+                dev.address?.trim()?.uppercase()?.takeIf { it.isNotBlank() }?.let { connectedProfileAddresses.add(it) }
+            }
+        }
+    }
+
     private fun triggerEmergencyDisconnectKillSwitch() {
-        Log.w(TAG, "Bluetooth Smart Band disconnected! Firing instant audio kill-switch.")
+        Log.w(TAG, "Authorized device ($AUTHORIZED_BAND_MAC) disconnected! Firing instant kill-switch.")
         stopBandScoMic()
         AgentRuntimeState.update {
             it.copy(
-                lastBandAudioBlockedNotice = "🔇 Smart Band डिस्कनेक्ट हो गया — आवाज़ तुरंत बंद कर दी गई है (फ़ोन स्पीकर ब्लॉक)।"
+                lastBandAudioBlockedNotice = "🔒 Unverified: Mini boost 4 ($AUTHORIZED_BAND_MAC) डिस्कनेक्ट हो गया — पूरा ऐप लॉक और ऑडियो बंद।"
             )
         }
         disconnectListeners.forEach { listener ->
@@ -173,6 +264,11 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
                 audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
             }.onFailure { e ->
                 Log.w(TAG, "Failed to register AudioDeviceCallback: ${e.message}")
+            }
+            val adapter = bluetoothManager?.adapter
+            if (adapter != null) {
+                runCatching { adapter.getProfileProxy(appContext, profileServiceListener, BluetoothProfile.A2DP) }
+                runCatching { adapter.getProfileProxy(appContext, profileServiceListener, BluetoothProfile.HEADSET) }
             }
             val filter = IntentFilter().apply {
                 addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
@@ -206,21 +302,21 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
         }
     }
 
-    fun bindAuthorizedBand(name: String, address: String) {
+    /**
+     * Hardware lock is permanently pinned to Mini boost 4 (41:42:1B:85:1D:85).
+     */
+    fun bindAuthorizedBand(@Suppress("UNUSED_PARAMETER") name: String, @Suppress("UNUSED_PARAMETER") address: String) {
         prefs.edit()
-            .putString(KEY_AUTH_BAND_NAME, name.trim())
-            .putString(KEY_AUTH_BAND_ADDRESS, address.trim().uppercase())
+            .putString(KEY_AUTH_BAND_NAME, AUTHORIZED_BAND_NAME)
+            .putString(KEY_AUTH_BAND_ADDRESS, AUTHORIZED_BAND_MAC)
             .putBoolean(KEY_HARDWARE_LOCK, true)
             .apply()
         refreshState()
     }
 
     fun clearAuthorizedBand() {
-        prefs.edit()
-            .remove(KEY_AUTH_BAND_NAME)
-            .remove(KEY_AUTH_BAND_ADDRESS)
-            .apply()
-        refreshState()
+        // Strict security invariant: unbinding authorized MAC is disabled permanently.
+        bindAuthorizedBand(AUTHORIZED_BAND_NAME, AUTHORIZED_BAND_MAC)
     }
 
     fun openBluetoothSettings(): Boolean {
@@ -457,16 +553,19 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
         )
     }
 
-    fun setHardwareLockEnabled(enabled: Boolean) {
+    fun setHardwareLockEnabled(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
+        // Strict security invariant: hardware lock to Mini boost 4 (41:42:1B:85:1D:85) is always ON.
         prefs.edit()
-            .putBoolean(KEY_HARDWARE_LOCK, enabled)
+            .putString(KEY_AUTH_BAND_NAME, AUTHORIZED_BAND_NAME)
+            .putString(KEY_AUTH_BAND_ADDRESS, AUTHORIZED_BAND_MAC)
+            .putBoolean(KEY_HARDWARE_LOCK, true)
             .apply()
         refreshState()
     }
 
     /**
-     * Strictly finds a connected Bluetooth output AudioDeviceInfo (A2DP preferred, then BLE Headset, then SCO).
-     * NEVER returns built-in speaker, earpiece, or wired headphones!
+     * Strictly finds a connected Bluetooth output AudioDeviceInfo matching Mini boost 4 (41:42:1B:85:1D:85).
+     * NEVER returns built-in speaker, earpiece, wired headphones, or any unauthorized Bluetooth device!
      */
     fun findAuthorizedBluetoothOutputDevice(): AudioDeviceInfo? {
         val devices = runCatching {
@@ -476,24 +575,30 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
         val btOutputs = devices.filter { isBluetoothAudioDeviceType(it.type) }
         if (btOutputs.isEmpty()) return null
 
-        val authName = prefs.getString(KEY_AUTH_BAND_NAME, "").orEmpty().trim()
-        val authAddr = prefs.getString(KEY_AUTH_BAND_ADDRESS, "").orEmpty().trim()
-        val lockEnabled = prefs.getBoolean(KEY_HARDWARE_LOCK, false)
+        val profileMatch = connectedProfileAddresses.any {
+            it.equals(AUTHORIZED_BAND_MAC, ignoreCase = true)
+        }
 
         val eligible = btOutputs.filter { info ->
             val devName = info.productName?.toString().orEmpty()
-            val devAddr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.address.orEmpty() else ""
-            matchesAuthorizedBand(
-                deviceName = devName,
-                deviceAddress = devAddr,
-                authorizedName = authName,
-                authorizedAddress = authAddr,
-                hardwareLockEnabled = lockEnabled
-            )
+            val devAddr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.address.orEmpty().trim() else ""
+            val hasRealDevAddr = devAddr.isNotBlank() && !devAddr.equals("02:00:00:00:00:00", ignoreCase = true)
+            if (hasRealDevAddr) {
+                matchesAuthorizedBand(
+                    deviceName = devName,
+                    deviceAddress = devAddr,
+                    authorizedName = AUTHORIZED_BAND_NAME,
+                    authorizedAddress = AUTHORIZED_BAND_MAC,
+                    hardwareLockEnabled = true
+                )
+            } else {
+                // Only accept masked AudioDeviceInfo if active A2DP/Headset profile confirms exact MAC 41:42:1B:85:1D:85
+                profileMatch && devName.contains(AUTHORIZED_BAND_NAME, ignoreCase = true)
+            }
         }
         if (eligible.isEmpty()) return null
 
-        // Prefer A2DP (crystal clear speaker playback on M3) -> BLE Headset -> SCO
+        // Prefer A2DP -> BLE Headset -> SCO
         return eligible.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
             ?: eligible.firstOrNull {
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -504,7 +609,7 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
     }
 
     /**
-     * Finds connected Bluetooth SCO/BLE input microphone (M3 built-in condenser mic).
+     * Finds connected Bluetooth SCO/BLE input microphone ONLY for authorized MAC (41:42:1B:85:1D:85).
      */
     fun findBluetoothInputDevice(): AudioDeviceInfo? {
         val devices = runCatching {
@@ -517,14 +622,25 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
         }
         if (btInputs.isEmpty()) return null
 
-        val authName = prefs.getString(KEY_AUTH_BAND_NAME, "").orEmpty().trim()
-        val authAddr = prefs.getString(KEY_AUTH_BAND_ADDRESS, "").orEmpty().trim()
-        val lockEnabled = prefs.getBoolean(KEY_HARDWARE_LOCK, false)
+        val profileMatch = connectedProfileAddresses.any {
+            it.equals(AUTHORIZED_BAND_MAC, ignoreCase = true)
+        }
 
         return btInputs.firstOrNull { info ->
             val devName = info.productName?.toString().orEmpty()
-            val devAddr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.address.orEmpty() else ""
-            matchesAuthorizedBand(devName, devAddr, authName, authAddr, lockEnabled)
+            val devAddr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.address.orEmpty().trim() else ""
+            val hasRealDevAddr = devAddr.isNotBlank() && !devAddr.equals("02:00:00:00:00:00", ignoreCase = true)
+            if (hasRealDevAddr) {
+                matchesAuthorizedBand(
+                    deviceName = devName,
+                    deviceAddress = devAddr,
+                    authorizedName = AUTHORIZED_BAND_NAME,
+                    authorizedAddress = AUTHORIZED_BAND_MAC,
+                    hardwareLockEnabled = true
+                )
+            } else {
+                profileMatch && devName.contains(AUTHORIZED_BAND_NAME, ignoreCase = true)
+            }
         }
     }
 
@@ -586,9 +702,9 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
         val adapter = bluetoothManager?.adapter
         val btOn = runCatching { adapter?.isEnabled == true }.getOrDefault(false)
 
-        val authName = prefs.getString(KEY_AUTH_BAND_NAME, "").orEmpty().trim()
-        val authAddr = prefs.getString(KEY_AUTH_BAND_ADDRESS, "").orEmpty().trim()
-        val lockEnabled = prefs.getBoolean(KEY_HARDWARE_LOCK, false)
+        val authName = AUTHORIZED_BAND_NAME
+        val authAddr = AUTHORIZED_BAND_MAC
+        val lockEnabled = true
 
         val allBtOutputs = runCatching {
             audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
@@ -596,12 +712,17 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
         }.getOrDefault(emptyList())
 
         val authorizedOutput = findAuthorizedBluetoothOutputDevice()
+        val profileAuthorized = hasPerm && btOn && allBtOutputs.isNotEmpty() &&
+            connectedProfileAddresses.any { it.equals(authAddr, ignoreCase = true) }
+        val isAuthorizedConnected = authorizedOutput != null || profileAuthorized
         val anyBtOutput = authorizedOutput ?: allBtOutputs.firstOrNull()
 
         val connectedName = anyBtOutput?.productName?.toString().orEmpty().trim()
+            .ifBlank { if (isAuthorizedConnected) authName else "" }
         val connectedAddr = if (anyBtOutput != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             anyBtOutput.address.orEmpty().trim()
         } else ""
+            .ifBlank { if (profileAuthorized) authAddr else "" }
 
         // Build bonded Bluetooth devices list if BLUETOOTH_CONNECT is granted
         val pairedList = mutableListOf<PairedBandDevice>()
@@ -609,16 +730,16 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
             val bonded = runCatching { adapter.bondedDevices.orEmpty() }.getOrDefault(emptySet())
             val connectedNamesLower = allBtOutputs.map { it.productName?.toString().orEmpty().trim().lowercase() }.toSet()
             val connectedAddrsUpper = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                allBtOutputs.map { it.address.orEmpty().trim().uppercase() }.filter { it.isNotBlank() }.toSet()
-            } else emptySet()
+                (allBtOutputs.map { it.address.orEmpty().trim().uppercase() } + connectedProfileAddresses)
+                    .filter { it.isNotBlank() }.toSet()
+            } else connectedProfileAddresses.toSet()
 
             for (dev in bonded) {
                 val dName = runCatching { dev.name }.getOrNull().orEmpty().ifBlank { "Bluetooth Audio" }
                 val dAddr = runCatching { dev.address }.getOrNull().orEmpty().uppercase()
                 val isConn = (dAddr.isNotBlank() && dAddr in connectedAddrsUpper) ||
                     (dName.isNotBlank() && dName.lowercase() in connectedNamesLower)
-                val isAuth = (authAddr.isNotBlank() && authAddr.equals(dAddr, ignoreCase = true)) ||
-                    (authAddr.isBlank() && authName.isNotBlank() && authName.equals(dName, ignoreCase = true))
+                val isAuth = dAddr.equals(authAddr, ignoreCase = true)
                 pairedList.add(
                     PairedBandDevice(
                         name = dName,
@@ -635,17 +756,14 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
                 .thenBy { it.name.lowercase() }
         )
 
-        val isAuthorizedConnected = authorizedOutput != null
         val summary = when {
-            isAuthorizedConnected -> {
-                val label = connectedName.ifBlank { authName.ifBlank { "TapMind Band" } }
-                "🎧 $label Connected • BT Audio Only"
+            isAuthorizedConnected -> "🎧 $authName ($authAddr) Verified • BT Audio Only"
+            !hasPerm -> "🔒 BLUETOOTH_CONNECT Permission Required"
+            allBtOutputs.isNotEmpty() -> {
+                "🔒 Unverified Device (${connectedName.ifBlank { "Unknown" }}) • Connect $authName ($authAddr)"
             }
-            allBtOutputs.isNotEmpty() && lockEnabled && (authName.isNotBlank() || authAddr.isNotBlank()) -> {
-                "🔒 Unauthorized BT (${connectedName.ifBlank { "Other" }}) • Connect ${authName.ifBlank { "TapMind Band" }}"
-            }
-            !btOn -> "🔇 Bluetooth Off • Phone Speaker Muted"
-            else -> "🔇 Band Disconnected • Phone Speaker Muted"
+            !btOn -> "🔒 Unverified • Bluetooth OFF"
+            else -> "🔒 Unverified • Connect $authName ($authAddr)"
         }
 
         val updated = BluetoothBandState(
@@ -674,10 +792,9 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
     fun getConnectionStatusHindi(): String {
         val st = refreshState()
         return if (st.isAuthorizedBandConnected) {
-            val bandLabel = st.connectedAudioDeviceName.ifBlank { st.authorizedBandName.ifBlank { "टैपमाइंड बैंड" } }
-            "आपका $bandLabel ब्लूटूथ से कनेक्टेड है और आवाज़ केवल बैंड स्पीकर पर सुरक्षित है।"
+            "आपका $AUTHORIZED_BAND_NAME ($AUTHORIZED_BAND_MAC) ब्लूटूथ से वेरीफाइड और कनेक्टेड है।"
         } else {
-            "अभी कोई अधिकृत स्मार्ट बैंड कनेक्ट नहीं है।"
+            "असत्यापित डिवाइस: कृपया $AUTHORIZED_BAND_NAME ($AUTHORIZED_BAND_MAC) कनेक्ट करें।"
         }
     }
 
@@ -687,6 +804,9 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
         private const val KEY_AUTH_BAND_NAME = "authorized_band_name"
         private const val KEY_AUTH_BAND_ADDRESS = "authorized_band_address"
         private const val KEY_HARDWARE_LOCK = "hardware_lock_enabled"
+
+        const val AUTHORIZED_BAND_NAME = "Mini boost 4"
+        const val AUTHORIZED_BAND_MAC = "41:42:1B:85:1D:85"
 
         @Volatile
         private var INSTANCE: TapMindBluetoothBandManager? = null
@@ -710,10 +830,9 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
         }
 
         /**
-         * Pure testable band-matching predicate:
-         * - When hardwareLockEnabled is false, any connected Bluetooth speaker/band is allowed (still never phone speaker).
-         * - When hardwareLockEnabled is true and NO band has been bound yet, any connected Bluetooth audio speaker (e.g. M3) works out of the box.
-         * - When hardwareLockEnabled is true and a specific Band IS bound, requires matching MAC address (when available) or device name.
+         * Strict MAC-verified anti-spoofing band-matching predicate:
+         * - When hardwareLockEnabled is true and authorizedAddress is provided, ONLY an exact MAC match passes.
+         *   Name-only spoofing (same Bluetooth name, different or missing MAC) is strictly REJECTED.
          */
         fun matchesAuthorizedBand(
             deviceName: String,
@@ -725,21 +844,17 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
             if (!hardwareLockEnabled) return true
             val cleanAuthName = authorizedName.trim()
             val cleanAuthAddr = authorizedAddress.trim()
-            if (cleanAuthName.isBlank() && cleanAuthAddr.isBlank()) {
-                return true
-            }
             val cleanDevAddr = deviceAddress.trim()
             val cleanDevName = deviceName.trim()
 
-            if (cleanAuthAddr.isNotBlank() && cleanDevAddr.isNotBlank() &&
-                !cleanDevAddr.equals("02:00:00:00:00:00", ignoreCase = true)
-            ) {
+            if (cleanAuthAddr.isNotBlank()) {
+                if (cleanDevAddr.isBlank() || cleanDevAddr.equals("02:00:00:00:00:00", ignoreCase = true)) {
+                    return false
+                }
                 return cleanAuthAddr.equals(cleanDevAddr, ignoreCase = true)
             }
             if (cleanAuthName.isNotBlank() && cleanDevName.isNotBlank()) {
-                return cleanDevName.equals(cleanAuthName, ignoreCase = true) ||
-                    cleanDevName.contains(cleanAuthName, ignoreCase = true) ||
-                    cleanAuthName.contains(cleanDevName, ignoreCase = true)
+                return cleanDevName.equals(cleanAuthName, ignoreCase = true)
             }
             return false
         }

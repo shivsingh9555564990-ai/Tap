@@ -40,8 +40,8 @@ enum class TapMindAppMode(val title: String, val subtitle: String) {
 }
 
 enum class BandActivationMode(val title: String, val shortHint: String) {
-    WAKE_WORD("Wake Word", "\"Hey Remind\""),
-    BAND_BUTTON("1-Click Button", "M3 Band Press"),
+    WAKE_WORD("Wake Word", "\"Hey Mind\""),
+    BAND_BUTTON("1-Click Button", "Mini boost 4 Push-to-Talk"),
     ALWAYS_ON_LIVE("Always-On Live", "Continuous Voice")
 }
 
@@ -102,7 +102,7 @@ data class AgentLiveState(
     val isVoiceMuted: Boolean = false,
     val isSpeaking: Boolean = false,
     val isListeningVoice: Boolean = false,
-    val isHeyMindWakeWordEnabled: Boolean = true,
+    val isHeyMindWakeWordEnabled: Boolean = false,
     val isWakeWordListening: Boolean = false,
     val lastSpokenDevanagari: String = "",
     val pendingUpfrontInputs: PendingUpfrontInputPrompt? = null,
@@ -113,7 +113,7 @@ data class AgentLiveState(
     val activeAppMode: TapMindAppMode = TapMindAppMode.NORMAL_MODE,
     val isAutoIntentRoutingEnabled: Boolean = false,
     val lastAutoRouteDecision: String = "",
-    val activationMode: BandActivationMode = BandActivationMode.WAKE_WORD,
+    val activationMode: BandActivationMode = BandActivationMode.BAND_BUTTON,
     val translatorMode: TranslatorDirection = TranslatorDirection.OFF,
     val activeTimerLabel: String = "",
     val activeTimerRemainingSec: Int = 0,
@@ -350,15 +350,15 @@ object AgentRuntimeState {
             val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val raw = prefs.getString(KEY_VAULT_JSON, "{}").orEmpty()
             val rawDocs = prefs.getString(KEY_DOCUMENTS_JSON, "{}").orEmpty()
-            val wakeWordOn = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, true)
+            val wakeWordOn = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false)
             val savedAppMode = runCatching {
                 TapMindAppMode.valueOf(prefs.getString(KEY_APP_MODE, TapMindAppMode.NORMAL_MODE.name).orEmpty())
             }.getOrDefault(TapMindAppMode.NORMAL_MODE).let { mode ->
                 if (mode == TapMindAppMode.AUTO_MODE) TapMindAppMode.NORMAL_MODE else mode
             }
             val savedActivation = runCatching {
-                BandActivationMode.valueOf(prefs.getString(KEY_ACTIVATION_MODE, BandActivationMode.WAKE_WORD.name).orEmpty())
-            }.getOrDefault(BandActivationMode.WAKE_WORD)
+                BandActivationMode.valueOf(prefs.getString(KEY_ACTIVATION_MODE, BandActivationMode.BAND_BUTTON.name).orEmpty())
+            }.getOrDefault(BandActivationMode.BAND_BUTTON)
             val savedTranslator = runCatching {
                 TranslatorDirection.valueOf(prefs.getString(KEY_TRANSLATOR_MODE, TranslatorDirection.OFF.name).orEmpty())
             }.getOrDefault(TranslatorDirection.OFF)

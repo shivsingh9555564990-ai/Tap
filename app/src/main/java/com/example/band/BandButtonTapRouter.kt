@@ -2,71 +2,69 @@ package com.example.band
 
 import com.example.ai.AgentActionType
 
+enum class StrictOfflineVoiceCommand {
+    NONE,
+    OFFLINE_SOS,
+    OFFLINE_STATUS
+}
+
 /**
- * Distinguishes Single-Tap (mic + auto-open minimized round orb/HUD),
- * Double-Tap (Emergency SOS with live GPS), and Triple-Tap (Offline battery / time / date / status)
- * from a single physical Bluetooth speaker/band button.
+ * 0ms Instant Single-Click Button Router (Double/Triple tap delays removed completely):
+ * Every non-bounced press invokes [onSingleTap] immediately on the spot.
+ * [bounceDebounceMs] suppresses only sub-110ms electrical switch bounce.
  */
 class BandButtonTapRouter(
-    private val tapWindowMs: Long = 480L,
-    private val bounceDebounceMs: Long = 65L,
-    private val scheduleFlush: (delayMs: Long, action: () -> Unit) -> Unit,
-    private val cancelPendingFlush: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") private val tapWindowMs: Long = 0L,
+    private val bounceDebounceMs: Long = 110L,
+    @Suppress("UNUSED_PARAMETER") private val scheduleFlush: (delayMs: Long, action: () -> Unit) -> Unit = { _, _ -> },
+    private val cancelPendingFlush: () -> Unit = {},
     private val onSingleTap: () -> Unit,
-    private val onDoubleTap: () -> Unit,
-    private val onTripleTap: () -> Unit
+    @Suppress("UNUSED_PARAMETER") private val onDoubleTap: () -> Unit = {},
+    @Suppress("UNUSED_PARAMETER") private val onTripleTap: () -> Unit = {}
 ) {
     @Volatile
-    private var tapCount: Int = 0
-
-    @Volatile
     private var lastAcceptedTapMs: Long = 0L
-
-    @Volatile
-    private var generation: Int = 0
 
     @Synchronized
     fun registerTap(nowMs: Long = System.currentTimeMillis()): Int {
         if (lastAcceptedTapMs > 0L && (nowMs - lastAcceptedTapMs) in 0 until bounceDebounceMs) {
-            return tapCount
+            return 0
         }
         lastAcceptedTapMs = nowMs
-        tapCount = (tapCount + 1).coerceAtMost(3)
-        generation++
-        val myGen = generation
         cancelPendingFlush()
-
-        if (tapCount >= 3) {
-            tapCount = 0
-            onTripleTap()
-            return 3
-        }
-
-        val currentCount = tapCount
-        scheduleFlush(tapWindowMs) {
-            flushIfGenerationMatches(myGen)
-        }
-        return currentCount
-    }
-
-    @Synchronized
-    private fun flushIfGenerationMatches(expectedGen: Int) {
-        if (expectedGen != generation || tapCount <= 0) return
-        val countToDispatch = tapCount
-        tapCount = 0
-        when (countToDispatch) {
-            1 -> onSingleTap()
-            2 -> onDoubleTap()
-            else -> onTripleTap()
-        }
+        onSingleTap()
+        return 1
     }
 
     @Synchronized
     fun reset() {
-        generation++
-        tapCount = 0
         lastAcceptedTapMs = 0L
         cancelPendingFlush()
+    }
+
+    companion object {
+        private val edgePunctRegex = Regex("^[\\s\\p{Punct}।,!?\u200B\"'“”‘’]+|[\\s\\p{Punct}।,!?\u200B\"'“”‘’]+$")
+        private val exactOneTokens = setOf("1", "१", "ek", "एक", "one", "वन")
+        private val exactTwoTokens = setOf("2", "२", "do", "दो", "two", "टू")
+
+        /**
+         * Strict Offline Voice Shortcut Classifier:
+         * - Exact "1" (no extra words) -> OFFLINE_SOS
+         * - Exact "2" (no extra words) -> OFFLINE_STATUS
+         * - Anything else (e.g. "1 alarm lagao", "2 number par call karo") -> NONE (routed to AI)
+         */
+        fun classifyStrictOfflineVoiceCommand(rawText: String): StrictOfflineVoiceCommand {
+            val cleaned = rawText
+                .replace(edgePunctRegex, "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .lowercase()
+            return when {
+                cleaned in exactOneTokens -> StrictOfflineVoiceCommand.OFFLINE_SOS
+                cleaned in exactTwoTokens -> StrictOfflineVoiceCommand.OFFLINE_STATUS
+                else -> StrictOfflineVoiceCommand.NONE
+            }
+        }
     }
 }
 

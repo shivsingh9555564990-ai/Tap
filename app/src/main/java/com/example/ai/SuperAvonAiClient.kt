@@ -40,23 +40,33 @@ object SuperAvonAiClient {
         config: AiProviderConfig,
         targetMode: AiProviderMode = config.mode
     ): Result<List<String>> = withContext(Dispatchers.IO) {
-        if (targetMode == AiProviderMode.CUSTOM_BASE_URL) {
-            val baseUrl = AiProviderConfigStore.normalizeBaseUrl(
-                config.customBaseUrlProfile.baseUrl,
-                fallback = AiProviderConfig.CUSTOM_BASE_URL
-            )
-            TapMindDirectAiFallback.fetchModelsForEndpoint(
-                baseUrl = baseUrl,
-                apiKeys = config.customBaseUrlProfile.apiKeys,
-                selectedKeyIndex = config.customBaseUrlProfile.selectedKeyIndex,
-                filterGroqChatOnly = false
-            ).map { it.models }
-        } else {
-            val keys = config.groqProfile.apiKeys
-            TapMindDirectAiFallback.fetchGroqModels(
-                apiKeys = keys,
-                selectedKeyIndex = config.groqProfile.selectedKeyIndex
-            ).map { it.models }
+        when (targetMode) {
+            AiProviderMode.CUSTOM_BASE_URL -> {
+                val baseUrl = AiProviderConfigStore.normalizeBaseUrl(
+                    config.customBaseUrlProfile.baseUrl,
+                    fallback = AiProviderConfig.CUSTOM_BASE_URL
+                )
+                TapMindDirectAiFallback.fetchModelsForEndpoint(
+                    baseUrl = baseUrl,
+                    apiKeys = config.customBaseUrlProfile.apiKeys,
+                    selectedKeyIndex = config.customBaseUrlProfile.selectedKeyIndex,
+                    filterGroqChatOnly = false
+                ).map { it.models }
+            }
+            AiProviderMode.GEMINI_API -> {
+                TapMindDirectAiFallback.fetchGeminiNormalModels(
+                    apiKeys = config.geminiNormalProfile.apiKeys,
+                    selectedKeyIndex = config.geminiNormalProfile.selectedKeyIndex
+                ).map { it.models }
+            }
+            AiProviderMode.GROQ_API,
+            AiProviderMode.GEMINI_TASK_LIVE -> {
+                val keys = config.groqProfile.apiKeys
+                TapMindDirectAiFallback.fetchGroqModels(
+                    apiKeys = keys,
+                    selectedKeyIndex = config.groqProfile.selectedKeyIndex
+                ).map { it.models }
+            }
         }
     }
 

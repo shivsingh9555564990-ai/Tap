@@ -65,6 +65,27 @@ class TapMindVoiceController(private val context: Context) {
     @Volatile
     private var consecutiveWakeErrors: Int = 0
 
+    @Volatile
+    var isPushToTalkActive: Boolean = false
+        private set
+
+    private val pttLock = Any()
+    private val pttSegments = mutableListOf<String>()
+    @Volatile
+    private var pttCurrentPartial: String = ""
+    @Volatile
+    private var pttLanguageTag: String = "hi-IN"
+    @Volatile
+    private var pttPartialCallback: ((String) -> Unit)? = null
+    @Volatile
+    private var pttFlushDeferred: CompletableDeferred<Unit>? = null
+    @Volatile
+    private var pttStopping: Boolean = false
+
+    private val pttRestartRunnable = Runnable {
+        startPushToTalkChunkOnMain()
+    }
+
     private val wakeRestartRunnable = Runnable {
         startWakeWordRecognizerSessionOnMain()
     }
@@ -346,7 +367,7 @@ class TapMindVoiceController(private val context: Context) {
             lastWakeTriggerUptimeMs = now
             pendingPartialRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingPartialRunnable = null
-            Log.i(TAG, "Hey Remind wake word detected (onDevice=$usingOnDevice)! raw='$rawCandidate', inline='$inlineCommand'")
+            Log.i(TAG, "Hey Mind wake word detected (onDevice=$usingOnDevice)! raw='$rawCandidate', inline='$inlineCommand'")
             pauseWakeWordForActiveVoiceOnMain()
             bandManager.stopBandScoMic()
             wakeWordCallback?.invoke(inlineCommand)
@@ -373,7 +394,7 @@ class TapMindVoiceController(private val context: Context) {
                         fireHeyMindMatchNow(capturedCandidate, finalInline)
                     }
                     pendingPartialRunnable = runnable
-                    // Fast partial confirmation (260ms) so "Hey Remind" responds snappily while still catching inline commands
+                    // Fast partial confirmation (260ms) so "Hey Mind" responds snappily while still catching inline commands
                     mainHandler.postDelayed(runnable, 260L)
                     return false
                 }
@@ -404,7 +425,7 @@ class TapMindVoiceController(private val context: Context) {
                 if (!fired) {
                     val savedPartial = pendingPartialMatchCommand
                     if (savedPartial != null) {
-                        fireHeyMindMatchNow("Hey Remind $savedPartial".trim(), savedPartial)
+                        fireHeyMindMatchNow("Hey Mind $savedPartial".trim(), savedPartial)
                     } else {
                         scheduleWakeWordRestartOnMain(250L)
                     }
@@ -415,7 +436,7 @@ class TapMindVoiceController(private val context: Context) {
                 if (triggeredInThisSession) return
                 val savedPartial = pendingPartialMatchCommand
                 if (savedPartial != null) {
-                    fireHeyMindMatchNow("Hey Remind $savedPartial".trim(), savedPartial)
+                    fireHeyMindMatchNow("Hey Mind $savedPartial".trim(), savedPartial)
                     return
                 }
                 if (error == SpeechRecognizer.ERROR_AUDIO || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
@@ -654,7 +675,234 @@ class TapMindVoiceController(private val context: Context) {
         }
     }
 
+    /**
+     * Continuous Push-to-Talk Mode (1st button press -> Mic ON and stays open across pauses;
+     * 2nd button press -> stopAndFlushPushToTalk() turns Mic 100% OFF and returns combined text).
+     */
+    suspend fun startContinuousPushToTalk(
+        languageTag: String = "hi-IN",
+        onPartialTranscript: (String) -> Unit = {}
+    ): Boolean = withContext(Dispatchers.Main) {
+        if (!PermissionUtils.isMicrophonePermissionGranted(context)) {
+            Log.w(TAG, "RECORD_AUDIO permission missing for Push-to-Talk")
+            return@withContext false
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(context.applicationContext)) {
+            Log.w(TAG, "SpeechRecognizer unavailable for Push-to-Talk")
+            return@withContext false
+        }
+        if (isWakeWordLoopEnabled) {
+            pauseWakeWordForActiveVoiceOnMain()
+        }
+        stopSpeaking()
+        if (bandManager.state.value.isAuthorizedBandConnected) {
+            bandManager.startBandScoMic()
+        }
+        delay(180L)
+
+        mainHandler.removeCallbacks(pttRestartRunnable)
+        synchronized(pttLock) {
+            pttSegments.clear()
+            pttCurrentPartial = ""
+            pttLanguageTag = languageTag
+            pttPartialCallback = onPartialTranscript
+            pttStopping = false
+            pttFlushDeferred = null
+            isPushToTalkActive = true
+        }
+        AgentRuntimeState.update {
+            it.copy(
+                isListeningVoice = true,
+                liveStatusLine = "🎙️ सुन रहा हूँ... दोबारा बटन दबाने पर बंद होकर भेज देगा",
+                activeActionBadge = "MIC ON 🎙️"
+            )
+        }
+        startPushToTalkChunkOnMain()
+        true
+    }
+
+    private fun buildCombinedPttTranscriptLocked(): String {
+        val segs = pttSegments.toList()
+        val partial = pttCurrentPartial.trim()
+        return buildList {
+            segs.forEach { if (it.isNotBlank()) add(it.trim()) }
+            if (partial.isNotBlank()) add(partial)
+        }.joinToString(" ").replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun schedulePttRestartOnMain(delayMs: Long) {
+        if (!isPushToTalkActive || pttStopping) return
+        mainHandler.removeCallbacks(pttRestartRunnable)
+        mainHandler.postDelayed(pttRestartRunnable, delayMs)
+    }
+
+    private fun startPushToTalkChunkOnMain() {
+        if (!isPushToTalkActive || pttStopping) return
+        if (!PermissionUtils.isMicrophonePermissionGranted(context)) {
+            isPushToTalkActive = false
+            AgentRuntimeState.update { it.copy(isListeningVoice = false) }
+            return
+        }
+
+        val recognizer = runCatching {
+            activeSpeechRecognizer?.cancel()
+            activeSpeechRecognizer?.destroy()
+            SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+        }.getOrNull()
+        if (recognizer == null) {
+            schedulePttRestartOnMain(450L)
+            return
+        }
+        activeSpeechRecognizer = recognizer
+        AgentRuntimeState.update { it.copy(isListeningVoice = true) }
+
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                AgentRuntimeState.update { it.copy(isListeningVoice = true) }
+            }
+
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
+                if (partial.isNotBlank()) {
+                    val combined = synchronized(pttLock) {
+                        pttCurrentPartial = partial
+                        buildCombinedPttTranscriptLocked()
+                    }
+                    pttPartialCallback?.invoke(combined)
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                val best = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
+                val combined = synchronized(pttLock) {
+                    val chosen = best.ifBlank { pttCurrentPartial.trim() }
+                    if (chosen.isNotBlank()) {
+                        pttSegments.add(chosen)
+                    }
+                    pttCurrentPartial = ""
+                    buildCombinedPttTranscriptLocked()
+                }
+                pttPartialCallback?.invoke(combined)
+                val flushDef = pttFlushDeferred
+                if (pttStopping && flushDef != null && !flushDef.isCompleted) {
+                    flushDef.complete(Unit)
+                } else if (isPushToTalkActive && !pttStopping) {
+                    schedulePttRestartOnMain(120L)
+                }
+            }
+
+            override fun onError(error: Int) {
+                val combined = synchronized(pttLock) {
+                    val partial = pttCurrentPartial.trim()
+                    if (partial.isNotBlank()) {
+                        pttSegments.add(partial)
+                        pttCurrentPartial = ""
+                    }
+                    buildCombinedPttTranscriptLocked()
+                }
+                if (combined.isNotBlank()) {
+                    pttPartialCallback?.invoke(combined)
+                }
+                val flushDef = pttFlushDeferred
+                if (pttStopping && flushDef != null && !flushDef.isCompleted) {
+                    flushDef.complete(Unit)
+                    return
+                }
+                if (!isPushToTalkActive || pttStopping) return
+                if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                    isPushToTalkActive = false
+                    AgentRuntimeState.update { it.copy(isListeningVoice = false) }
+                    return
+                }
+                val delayMs = when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 140L
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                    SpeechRecognizer.ERROR_AUDIO -> 380L
+                    else -> 280L
+                }
+                schedulePttRestartOnMain(delayMs)
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+
+        val intent = buildSpeechRecognizerIntent(
+            isWakeWordMode = false,
+            languageTag = pttLanguageTag
+        )
+        runCatching {
+            recognizer.startListening(intent)
+        }.onFailure { e ->
+            Log.w(TAG, "Push-to-Talk chunk start failed: ${e.message}")
+            schedulePttRestartOnMain(320L)
+        }
+    }
+
+    suspend fun stopAndFlushPushToTalk(): String = withContext(Dispatchers.Main) {
+        if (!isPushToTalkActive) return@withContext ""
+        mainHandler.removeCallbacks(pttRestartRunnable)
+        val flushDef = CompletableDeferred<Unit>()
+        synchronized(pttLock) {
+            pttStopping = true
+            pttFlushDeferred = flushDef
+        }
+        val rec = activeSpeechRecognizer
+        if (rec != null) {
+            runCatching { rec.stopListening() }
+            withTimeoutOrNull(650L) { flushDef.await() }
+        }
+        val finalTranscript = synchronized(pttLock) {
+            val out = buildCombinedPttTranscriptLocked()
+            pttSegments.clear()
+            pttCurrentPartial = ""
+            pttPartialCallback = null
+            pttFlushDeferred = null
+            isPushToTalkActive = false
+            pttStopping = false
+            out
+        }
+        runCatching {
+            activeSpeechRecognizer?.cancel()
+            activeSpeechRecognizer?.destroy()
+            activeSpeechRecognizer = null
+        }
+        bandManager.stopBandScoMic()
+        AgentRuntimeState.update { it.copy(isListeningVoice = false) }
+        finalTranscript
+    }
+
+    fun cancelPushToTalkImmediately() {
+        mainHandler.removeCallbacks(pttRestartRunnable)
+        synchronized(pttLock) {
+            pttSegments.clear()
+            pttCurrentPartial = ""
+            pttPartialCallback = null
+            pttFlushDeferred?.complete(Unit)
+            pttFlushDeferred = null
+            isPushToTalkActive = false
+            pttStopping = false
+        }
+        mainHandler.post {
+            runCatching {
+                activeSpeechRecognizer?.cancel()
+                activeSpeechRecognizer?.destroy()
+                activeSpeechRecognizer = null
+            }
+            bandManager.stopBandScoMic()
+            AgentRuntimeState.update { it.copy(isListeningVoice = false) }
+        }
+    }
+
     fun shutdown() {
+        cancelPushToTalkImmediately()
         stopHeyMindWakeWordListening()
         runCatching {
             activeSpeechRecognizer?.cancel()
@@ -669,48 +917,31 @@ class TapMindVoiceController(private val context: Context) {
         private const val TAG = "TapMindVoiceCtrl"
 
         private val heyMindWakePhrases = listOf(
-            "hey remind",
-            "hey re mind",
-            "hey reminder",
-            "hey rewind",
-            "hey remain",
-            "hey rimind",
-            "hey ramind",
-            "he remind",
-            "hi remind",
-            "a remind",
-            "ae remind",
-            "oye remind",
-            "ok remind",
-            "hay remind",
+            "hey mind",
             "hey tapmind",
             "hey tap mind",
-            "hey mind",
+            "he mind",
             "hi mind",
-            "ok tapmind",
+            "a mind",
+            "ae mind",
+            "oye mind",
             "ok mind",
+            "ok tapmind",
             "hay mind",
             "hey mined",
-            "हे रिमाइंड",
-            "हे रिमाइन्ड",
-            "हे रीमाइंड",
-            "हे रीमाइन्ड",
-            "हे रेमाइंड",
-            "हे रमाइंड",
-            "हे रिमाइंडर",
-            "हे रिवाइंड",
-            "ये रिमाइंड",
-            "ए रिमाइंड",
-            "अरे रिमाइंड",
-            "है रिमाइंड",
-            "हाय रिमाइंड",
-            "ओके रिमाइंड",
-            "हे टैपमाइंड",
-            "हे टैप माइंड",
+            "hey maind",
             "हे माइंड",
+            "हे माईंड",
+            "हे माइन्ड",
             "हेमाइंड",
+            "ये माइंड",
+            "ए माइंड",
+            "अरे माइंड",
+            "है माइंड",
             "हाय माइंड",
-            "ओके माइंड"
+            "ओके माइंड",
+            "हे टैपमाइंड",
+            "हे टैप माइंड"
         )
 
         private val validShortVoiceWords = setOf(

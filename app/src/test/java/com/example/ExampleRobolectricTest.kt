@@ -26,7 +26,10 @@ class ExampleRobolectricTest {
         assertFalse(status.isOverlayEnabled)
 
         assertEquals(com.example.agent.LectureMicSource.PHONE_MIC, com.example.agent.AgentRuntimeState.state.value.lectureMicSource)
-        assertTrue(com.example.agent.BandActivationMode.WAKE_WORD.shortHint.contains("Hey Remind"))
+        assertTrue(com.example.agent.BandActivationMode.WAKE_WORD.shortHint.contains("Hey Mind"))
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isHeyMindWakeWordEnabled)
+        assertEquals(com.example.agent.BandActivationMode.BAND_BUTTON, com.example.agent.AgentRuntimeState.state.value.activationMode)
+        assertFalse(com.example.band.BluetoothBandState().isAppUnlockedForBand)
     }
 
     @Test
@@ -92,5 +95,107 @@ class ExampleRobolectricTest {
         com.example.agent.AgentRuntimeState.setDemoMaxStreamingEnabled(context, false)
         com.example.agent.AgentRuntimeState.setScreenHighlighterEnabled(context, true)
         com.example.agent.AgentRuntimeState.setLectureMicSource(context, com.example.agent.LectureMicSource.PHONE_MIC)
+    }
+
+    @Test
+    fun `geminiNormal selected model updates cleanly from live fetch and preserves user choice`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.ai.AiProviderConfigStore.init(context)
+
+        val initialGeminiCfg = com.example.ai.AiProviderConfig(
+            mode = com.example.ai.AiProviderMode.GEMINI_API,
+            geminiNormalProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("AIzaSyDynamicTestKey1234567890"),
+                baseUrl = com.example.ai.AiProviderConfig.GEMINI_REST_BASE_URL,
+                selectedModel = "",
+                cachedFetchedModels = emptyList()
+            )
+        )
+        com.example.ai.AiProviderConfigStore.updateAndSave(context, initialGeminiCfg, synchronousCommit = true)
+
+        com.example.ai.AiProviderConfigStore.updateFetchedModelsCacheSafely(
+            context = context,
+            targetMode = com.example.ai.AiProviderMode.GEMINI_API,
+            fetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro"),
+            preferredSelectedModelIfBlank = "gemini-2.5-flash"
+        )
+        val afterFirstFetch = com.example.ai.AiProviderConfigStore.current()
+        assertEquals(com.example.ai.AiProviderMode.GEMINI_API, afterFirstFetch.mode)
+        assertEquals("gemini-2.5-flash", afterFirstFetch.geminiNormalProfile.selectedModel)
+
+        // User chooses gemini-2.5-pro; subsequent fetch must preserve user choice
+        com.example.ai.AiProviderConfigStore.updateAndSave(
+            context = context,
+            newConfig = afterFirstFetch.copy(
+                geminiNormalProfile = afterFirstFetch.geminiNormalProfile.copy(selectedModel = "gemini-2.5-pro")
+            ),
+            synchronousCommit = true
+        )
+        com.example.ai.AiProviderConfigStore.updateFetchedModelsCacheSafely(
+            context = context,
+            targetMode = com.example.ai.AiProviderMode.GEMINI_API,
+            fetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro"),
+            preferredSelectedModelIfBlank = "gemini-2.5-flash"
+        )
+        val afterSecondFetch = com.example.ai.AiProviderConfigStore.current()
+        assertEquals("gemini-2.5-pro", afterSecondFetch.geminiNormalProfile.selectedModel)
+        assertEquals("gemini-2.5-pro", com.example.ai.AiProviderConfigStore.resolveEndpoint().selectedModel)
+
+        // Dynamic Gemini models parser filters strictly generateContent chat models & strips "models/" prefix
+        val liveGeminiModelsJson = """
+            {
+              "models": [
+                {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent", "countTokens"]},
+                {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/imagen-3.0-generate-002", "supportedGenerationMethods": ["generateContent"]}
+              ]
+            }
+        """.trimIndent()
+        val parsedGeminiModels = com.example.ai.TapMindDirectAiFallback.parseGeminiModelsResponse(liveGeminiModelsJson)
+        assertEquals(listOf("gemini-2.5-flash", "gemini-2.5-pro"), parsedGeminiModels)
+
+        // Gemini response parser skips internal thought parts and captures functionCall + rawModelContent
+        val geminiTurnJson = org.json.JSONObject(
+            """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "role": "model",
+                    "parts": [
+                      {"text": "Internal thinking...", "thought": true},
+                      {"text": "YouTube खोल रहा हूँ।"},
+                      {"functionCall": {"name": "app_control", "args": {"category": "mode_nav", "action": "dispatch_to_task_mode"}}, "thoughtSignature": "sig_123"}
+                    ]
+                  }
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        val parsedGeminiResp = com.example.ai.TapMindDirectAiFallback.parseGeminiNormalResponse(geminiTurnJson)
+        assertEquals("YouTube खोल रहा हूँ।", parsedGeminiResp.text)
+        assertEquals(1, parsedGeminiResp.functionCalls.size)
+        assertEquals("app_control", parsedGeminiResp.functionCalls[0].optString("name"))
+        assertTrue(parsedGeminiResp.rawModelContent != null)
+
+        val openAiToolDef = org.json.JSONArray().put(
+            org.json.JSONObject()
+                .put("type", "function")
+                .put(
+                    "function",
+                    org.json.JSONObject()
+                        .put("name", "app_control")
+                        .put("description", "Control app")
+                        .put("parameters", org.json.JSONObject().put("type", "object"))
+                )
+        )
+        val convertedGeminiTools = com.example.ai.TapMindDirectAiFallback.convertOpenAiToolsToGeminiTools(openAiToolDef)
+        assertEquals(1, convertedGeminiTools.length())
+        assertEquals(
+            "app_control",
+            convertedGeminiTools.getJSONObject(0).getJSONArray("functionDeclarations").getJSONObject(0).getString("name")
+        )
     }
 }

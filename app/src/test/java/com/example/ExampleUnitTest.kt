@@ -339,7 +339,12 @@ class ExampleUnitTest {
     @Test
     fun aiProviderConfigStore_exposesExclusiveGroqApiRootWithNoHardcodedModel() {
         assertEquals(
-            listOf(AiProviderMode.GROQ_API, AiProviderMode.CUSTOM_BASE_URL, AiProviderMode.GEMINI_TASK_LIVE),
+            listOf(
+                AiProviderMode.GROQ_API,
+                AiProviderMode.GEMINI_API,
+                AiProviderMode.CUSTOM_BASE_URL,
+                AiProviderMode.GEMINI_TASK_LIVE
+            ),
             AiProviderMode.entries
         )
 
@@ -392,6 +397,40 @@ class ExampleUnitTest {
         assertEquals(AiProviderMode.CUSTOM_BASE_URL, roundTripCustom?.mode)
         assertEquals("gemini-2.5-flash", roundTripCustom?.customBaseUrlProfile?.selectedModel)
         assertTrue(roundTripCustom?.customBaseUrlProfile?.cachedFetchedModels?.contains("gemini-2.5-flash") == true)
+
+        // New Normal Mode provider: AiProviderMode.GEMINI_API (zero hardcoded model, isolated from Task Mode)
+        val geminiNormalCfg = defaultCfg.copy(
+            mode = AiProviderMode.GEMINI_API,
+            geminiNormalProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("AIzaSyNormalLiveKey1234567890"),
+                selectedKeyIndex = 0,
+                selectedModel = "gemini-2.5-pro",
+                cachedFetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro"),
+                baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL
+            )
+        )
+        val geminiEp = AiProviderConfigStore.resolveEndpoint(geminiNormalCfg)
+        assertEquals(AiProviderMode.GEMINI_API, geminiEp.mode)
+        assertFalse(geminiEp.useGroqApi)
+        assertEquals("AIzaSyNormalLiveKey1234567890", geminiEp.apiKey)
+        assertEquals(AiProviderConfig.GEMINI_REST_BASE_URL, geminiEp.baseUrl)
+        assertEquals("gemini-2.5-pro", geminiEp.selectedModel)
+
+        val roundTripGemini = AiProviderConfigStore.deserializeConfig(
+            AiProviderConfigStore.serializeConfig(geminiNormalCfg)
+        )
+        assertEquals(AiProviderMode.GEMINI_API, roundTripGemini?.mode)
+        assertEquals("gemini-2.5-pro", roundTripGemini?.geminiNormalProfile?.selectedModel)
+        assertEquals(listOf("gemini-2.5-flash", "gemini-2.5-pro"), roundTripGemini?.geminiNormalProfile?.cachedFetchedModels)
+
+        assertTrue(
+            com.example.ai.TapMindDirectAiFallback.buildGeminiModelsListUrl("AIzaTest")
+                .contains("/v1beta/models?key=AIzaTest")
+        )
+        assertTrue(
+            com.example.ai.TapMindDirectAiFallback.buildGeminiGenerateContentUrl("models/gemini-2.5-flash", "AIzaTest")
+                .contains("/v1beta/models/gemini-2.5-flash:generateContent?key=AIzaTest")
+        )
     }
 
     @Test
@@ -1195,10 +1234,10 @@ class ExampleUnitTest {
         assertEquals("NORMAL", normalSession.modeType)
         assertTrue(taskSession.modeType != normalSession.modeType)
 
-        // Normal AI Mode unlocked by default for immediate testing while keeping phone speaker muted
+        // Strict Mini boost 4 hardware lock active by default until verified MAC connects
         val defaultBandState = com.example.band.BluetoothBandState()
-        assertFalse(defaultBandState.hardwareLockEnabled)
-        assertTrue(defaultBandState.isAppUnlockedForBand)
+        assertTrue(defaultBandState.hardwareLockEnabled)
+        assertFalse(defaultBandState.isAppUnlockedForBand)
         assertFalse(defaultBandState.isAudioOutputPermitted)
     }
 
@@ -1395,26 +1434,27 @@ class ExampleUnitTest {
 
     @Test
     fun heyRemindWakeWordAndVoiceNoiseFilter_workAccurately() {
-        val r1 = TapMindVoiceController.detectHeyMindWakeWord("Hey Remind")
+        val r1 = TapMindVoiceController.detectHeyMindWakeWord("Hey Mind")
         assertTrue(r1.detected)
         assertEquals("", r1.inlineCommand)
 
-        val r2 = TapMindVoiceController.detectHeyMindWakeWord("Hey Remind Chrome open karo")
+        val r2 = TapMindVoiceController.detectHeyMindWakeWord("Hey Mind Chrome open karo")
         assertTrue(r2.detected)
         assertEquals("Chrome open karo", r2.inlineCommand)
 
-        val r3 = TapMindVoiceController.detectHeyMindWakeWord("हे रिमाइंड, यूट्यूब चलाओ")
+        val r3 = TapMindVoiceController.detectHeyMindWakeWord("हे माइंड, यूट्यूब चलाओ")
         assertTrue(r3.detected)
         assertEquals("यूट्यूब चलाओ", r3.inlineCommand)
 
-        val r4 = TapMindVoiceController.detectHeyMindWakeWord("hey rewind open settings")
+        val r4 = TapMindVoiceController.detectHeyMindWakeWord("hey mined open settings")
         assertTrue(r4.detected)
         assertEquals("open settings", r4.inlineCommand)
 
-        val r5 = TapMindVoiceController.detectHeyMindWakeWord("ये रिमाइंड")
+        val r5 = TapMindVoiceController.detectHeyMindWakeWord("ये माइंड")
         assertTrue(r5.detected)
 
-        assertFalse(TapMindVoiceController.detectHeyMindWakeWord("Please remind me tomorrow at 8").detected)
+        assertFalse(TapMindVoiceController.detectHeyMindWakeWord("Please mind the gap tomorrow at 8").detected)
+        assertFalse(TapMindVoiceController.detectHeyMindWakeWord("Hey Remind").detected)
 
         // Noise / filler utterances are rejected cleanly
         assertFalse(TapMindVoiceController.isValidVoiceUtterance(""))
@@ -2048,8 +2088,8 @@ class ExampleUnitTest {
         var triple = 0
         var scheduled: (() -> Unit)? = null
         val router = com.example.band.BandButtonTapRouter(
-            tapWindowMs = 480L,
-            bounceDebounceMs = 65L,
+            tapWindowMs = 0L,
+            bounceDebounceMs = 110L,
             scheduleFlush = { _, action -> scheduled = action },
             cancelPendingFlush = { scheduled = null },
             onSingleTap = { single++ },
@@ -2057,30 +2097,90 @@ class ExampleUnitTest {
             onTripleTap = { triple++ }
         )
 
-        // Hardware bounce ignored -> single tap fires
-        router.registerTap(nowMs = 1000L)
-        router.registerTap(nowMs = 1020L)
-        scheduled?.invoke()
+        // 0ms immediate single click + sub-110ms electrical bounce ignored
+        assertEquals(1, router.registerTap(nowMs = 1000L))
+        assertEquals(0, router.registerTap(nowMs = 1045L))
         assertEquals(1, single)
         assertEquals(0, dbl)
         assertEquals(0, triple)
+        assertEquals(null, scheduled)
 
-        // Double tap -> Emergency SOS
-        router.reset()
-        router.registerTap(nowMs = 2000L)
-        router.registerTap(nowMs = 2180L)
-        scheduled?.invoke()
-        assertEquals(1, single)
-        assertEquals(1, dbl)
+        // 2nd deliberate click after debounce triggers immediately (Push-to-Talk stop toggle)
+        assertEquals(1, router.registerTap(nowMs = 1220L))
+        assertEquals(2, single)
+        assertEquals(0, dbl)
         assertEquals(0, triple)
 
-        // Triple tap -> Offline battery/time status (immediate)
-        router.reset()
-        router.registerTap(nowMs = 3000L)
-        router.registerTap(nowMs = 3160L)
-        router.registerTap(nowMs = 3320L)
-        assertEquals(1, triple)
-        assertEquals(null, scheduled)
+        // Strict offline voice commands: ONLY exact "1" or "2" trigger offline SOS/Status; phrases route to AI
+        assertEquals(
+            com.example.band.StrictOfflineVoiceCommand.OFFLINE_SOS,
+            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("1")
+        )
+        assertEquals(
+            com.example.band.StrictOfflineVoiceCommand.OFFLINE_SOS,
+            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("एक!")
+        )
+        assertEquals(
+            com.example.band.StrictOfflineVoiceCommand.OFFLINE_SOS,
+            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("One")
+        )
+        assertEquals(
+            com.example.band.StrictOfflineVoiceCommand.OFFLINE_STATUS,
+            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("2")
+        )
+        assertEquals(
+            com.example.band.StrictOfflineVoiceCommand.OFFLINE_STATUS,
+            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("दो।")
+        )
+        assertEquals(
+            com.example.band.StrictOfflineVoiceCommand.OFFLINE_STATUS,
+            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("two")
+        )
+        assertEquals(
+            com.example.band.StrictOfflineVoiceCommand.NONE,
+            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("1 alarm lagao")
+        )
+        assertEquals(
+            com.example.band.StrictOfflineVoiceCommand.NONE,
+            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("2 number par call karo")
+        )
+        assertEquals(
+            com.example.band.StrictOfflineVoiceCommand.NONE,
+            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("aaj mausam kaisa hai")
+        )
+
+        // Strict Bluetooth hardware lock constants & anti-spoofing MAC check
+        assertEquals("Mini boost 4", com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME)
+        assertEquals("41:42:1B:85:1D:85", com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC)
+        assertFalse(com.example.band.BluetoothBandState().isAppUnlockedForBand)
+        assertTrue(
+            com.example.band.TapMindBluetoothBandManager.matchesAuthorizedBand(
+                deviceName = "Mini boost 4",
+                deviceAddress = "41:42:1b:85:1d:85",
+                authorizedName = "Mini boost 4",
+                authorizedAddress = "41:42:1B:85:1D:85",
+                hardwareLockEnabled = true
+            )
+        )
+        // Spoofed device with identical name "Mini boost 4" but different MAC must be rejected
+        assertFalse(
+            com.example.band.TapMindBluetoothBandManager.matchesAuthorizedBand(
+                deviceName = "Mini boost 4",
+                deviceAddress = "AA:BB:CC:DD:EE:FF",
+                authorizedName = "Mini boost 4",
+                authorizedAddress = "41:42:1B:85:1D:85",
+                hardwareLockEnabled = true
+            )
+        )
+        assertFalse(
+            com.example.band.TapMindBluetoothBandManager.matchesAuthorizedBand(
+                deviceName = "Mini boost 4",
+                deviceAddress = "02:00:00:00:00:00",
+                authorizedName = "Mini boost 4",
+                authorizedAddress = "41:42:1B:85:1D:85",
+                hardwareLockEnabled = true
+            )
+        )
 
         // Synthesized BT cue tones produce valid even-byte 16-bit PCM
         for (tone in com.example.band.BandCueTone.values()) {

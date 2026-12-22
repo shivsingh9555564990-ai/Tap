@@ -127,7 +127,7 @@ class NormalLiveWebSocketEngine(
                 appendLine("     c) If another task is already running, TapMind automatically puts this new task in the sequential queue so it starts cleanly AFTER the current task finishes. Reply in 1-2 short sentences.")
                 appendLine(dualBrainArchitectureRules)
             } else {
-                appendLine("7. EXTERNAL PHONE UI AUTOMATION: You control ALL features inside TapMind directly via `app_control`. If the user asks to automate an external app on the phone screen (like tapping inside WhatsApp/YouTube/Chrome/Settings), dispatch a rich 6-part execution blueprint via `dispatch_to_task_mode` (or switch via `switch_to_task_mode`).")
+                appendLine("7. AUTOMATIC NORMAL-TO-TASK HANDOFF: Every request enters Normal AI by default! Handle casual chat, live Google searches, and in-app TapMind features (`app_control`) yourself directly. Whenever the user asks to automate ANY EXTERNAL phone app, browser, call, message, media playback, booking, or system setting (like WhatsApp, YouTube, Chrome, Instagram, Phone, Settings, WiFi/Bluetooth, clicking/scrolling outside TapMind), IMMEDIATELY call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=<DETAILED 6-PART BLUEPRINT>, label=<SHORT TITLE>)` right now — NEVER ask the user to manually switch to Task Mode!")
                 appendLine(dualBrainArchitectureRules)
             }
             if (activeRunningTaskContext.isNotBlank()) {
@@ -170,6 +170,16 @@ class NormalLiveWebSocketEngine(
                     fallbackNote = TapMindDirectAiFallback.missingSetupGuidanceHindi()
                 )
             }
+            if (endpoint.mode == AiProviderMode.GEMINI_API && endpoint.apiKeys.isEmpty()) {
+                isConnectedFlag = false
+                return@withLock NormalLiveConnectInfo(
+                    connected = false,
+                    modelName = activeModelName,
+                    latencyMs = 0L,
+                    googleSearchEnabled = true,
+                    fallbackNote = TapMindDirectAiFallback.missingGeminiNormalSetupGuidanceHindi()
+                )
+            }
 
             val resolvedLiveModel = runCatching {
                 TapMindDirectAiFallback.resolveActiveNormalEndpointModelOrFetchLive()
@@ -186,9 +196,16 @@ class NormalLiveWebSocketEngine(
         }
     }
 
+    private fun providerDisplayName(mode: AiProviderMode): String = when (mode) {
+        AiProviderMode.GEMINI_API -> "Gemini AI"
+        AiProviderMode.CUSTOM_BASE_URL -> "SuperAvon"
+        AiProviderMode.GROQ_API,
+        AiProviderMode.GEMINI_TASK_LIVE -> "Groq"
+    }
+
     /**
-     * Sends a single non-streaming OpenAI-compatible `/chat/completions` request using the user's
-     * selected live model (via Custom Base URL or Groq API) and returns the complete response.
+     * Sends a single non-streaming request using the user's selected live model
+     * (Groq API, Gemini REST API, or Custom Base URL) and returns the complete response.
      */
     suspend fun sendTurnAndAwaitReply(
         userMessage: String,
@@ -199,7 +216,7 @@ class NormalLiveWebSocketEngine(
     ): NormalAiTurnResult = withContext(Dispatchers.IO) {
         val cleanInput = userMessage.trim()
         val endpointNow = AiProviderConfigStore.resolveEndpoint()
-        val providerTag = if (endpointNow.mode == AiProviderMode.CUSTOM_BASE_URL) "SuperAvon" else "Groq"
+        val providerTag = providerDisplayName(endpointNow.mode)
         if (cleanInput.isBlank()) {
             return@withContext NormalAiTurnResult(
                 displayText = "कृपया कुछ बोलिए या लिखिए।",
@@ -210,9 +227,12 @@ class NormalLiveWebSocketEngine(
 
         turnMutex.withLock {
             val endpoint = AiProviderConfigStore.resolveEndpoint()
-            val activeProviderName = if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL) "SuperAvon" else "Groq"
+            val activeProviderName = providerDisplayName(endpoint.mode)
             if (endpoint.mode == AiProviderMode.GROQ_API && endpoint.apiKeys.isEmpty()) {
                 throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
+            }
+            if (endpoint.mode == AiProviderMode.GEMINI_API && endpoint.apiKeys.isEmpty()) {
+                throw IllegalStateException(TapMindDirectAiFallback.missingGeminiNormalSetupGuidanceHindi())
             }
 
             val orderedKeys: List<String> = if (endpoint.apiKeys.isEmpty()) {
@@ -253,6 +273,21 @@ class NormalLiveWebSocketEngine(
 
             val toolsArray = if (isTranslator) null else buildOpenAiToolsArray()
             val temperature = if (isTranslator) 0.2 else 0.45
+
+            if (endpoint.mode == AiProviderMode.GEMINI_API) {
+                return@withLock executeGeminiNormalTurn(
+                    cleanInput = cleanInput,
+                    orderedKeys = orderedKeys,
+                    initialModelId = modelId,
+                    systemPrompt = systemPrompt,
+                    openAiToolsArray = toolsArray,
+                    temperature = temperature,
+                    isTranslator = isTranslator,
+                    translatorDirection = translatorDirection,
+                    activeProviderName = activeProviderName,
+                    onPartialText = onPartialText
+                )
+            }
 
             var lastErr: Throwable? = null
             for (apiKey in orderedKeys) {
@@ -542,6 +577,281 @@ class NormalLiveWebSocketEngine(
                 lastErr
             )
         }
+    }
+
+    private suspend fun executeNormalToolCall(
+        callName: String,
+        argsObj: JSONObject,
+        cleanInput: String,
+        onPartialText: (String) -> Unit
+    ): Pair<String, LiveGoogleSearchResult?> {
+        return when {
+            callName == TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH ||
+                callName == "google_search" -> {
+                val query = argsObj.optString("query").trim().ifBlank { cleanInput }
+                activeTurnUsedGoogleSearch = true
+                onLiveSearchStatus?.invoke("🌐 Live Google Search: $query...")
+                runCatching { onPartialText("🌐 Google Search कर रहा हूँ: \"$query\"...") }
+                val searchRes = withTimeoutOrNull(9_500L) {
+                    TapMindLiveGoogleSearchEngine.searchLiveGoogle(query)
+                } ?: LiveGoogleSearchResult(
+                    query = query,
+                    summaryText = "Live Google search timed out after 9.5 seconds.",
+                    succeeded = false,
+                    groundedViaWeb = false
+                )
+                activeTurnSearchSucceeded = searchRes.succeeded && searchRes.groundedViaWeb
+                onLiveSearchStatus?.invoke("")
+                val payload = JSONObject()
+                    .put("status", if (searchRes.succeeded) "ok" else "error")
+                    .put("query", query)
+                    .put("results", searchRes.toToolPayloadText(maxChars = 2500))
+                    .toString()
+                payload to searchRes
+            }
+
+            callName == "app_control" -> {
+                val category = argsObj.optString("category").trim()
+                val actionName = argsObj.optString("action").trim()
+                val outcome = runCatching {
+                    onAppControlCall?.invoke(category, actionName, argsObj)
+                        ?: JSONObject()
+                            .put("status", "error")
+                            .put("message", "App control handler unavailable")
+                            .toString()
+                }.getOrElse { err ->
+                    JSONObject()
+                        .put("status", "error")
+                        .put("message", "Error: ${err.message ?: "Unknown"}")
+                        .toString()
+                }
+                val formatted = if (outcome.trimStart().startsWith("{")) {
+                    outcome
+                } else {
+                    JSONObject()
+                        .put("status", "ok")
+                        .put("category", category)
+                        .put("action", actionName)
+                        .put("result", outcome)
+                        .toString()
+                }
+                formatted to null
+            }
+
+            callName == "phone_utility" -> {
+                val utilAction = argsObj.optString("action").trim()
+                val minutesArg = argsObj.takeIf { it.has("minutes") && !it.isNull("minutes") }
+                    ?.optInt("minutes")
+                val labelArg = argsObj.optString("label").trim().takeIf { it.isNotBlank() }
+                val dirArg = argsObj.optString("direction").trim().takeIf { it.isNotBlank() }
+                val utilOutcome = runCatching {
+                    onPhoneUtilityCall?.invoke(utilAction, minutesArg, labelArg, dirArg)
+                        ?: "Utility handler unavailable"
+                }.getOrElse { "Error: ${it.message}" }
+                val formatted = JSONObject()
+                    .put("status", "ok")
+                    .put("action", utilAction)
+                    .put("result", utilOutcome)
+                    .toString()
+                formatted to null
+            }
+
+            callName == "save_memory" -> {
+                val memKey = argsObj.optString("key").trim()
+                val memVal = argsObj.optString("value").trim()
+                if (memKey.isNotBlank() && memVal.isNotBlank()) {
+                    runCatching { onSaveMemoryCall?.invoke(memKey, memVal) }
+                }
+                val formatted = JSONObject()
+                    .put("status", "saved")
+                    .put("key", memKey)
+                    .put("value", memVal)
+                    .toString()
+                formatted to null
+            }
+
+            else -> JSONObject().put("status", "unsupported_tool").toString() to null
+        }
+    }
+
+    private suspend fun executeGeminiNormalTurn(
+        cleanInput: String,
+        orderedKeys: List<String>,
+        initialModelId: String,
+        systemPrompt: String,
+        openAiToolsArray: JSONArray?,
+        temperature: Double,
+        isTranslator: Boolean,
+        translatorDirection: TranslatorDirection,
+        activeProviderName: String,
+        onPartialText: (String) -> Unit
+    ): NormalAiTurnResult {
+        var modelId = initialModelId
+        var recoveredUnavailableModel = false
+        val geminiTools = openAiToolsArray?.let {
+            TapMindDirectAiFallback.convertOpenAiToolsToGeminiTools(it)
+        }
+        var lastErr: Throwable? = null
+
+        for (apiKey in orderedKeys) {
+            val t0 = System.currentTimeMillis()
+            try {
+                val contents = JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", cleanInput)))
+                )
+                var finalRawText = ""
+                var allowTools = geminiTools != null
+                var lastSearchRes: LiveGoogleSearchResult? = null
+
+                for (round in 0..4) {
+                    val reqBody = JSONObject().apply {
+                        if (systemPrompt.isNotBlank()) {
+                            put(
+                                "systemInstruction",
+                                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+                            )
+                        }
+                        put("contents", contents)
+                        put("generationConfig", JSONObject().put("temperature", temperature))
+                        if (allowTools && geminiTools != null) {
+                            put("tools", geminiTools)
+                        }
+                    }
+
+                    val respJson = try {
+                        TapMindDirectAiFallback.executeGeminiNormalGenerateContent(
+                            client = TapMindDirectAiFallback.restHttpClient,
+                            apiKey = apiKey,
+                            modelId = modelId,
+                            requestBodyJson = reqBody.toString()
+                        )
+                    } catch (httpErr: TapMindDirectAiFallback.GroqHttpException) {
+                        if (TapMindDirectAiFallback.isModelUnavailableError(httpErr) && !recoveredUnavailableModel) {
+                            val fetched = TapMindDirectAiFallback.fetchGeminiNormalModels(listOf(apiKey), 0).getOrNull()
+                            val replacement = fetched?.models?.firstOrNull { !it.equals(modelId, ignoreCase = true) }
+                                ?: fetched?.models?.firstOrNull()
+                            if (!replacement.isNullOrBlank()) {
+                                modelId = replacement
+                                activeModelName = replacement
+                                recoveredUnavailableModel = true
+                                AiProviderConfigStore.updateInMemoryOnly(
+                                    fetchedModels = fetched?.models.orEmpty(),
+                                    selectedModel = replacement,
+                                    targetMode = AiProviderMode.GEMINI_API
+                                )
+                                com.example.agent.AgentRuntimeState.update {
+                                    it.copy(activeModel = AiProviderConfigStore.current().shortBadgeLabel())
+                                }
+                                continue
+                            }
+                        }
+                        if (allowTools &&
+                            httpErr.statusCode == 400 &&
+                            (httpErr.rawBody.contains("tool", ignoreCase = true) ||
+                                httpErr.rawBody.contains("function", ignoreCase = true) ||
+                                httpErr.rawBody.contains("declaration", ignoreCase = true))
+                        ) {
+                            Log.w(TAG, "$activeProviderName model $modelId rejected tool schema; retrying cleanly without tools")
+                            allowTools = false
+                            continue
+                        }
+                        if ((httpErr.statusCode == 413 || httpErr.statusCode == 429) &&
+                            lastSearchRes != null && lastSearchRes.succeeded
+                        ) {
+                            finalRawText = lastSearchRes.summaryText
+                            break
+                        }
+                        throw httpErr
+                    } catch (ioErr: IOException) {
+                        if (lastSearchRes != null && lastSearchRes.succeeded) {
+                            finalRawText = lastSearchRes.summaryText
+                            break
+                        }
+                        throw ioErr
+                    }
+
+                    val parsed = TapMindDirectAiFallback.parseGeminiNormalResponse(respJson)
+                    if (parsed.functionCalls.isNotEmpty() && round < 3) {
+                        if (parsed.rawModelContent != null) {
+                            // Preserve exact model Content (including thoughtSignature) for multi-turn functionResponse!
+                            contents.put(parsed.rawModelContent)
+                        }
+                        val responseParts = JSONArray()
+                        var ranWebSearchThisRound = false
+                        for (fc in parsed.functionCalls) {
+                            val callName = fc.optString("name").trim()
+                            val argsObj = fc.optJSONObject("args") ?: JSONObject()
+                            val (toolPayloadStr, searchRes) = executeNormalToolCall(
+                                callName = callName,
+                                argsObj = argsObj,
+                                cleanInput = cleanInput,
+                                onPartialText = onPartialText
+                            )
+                            if (searchRes != null) {
+                                lastSearchRes = searchRes
+                                ranWebSearchThisRound = true
+                            }
+                            val responseObj = runCatching { JSONObject(toolPayloadStr) }
+                                .getOrElse { JSONObject().put("result", toolPayloadStr) }
+                            responseParts.put(
+                                JSONObject().put(
+                                    "functionResponse",
+                                    JSONObject()
+                                        .put("name", callName)
+                                        .put("response", responseObj)
+                                )
+                            )
+                        }
+                        contents.put(JSONObject().put("role", "user").put("parts", responseParts))
+                        if (ranWebSearchThisRound) {
+                            allowTools = false
+                        }
+                        continue
+                    }
+
+                    finalRawText = parsed.text
+                    break
+                }
+
+                if (finalRawText.isBlank()) {
+                    if (lastSearchRes != null && lastSearchRes.succeeded && lastSearchRes.summaryText.isNotBlank()) {
+                        finalRawText = lastSearchRes.summaryText
+                    } else {
+                        throw IOException("Empty response from $activeProviderName ($modelId)")
+                    }
+                }
+
+                lastConnectLatencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                isConnectedFlag = true
+
+                if (isTranslator) {
+                    val cleanTranslation = finalRawText.trim()
+                    val spokenLang = if (translatorDirection == TranslatorDirection.HI_TO_EN) "en-IN" else "hi-IN"
+                    return NormalAiTurnResult(
+                        displayText = "🌐 ${translatorDirection.label}\n$cleanTranslation",
+                        spokenText = cleanTranslation,
+                        spokenLanguageTag = spokenLang,
+                        modelUsed = "$activeProviderName ⚡ ${AiProviderConfig.shortModelDisplayName(modelId)} • Translator"
+                    )
+                }
+
+                return finalizeSingleShotReply(finalRawText, modelId, activeProviderName)
+            } catch (ce: CancellationException) {
+                onLiveSearchStatus?.invoke("")
+                throw ce
+            } catch (t: Throwable) {
+                onLiveSearchStatus?.invoke("")
+                lastErr = t
+                Log.w(TAG, "Normal Mode $activeProviderName ($modelId) turn failed: ${t.message}")
+            }
+        }
+
+        throw IllegalStateException(
+            "$activeProviderName ($modelId) error: ${lastErr?.message ?: "Connection failed"}",
+            lastErr
+        )
     }
 
     private suspend fun finalizeSingleShotReply(

@@ -139,6 +139,7 @@ import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -405,6 +406,30 @@ fun TapMindChatScreen(
             val targetIdx = (displayedMessages.size - 1).coerceAtLeast(0)
             runCatching { activeListState.scrollToItem(targetIdx) }
         }
+    }
+
+    if (!bandState.isAppUnlockedForBand) {
+        UnauthorizedDeviceLockScreen(
+            bandState = bandState,
+            permissionStatus = permissionStatus,
+            onRequestBluetoothPermission = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    bluetoothPermissionLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.BLUETOOTH_CONNECT,
+                            Manifest.permission.BLUETOOTH_SCAN
+                        )
+                    )
+                }
+            },
+            onOpenBluetoothSettings = { PermissionUtils.openBluetoothSettingsDirect(context) },
+            onRefreshVerification = {
+                viewModel.refreshPermissions()
+                viewModel.refreshBandState()
+            },
+            modifier = modifier
+        )
+        return
     }
 
     Scaffold(
@@ -882,7 +907,7 @@ fun TapMindChatScreen(
                                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                                             ) {
                                                 Text(
-                                                    text = "⚡ GROQ AI (${liveState.normalLiveWsModel.ifBlank { providerConfig.selectedModel }})",
+                                                    text = "⚡ ${com.example.ai.AiProviderConfigStore.detectProviderLabel(providerConfig)} (${liveState.normalLiveWsModel.ifBlank { providerConfig.selectedModel }})",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = TapMindCyan,
                                                     fontWeight = FontWeight.Bold
@@ -1252,7 +1277,7 @@ private fun TapMindQuickControlDock(
                 }
             }
 
-            // 2. Compact "Hey Remind" Background Wake Word Pill
+            // 2. Compact "Hey Mind" Background Wake Word Pill
             val wakeOn = liveState.isHeyMindWakeWordEnabled
             Surface(
                 modifier = Modifier
@@ -1274,16 +1299,16 @@ private fun TapMindQuickControlDock(
                 ) {
                     Icon(
                         imageVector = Icons.Default.RecordVoiceOver,
-                        contentDescription = "Hey Remind Wake Word",
+                        contentDescription = "Hey Mind Wake Word",
                         tint = if (wakeOn) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(15.dp)
                     )
                     val wakeActivelyListening = wakeOn && liveState.isWakeWordListening
                     Text(
                         text = when {
-                            wakeActivelyListening -> "Remind ●"
-                            wakeOn -> "Remind ON"
-                            else -> "Remind"
+                            wakeActivelyListening -> "Mind ●"
+                            wakeOn -> "Mind ON"
+                            else -> "Hey Mind"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
@@ -1338,12 +1363,13 @@ private fun TapMindQuickControlDock(
 
         // Ultra-slim status line showing per-mode AI engine state
         if (isLiveConnected) {
+            val resolvedNow = com.example.ai.AiProviderConfigStore.resolveEndpoint()
             val activeModelName = com.example.ai.AiProviderConfig.shortModelDisplayName(
-                liveModel.ifBlank { com.example.ai.AiProviderConfigStore.resolveEndpoint().selectedModel }
+                liveModel.ifBlank { resolvedNow.selectedModel }
             )
             Text(
                 text = if (isNormalTab) {
-                    "⚡ Normal AI Ready (Groq • $activeModelName)"
+                    "⚡ Normal AI Ready (${resolvedNow.providerLabel} • $activeModelName)"
                 } else {
                     "⚡ Task Mode Ready (Gemini 4 Live • $activeModelName)"
                 },
@@ -1615,7 +1641,7 @@ private fun PermissionRedirectBanner(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Top HUD Bar Overlay (\"Hey Remind\")",
+                            text = "Top HUD Bar Overlay (\"Hey Mind\")",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
@@ -1850,7 +1876,7 @@ private fun PermissionRedirectBanner(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Keep \"Hey Remind\" listening even when app is closed",
+                                text = "Keep \"Hey Mind\" listening only when you explicitly turn it ON",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -2681,4 +2707,183 @@ private fun AlarmRingingBanner(
 private fun formatTimestamp(timestamp: Long): String {
     val sdf = SimpleDateFormat("hh:mm a", Locale.getDefault())
     return sdf.format(Date(timestamp))
+}
+
+@Composable
+private fun UnauthorizedDeviceLockScreen(
+    bandState: BluetoothBandState,
+    permissionStatus: PermissionStatusReport,
+    onRequestBluetoothPermission: () -> Unit,
+    onOpenBluetoothSettings: () -> Unit,
+    onRefreshVerification: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxSize()
+            .testTag("unauthorized_device_lock_screen"),
+        color = MaterialTheme.colorScheme.background
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 460.dp),
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.5.dp, TapMindErrorRose.copy(alpha = 0.7f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(68.dp)
+                            .clip(CircleShape)
+                            .background(TapMindErrorRose.copy(alpha = 0.16f))
+                            .border(1.5.dp, TapMindErrorRose.copy(alpha = 0.55f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = "Unverified Device Locked",
+                            tint = TapMindErrorRose,
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+
+                    Text(
+                        text = "UNVERIFIED DEVICE",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = TapMindErrorRose
+                    )
+
+                    Text(
+                        text = "यह ऐप केवल अधिकृत हार्डवेयर डिवाइस से वेरीफाइड होने के बाद ही खुलेगा। कोई अन्य फोन या ब्लूटूथ डिवाइस इसे एक्सेस नहीं कर सकता।",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.45f))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Required Verified Hardware:",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TapMindCyan,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Device: ${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "MAC Address: ${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = TapMindSuccessGreen
+                            )
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = TapMindErrorRose.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, TapMindErrorRose.copy(alpha = 0.4f))
+                    ) {
+                        Text(
+                            text = bandState.statusSummary,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TapMindErrorRose,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+
+                    if (!permissionStatus.isBluetoothEnabled) {
+                        Button(
+                            onClick = onRequestBluetoothPermission,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("lock_grant_bluetooth_button"),
+                            colors = ButtonDefaults.buttonColors(containerColor = TapMindCyan),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Bluetooth,
+                                contentDescription = null,
+                                tint = Color(0xFF080D1A)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Allow Bluetooth Verification",
+                                color = Color(0xFF080D1A),
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenBluetoothSettings,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("lock_open_bt_settings_button"),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("Bluetooth Settings", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+
+                        Button(
+                            onClick = onRefreshVerification,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("lock_verify_refresh_button"),
+                            colors = ButtonDefaults.buttonColors(containerColor = TapMindCyan),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Verify",
+                                tint = Color(0xFF080D1A),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Verify Now",
+                                color = Color(0xFF080D1A),
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

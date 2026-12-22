@@ -100,10 +100,10 @@ fun AiProviderSettingsSheet(
 
     var selectedNormalProviderMode by remember {
         mutableStateOf(
-            if (currentConfig.mode == AiProviderMode.CUSTOM_BASE_URL) {
-                AiProviderMode.CUSTOM_BASE_URL
-            } else {
-                AiProviderMode.GROQ_API
+            when (currentConfig.mode) {
+                AiProviderMode.GEMINI_API -> AiProviderMode.GEMINI_API
+                AiProviderMode.CUSTOM_BASE_URL -> AiProviderMode.CUSTOM_BASE_URL
+                else -> AiProviderMode.GROQ_API
             }
         )
     }
@@ -133,6 +133,20 @@ fun AiProviderSettingsSheet(
         mutableStateOf(currentConfig.groqProfile.selectedModel)
     }
 
+    // Dedicated Normal Mode Gemini AI Key Vault & dynamic live-fetched model state (ZERO hardcode)
+    val geminiNormalKeys = remember {
+        mutableStateListOf<String>().apply {
+            val saved = currentConfig.geminiNormalProfile.apiKeys
+            if (saved.isEmpty()) add("") else addAll(saved)
+        }
+    }
+    var geminiNormalSelectedKeyIdx by remember {
+        mutableIntStateOf(currentConfig.geminiNormalProfile.selectedKeyIndex.coerceAtLeast(0))
+    }
+    var geminiNormalSelectedModelId by remember {
+        mutableStateOf(currentConfig.geminiNormalProfile.selectedModel)
+    }
+
     // Dedicated Custom Base URL profile state (for Normal AI & Floating Orb)
     var customBaseUrlInput by remember {
         mutableStateOf(
@@ -147,18 +161,35 @@ fun AiProviderSettingsSheet(
     }
 
     var userPickedGroqModel by remember { mutableStateOf(false) }
+    var userPickedGeminiNormalModel by remember { mutableStateOf(false) }
     var userPickedCustomModel by remember { mutableStateOf(false) }
 
+    val isGeminiNormalSelected = selectedNormalProviderMode == AiProviderMode.GEMINI_API
     val isCustomUrlSelected = selectedNormalProviderMode == AiProviderMode.CUSTOM_BASE_URL
-    val selectedModelId = if (isCustomUrlSelected) customSelectedModelId else groqSelectedModelId
+    val isGroqSelected = selectedNormalProviderMode == AiProviderMode.GROQ_API
+
+    val selectedModelId = when (selectedNormalProviderMode) {
+        AiProviderMode.GEMINI_API -> geminiNormalSelectedModelId
+        AiProviderMode.CUSTOM_BASE_URL -> customSelectedModelId
+        AiProviderMode.GROQ_API,
+        AiProviderMode.GEMINI_TASK_LIVE -> groqSelectedModelId
+    }
     fun updateSelectedModelId(newId: String) {
         val clean = newId.trim()
-        if (isCustomUrlSelected) {
-            customSelectedModelId = clean
-            userPickedCustomModel = true
-        } else {
-            groqSelectedModelId = clean
-            userPickedGroqModel = true
+        when (selectedNormalProviderMode) {
+            AiProviderMode.GEMINI_API -> {
+                geminiNormalSelectedModelId = clean
+                userPickedGeminiNormalModel = true
+            }
+            AiProviderMode.CUSTOM_BASE_URL -> {
+                customSelectedModelId = clean
+                userPickedCustomModel = true
+            }
+            AiProviderMode.GROQ_API,
+            AiProviderMode.GEMINI_TASK_LIVE -> {
+                groqSelectedModelId = clean
+                userPickedGroqModel = true
+            }
         }
     }
 
@@ -166,6 +197,7 @@ fun AiProviderSettingsSheet(
     var showCustomModelBox by remember { mutableStateOf(false) }
     var customModelInput by remember { mutableStateOf("") }
     var showKeysPlaintext by remember { mutableStateOf(false) }
+    var lastAutoFetchedGeminiKey by remember { mutableStateOf("") }
 
     val availableGroqModels = remember(
         fetchedModelsByProvider,
@@ -176,6 +208,23 @@ fun AiProviderSettingsSheet(
         val cached = currentConfig.groqProfile.cachedFetchedModels
         val base = live.ifEmpty { cached }.map { it.trim() }.filter { it.isNotBlank() }
         val cleanSel = groqSelectedModelId.trim()
+        buildList {
+            if (cleanSel.isNotBlank() && base.none { it == cleanSel }) {
+                add(cleanSel)
+            }
+            addAll(base)
+        }.distinct()
+    }
+
+    val availableGeminiNormalModels = remember(
+        fetchedModelsByProvider,
+        currentConfig.geminiNormalProfile.cachedFetchedModels,
+        geminiNormalSelectedModelId
+    ) {
+        val live = fetchedModelsByProvider[AiProviderMode.GEMINI_API].orEmpty()
+        val cached = currentConfig.geminiNormalProfile.cachedFetchedModels
+        val base = live.ifEmpty { cached }.map { it.trim() }.filter { it.isNotBlank() }
+        val cleanSel = geminiNormalSelectedModelId.trim()
         buildList {
             if (cleanSel.isNotBlank() && base.none { it == cleanSel }) {
                 add(cleanSel)
@@ -201,7 +250,12 @@ fun AiProviderSettingsSheet(
         }.distinct()
     }
 
-    val availableModels = if (isCustomUrlSelected) availableCustomModels else availableGroqModels
+    val availableModels = when (selectedNormalProviderMode) {
+        AiProviderMode.GEMINI_API -> availableGeminiNormalModels
+        AiProviderMode.CUSTOM_BASE_URL -> availableCustomModels
+        AiProviderMode.GROQ_API,
+        AiProviderMode.GEMINI_TASK_LIVE -> availableGroqModels
+    }
 
     val filteredModels = remember(availableModels, modelSearchQuery) {
         val q = modelSearchQuery.trim().lowercase()
@@ -211,15 +265,24 @@ fun AiProviderSettingsSheet(
     fun buildDraftConfig(): AiProviderConfig {
         val rawGroqKeys = groqKeys.toList()
         val safeGroqIdx = if (rawGroqKeys.isEmpty()) 0 else groqSelectedKeyIdx.coerceIn(0, rawGroqKeys.lastIndex)
+        val rawGemNormKeys = geminiNormalKeys.toList()
+        val safeGemNormIdx = if (rawGemNormKeys.isEmpty()) 0 else geminiNormalSelectedKeyIdx.coerceIn(0, rawGemNormKeys.lastIndex)
         val rawGeminiKeys = geminiTaskKeys.toList()
         val safeGeminiIdx = if (rawGeminiKeys.isEmpty()) 0 else geminiSelectedKeyIdx.coerceIn(0, rawGeminiKeys.lastIndex)
         val pendingCustomTyped = if (showCustomModelBox) customModelInput.trim() else ""
-        val chosenGroq = (if (!isCustomUrlSelected && pendingCustomTyped.isNotBlank()) {
+        val chosenGroq = (if (isGroqSelected && pendingCustomTyped.isNotBlank()) {
             pendingCustomTyped
         } else {
             groqSelectedModelId.trim()
         }).ifBlank {
             availableGroqModels.firstOrNull().orEmpty()
+        }
+        val chosenGeminiNormal = (if (isGeminiNormalSelected && pendingCustomTyped.isNotBlank()) {
+            pendingCustomTyped
+        } else {
+            geminiNormalSelectedModelId.trim()
+        }).ifBlank {
+            availableGeminiNormalModels.firstOrNull().orEmpty()
         }
         val chosenCustom = (if (isCustomUrlSelected && pendingCustomTyped.isNotBlank()) {
             pendingCustomTyped
@@ -232,6 +295,11 @@ fun AiProviderSettingsSheet(
             listOf(chosenGroq) + availableGroqModels
         } else {
             availableGroqModels
+        }
+        val mergedGemNormList = if (chosenGeminiNormal.isNotBlank() && availableGeminiNormalModels.none { it == chosenGeminiNormal }) {
+            listOf(chosenGeminiNormal) + availableGeminiNormalModels
+        } else {
+            availableGeminiNormalModels
         }
         val mergedCustomList = if (chosenCustom.isNotBlank() && availableCustomModels.none { it == chosenCustom }) {
             listOf(chosenCustom) + availableCustomModels
@@ -251,6 +319,13 @@ fun AiProviderSettingsSheet(
                 cachedFetchedModels = mergedGroqList,
                 baseUrl = AiProviderConfig.GROQ_BASE_URL
             ),
+            geminiNormalProfile = ProviderProfileConfig(
+                apiKeys = rawGemNormKeys,
+                selectedKeyIndex = safeGemNormIdx,
+                selectedModel = chosenGeminiNormal,
+                cachedFetchedModels = mergedGemNormList,
+                baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL
+            ),
             customBaseUrlProfile = ProviderProfileConfig(
                 apiKeys = listOfNotNull(customApiKeyInput.trim().takeIf { it.isNotBlank() }),
                 selectedKeyIndex = 0,
@@ -268,11 +343,18 @@ fun AiProviderSettingsSheet(
     }
 
     val validKeyCount = groqKeys.count { it.isNotBlank() }
+    val validGeminiNormalKeyCount = geminiNormalKeys.count { it.isNotBlank() }
     val validGeminiKeyCount = geminiTaskKeys.count { it.isNotBlank() }
 
     LaunchedEffect(availableGroqModels) {
         if (!userPickedGroqModel && groqSelectedModelId.isBlank() && availableGroqModels.isNotEmpty()) {
             groqSelectedModelId = availableGroqModels.first()
+        }
+    }
+
+    LaunchedEffect(availableGeminiNormalModels) {
+        if (!userPickedGeminiNormalModel && geminiNormalSelectedModelId.isBlank() && availableGeminiNormalModels.isNotEmpty()) {
+            geminiNormalSelectedModelId = availableGeminiNormalModels.first()
         }
     }
 
@@ -282,11 +364,34 @@ fun AiProviderSettingsSheet(
         }
     }
 
+    // Auto-fetch live Gemini models immediately whenever the user pastes/enters a Gemini API key!
+    val activeGeminiNormalKeyNow = geminiNormalKeys
+        .getOrNull(geminiNormalSelectedKeyIdx.coerceIn(0, (geminiNormalKeys.size - 1).coerceAtLeast(0)))
+        ?.trim()
+        .orEmpty()
+        .ifBlank { geminiNormalKeys.firstOrNull { it.isNotBlank() }?.trim().orEmpty() }
+
+    LaunchedEffect(selectedNormalProviderMode, activeGeminiNormalKeyNow) {
+        if (selectedNormalProviderMode == AiProviderMode.GEMINI_API &&
+            activeGeminiNormalKeyNow.length >= 30 &&
+            !activeGeminiNormalKeyNow.startsWith("gsk_") &&
+            activeGeminiNormalKeyNow != lastAutoFetchedGeminiKey &&
+            !isFetchingModels
+        ) {
+            kotlinx.coroutines.delay(500L)
+            lastAutoFetchedGeminiKey = activeGeminiNormalKeyNow
+            onFetchModels(buildDraftConfig(), AiProviderMode.GEMINI_API)
+        }
+    }
+
     LaunchedEffect(selectedNormalProviderMode) {
         if (isCustomUrlSelected && availableCustomModels.isEmpty() && !isFetchingModels) {
             onFetchModels(buildDraftConfig(), AiProviderMode.CUSTOM_BASE_URL)
-        } else if (!isCustomUrlSelected && validKeyCount > 0 && availableGroqModels.isEmpty() && !isFetchingModels) {
+        } else if (isGroqSelected && validKeyCount > 0 && availableGroqModels.isEmpty() && !isFetchingModels) {
             onFetchModels(buildDraftConfig(), AiProviderMode.GROQ_API)
+        } else if (isGeminiNormalSelected && validGeminiNormalKeyCount > 0 && availableGeminiNormalModels.isEmpty() && !isFetchingModels) {
+            lastAutoFetchedGeminiKey = activeGeminiNormalKeyNow
+            onFetchModels(buildDraftConfig(), AiProviderMode.GEMINI_API)
         }
     }
 
@@ -372,9 +477,7 @@ fun AiProviderSettingsSheet(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(
                                 onClick = { showKeysPlaintext = !showKeysPlaintext },
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .testTag("toggle_gemini_key_visibility_button")
+                                modifier = Modifier.testTag("toggle_gemini_key_visibility_button")
                             ) {
                                 Icon(
                                     imageVector = if (showKeysPlaintext) Icons.Default.VisibilityOff else Icons.Default.Visibility,
@@ -494,9 +597,7 @@ fun AiProviderSettingsSheet(
                                                         geminiSelectedKeyIdx = (geminiSelectedKeyIdx - 1).coerceAtLeast(0)
                                                     }
                                                 },
-                                                modifier = Modifier
-                                                    .size(34.dp)
-                                                    .testTag("delete_gemini_key_${idx}_button")
+                                                modifier = Modifier.testTag("delete_gemini_key_${idx}_button")
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Default.Delete,
@@ -736,7 +837,7 @@ fun AiProviderSettingsSheet(
                 }
             }
 
-            // Normal AI & Floating Orb Provider Switcher (Groq API vs SuperAvon Custom Base URL)
+            // Normal AI & Floating Orb Provider Switcher (Groq API vs Gemini AI vs SuperAvon Custom Base URL)
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -764,36 +865,73 @@ fun AiProviderSettingsSheet(
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        val groqSelected = !isCustomUrlSelected
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = if (groqSelected) TapMindCyan.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
+                            color = if (isGroqSelected) TapMindCyan.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
                             border = BorderStroke(
-                                width = if (groqSelected) 1.5.dp else 1.dp,
-                                color = if (groqSelected) TapMindCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                                width = if (isGroqSelected) 1.5.dp else 1.dp,
+                                color = if (isGroqSelected) TapMindCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
                             ),
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 48.dp)
                                 .clickable { selectedNormalProviderMode = AiProviderMode.GROQ_API }
                                 .testTag("select_provider_groq_button")
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Bolt,
                                     contentDescription = null,
-                                    tint = if (groqSelected) TapMindCyan else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
+                                    tint = if (isGroqSelected) TapMindCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
                                 )
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "Groq API",
+                                    text = "Groq",
                                     style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = if (groqSelected) FontWeight.Bold else FontWeight.Medium,
+                                    fontWeight = if (isGroqSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isGeminiNormalSelected) TapMindSuccessGreen.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                width = if (isGeminiNormalSelected) 1.5.dp else 1.dp,
+                                color = if (isGeminiNormalSelected) TapMindSuccessGreen else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .clickable { selectedNormalProviderMode = AiProviderMode.GEMINI_API }
+                                .testTag("select_provider_gemini_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Key,
+                                    contentDescription = null,
+                                    tint = if (isGeminiNormalSelected) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Gemini AI",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = if (isGeminiNormalSelected) FontWeight.Bold else FontWeight.Medium,
                                     color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -810,22 +948,24 @@ fun AiProviderSettingsSheet(
                             ),
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 48.dp)
                                 .clickable { selectedNormalProviderMode = AiProviderMode.CUSTOM_BASE_URL }
                                 .testTag("select_provider_custom_url_button")
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Public,
                                     contentDescription = null,
                                     tint = if (isCustomUrlSelected) TapMindCyan else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(16.dp)
                                 )
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "SuperAvon URL",
+                                    text = "SuperAvon",
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = if (isCustomUrlSelected) FontWeight.Bold else FontWeight.Medium,
                                     color = MaterialTheme.colorScheme.onSurface,
@@ -839,10 +979,11 @@ fun AiProviderSettingsSheet(
             }
 
             // Active Normal AI & Floating Orb Engine Banner
+            val bannerAccent = if (isGeminiNormalSelected) TapMindSuccessGreen else TapMindCyan
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = TapMindCyan.copy(alpha = 0.12f),
-                border = BorderStroke(1.5.dp, TapMindCyan.copy(alpha = 0.7f)),
+                color = bannerAccent.copy(alpha = 0.12f),
+                border = BorderStroke(1.5.dp, bannerAccent.copy(alpha = 0.7f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -853,17 +994,21 @@ fun AiProviderSettingsSheet(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Icon(
-                        imageVector = if (isCustomUrlSelected) Icons.Default.Public else Icons.Default.Bolt,
+                        imageVector = when {
+                            isCustomUrlSelected -> Icons.Default.Public
+                            isGeminiNormalSelected -> Icons.Default.Key
+                            else -> Icons.Default.Bolt
+                        },
                         contentDescription = null,
-                        tint = TapMindCyan,
+                        tint = bannerAccent,
                         modifier = Modifier.size(26.dp)
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isCustomUrlSelected) {
-                                "Normal AI & Floating Orb: SuperAvon URL ⚡"
-                            } else {
-                                "Normal AI & Notes PDF: Groq ⚡"
+                            text = when {
+                                isGeminiNormalSelected -> "Normal AI & Floating Orb: Gemini AI ⚡"
+                                isCustomUrlSelected -> "Normal AI & Floating Orb: SuperAvon URL ⚡"
+                                else -> "Normal AI & Notes PDF: Groq ⚡"
                             },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
@@ -873,19 +1018,19 @@ fun AiProviderSettingsSheet(
                             text = if (selectedModelId.isNotBlank()) {
                                 "Active Model: $selectedModelId"
                             } else {
-                                "Active Model: Fetch live models below"
+                                "Active Model: Paste API key to auto-fetch live models"
                             },
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = TapMindCyan,
+                            color = bannerAccent,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (isCustomUrlSelected) {
-                                "Normal Mode & Floating Orb requests route to your Base URL (${customBaseUrlInput.trim().ifBlank { AiProviderConfig.CUSTOM_BASE_URL }})."
-                            } else {
-                                "Normal AI & Smart Notes PDF fetch available models live from Groq — zero hardcoded models."
+                            text = when {
+                                isGeminiNormalSelected -> "Paste your Gemini key below — live models load automatically with zero hardcoding!"
+                                isCustomUrlSelected -> "Normal Mode & Floating Orb requests route to your Base URL (${customBaseUrlInput.trim().ifBlank { AiProviderConfig.CUSTOM_BASE_URL }})."
+                                else -> "Normal AI & Smart Notes PDF fetch available models live from Groq — zero hardcoded models."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -893,20 +1038,259 @@ fun AiProviderSettingsSheet(
                     }
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = TapMindCyan.copy(alpha = 0.18f)
+                        color = bannerAccent.copy(alpha = 0.18f)
                     ) {
                         Text(
-                            text = if (isCustomUrlSelected) "URL" else "GROQ",
+                            text = when {
+                                isGeminiNormalSelected -> "GEMINI"
+                                isCustomUrlSelected -> "URL"
+                                else -> "GROQ"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
-                            color = TapMindCyan,
+                            color = bannerAccent,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                         )
                     }
                 }
             }
 
-            if (isCustomUrlSelected) {
+            if (isGeminiNormalSelected) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, TapMindSuccessGreen.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("gemini_normal_vault_card")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Key,
+                                    contentDescription = null,
+                                    tint = TapMindSuccessGreen,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Normal Mode Gemini API Vault ($validGeminiNormalKeyCount)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { showKeysPlaintext = !showKeysPlaintext },
+                                    modifier = Modifier.testTag("toggle_gemini_normal_key_visibility_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (showKeysPlaintext) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                        contentDescription = "Toggle key visibility",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { geminiNormalKeys.add("") },
+                                    modifier = Modifier.testTag("add_gemini_normal_key_slot_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = "Add backup Gemini key",
+                                        tint = TapMindSuccessGreen,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Add Key",
+                                        color = TapMindSuccessGreen,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = "Paste your Gemini API Key (AIza...) — models auto-fetch directly from Gemini API (no hardcode), and any model you choose runs immediately.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        geminiNormalKeys.forEachIndexed { idx, keyVal ->
+                            val isPrimary = idx == geminiNormalSelectedKeyIdx.coerceIn(0, (geminiNormalKeys.size - 1).coerceAtLeast(0))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isPrimary) TapMindSuccessGreen.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(
+                                    width = if (isPrimary) 1.2.dp else 1.dp,
+                                    color = if (isPrimary) TapMindSuccessGreen.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = if (isPrimary) TapMindSuccessGreen.copy(alpha = 0.18f)
+                                                else MaterialTheme.colorScheme.surfaceVariant
+                                            ) {
+                                                Text(
+                                                    text = if (isPrimary) "ACTIVE #${idx + 1}" else "BACKUP #${idx + 1}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (isPrimary) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                            }
+                                            if (keyVal.trim().startsWith("AIza")) {
+                                                Text(
+                                                    text = "Gemini Key ✓",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = TapMindSuccessGreen
+                                                )
+                                            } else if (keyVal.trim().startsWith("gsk_")) {
+                                                Text(
+                                                    text = "Use Groq tab for gsk_ key",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.error
+                                                )
+                                            }
+                                        }
+
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            if (!isPrimary) {
+                                                TextButton(
+                                                    onClick = { geminiNormalSelectedKeyIdx = idx },
+                                                    modifier = Modifier.testTag("make_active_gemini_normal_key_${idx}_button")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Check,
+                                                        contentDescription = "Set Active Key",
+                                                        tint = TapMindSuccessGreen,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(3.dp))
+                                                    Text(
+                                                        text = "Use Primary",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = TapMindSuccessGreen
+                                                    )
+                                                }
+                                            }
+                                            if (geminiNormalKeys.size > 1) {
+                                                IconButton(
+                                                    onClick = {
+                                                        geminiNormalKeys.removeAt(idx)
+                                                        if (geminiNormalSelectedKeyIdx >= geminiNormalKeys.size) {
+                                                            geminiNormalSelectedKeyIdx = (geminiNormalKeys.size - 1).coerceAtLeast(0)
+                                                        } else if (idx < geminiNormalSelectedKeyIdx) {
+                                                            geminiNormalSelectedKeyIdx = (geminiNormalSelectedKeyIdx - 1).coerceAtLeast(0)
+                                                        }
+                                                    },
+                                                    modifier = Modifier.testTag("delete_gemini_normal_key_${idx}_button")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Delete,
+                                                        contentDescription = "Delete Gemini Normal API Key",
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    OutlinedTextField(
+                                        value = keyVal,
+                                        onValueChange = { geminiNormalKeys[idx] = it },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("gemini_normal_api_key_input_$idx"),
+                                        placeholder = { Text("Paste Gemini API Key (AIza...)") },
+                                        singleLine = true,
+                                        visualTransformation = if (showKeysPlaintext) {
+                                            VisualTransformation.None
+                                        } else {
+                                            PasswordVisualTransformation()
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = TapMindSuccessGreen,
+                                            unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                                        )
+                                    )
+                                }
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                lastAutoFetchedGeminiKey = activeGeminiNormalKeyNow
+                                onFetchModels(buildDraftConfig(), AiProviderMode.GEMINI_API)
+                            },
+                            enabled = !isFetchingModels && validGeminiNormalKeyCount > 0,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, TapMindSuccessGreen.copy(alpha = 0.75f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("fetch_gemini_normal_models_button")
+                        ) {
+                            if (isFetchingModels) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = TapMindSuccessGreen
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Fetching Live Gemini Models...", color = TapMindSuccessGreen)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = null,
+                                    tint = TapMindSuccessGreen,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.fetch_models_action),
+                                    color = TapMindSuccessGreen,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            } else if (isCustomUrlSelected) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -1068,9 +1452,7 @@ fun AiProviderSettingsSheet(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(
                                 onClick = { showKeysPlaintext = !showKeysPlaintext },
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .testTag("toggle_key_visibility_button")
+                                modifier = Modifier.testTag("toggle_key_visibility_button")
                             ) {
                                 Icon(
                                     imageVector = if (showKeysPlaintext) Icons.Default.VisibilityOff else Icons.Default.Visibility,
@@ -1190,9 +1572,7 @@ fun AiProviderSettingsSheet(
                                                         groqSelectedKeyIdx = (groqSelectedKeyIdx - 1).coerceAtLeast(0)
                                                     }
                                                 },
-                                                modifier = Modifier
-                                                    .size(34.dp)
-                                                    .testTag("delete_api_key_${idx}_button")
+                                                modifier = Modifier.testTag("delete_api_key_${idx}_button")
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Default.Delete,
@@ -1331,20 +1711,20 @@ fun AiProviderSettingsSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (isCustomUrlSelected) {
-                                    "Select SuperAvon Live Model (${availableModels.size})"
-                                } else {
-                                    "Select Groq Model (${availableModels.size})"
+                                text = when {
+                                    isGeminiNormalSelected -> "Select Live Gemini Model (${availableModels.size})"
+                                    isCustomUrlSelected -> "Select SuperAvon Live Model (${availableModels.size})"
+                                    else -> "Select Groq Model (${availableModels.size})"
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = if (isCustomUrlSelected) {
-                                    "Selected model runs for Normal AI & Floating Orb via your Base URL."
-                                } else {
-                                    "Whichever model you pick here runs everywhere (Task, Normal AI & Notes PDF)."
+                                text = when {
+                                    isGeminiNormalSelected -> "Whichever live Gemini model you pick runs for Normal AI, Voice & Tools."
+                                    isCustomUrlSelected -> "Selected model runs for Normal AI & Floating Orb via your Base URL."
+                                    else -> "Whichever model you pick here runs everywhere (Normal AI, Voice & Notes PDF)."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1439,6 +1819,7 @@ fun AiProviderSettingsSheet(
                             Text(
                                 text = when {
                                     isFetchingModels -> "Fetching live available models..."
+                                    availableModels.isEmpty() && isGeminiNormalSelected -> "No hardcoded Gemini models. Paste your Gemini API key above — live models will load automatically."
                                     availableModels.isEmpty() && isCustomUrlSelected -> "Tap \"Fetch Live Models\" above to load models from your Base URL."
                                     availableModels.isEmpty() -> "No hardcoded models. Tap \"Preload Key\" or enter your Groq API key and tap \"Fetch Live Models\" to load live available models."
                                     else -> "No fetched models match \"$modelSearchQuery\"."

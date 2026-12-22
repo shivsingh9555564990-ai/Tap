@@ -163,11 +163,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val initialGroqModels = initialCfg.groqProfile.cachedFetchedModels.ifEmpty {
             listOfNotNull(initialCfg.groqProfile.selectedModel.takeIf { it.isNotBlank() })
         }
+        val initialGeminiNormalModels = initialCfg.geminiNormalProfile.cachedFetchedModels.ifEmpty {
+            listOfNotNull(initialCfg.geminiNormalProfile.selectedModel.takeIf { it.isNotBlank() })
+        }
         val initialCustomModels = initialCfg.customBaseUrlProfile.cachedFetchedModels.ifEmpty {
             listOfNotNull(initialCfg.customBaseUrlProfile.selectedModel.takeIf { it.isNotBlank() })
         }
         _fetchedModelsByProvider.value = mapOf(
             AiProviderMode.GROQ_API to initialGroqModels,
+            AiProviderMode.GEMINI_API to initialGeminiNormalModels,
             AiProviderMode.CUSTOM_BASE_URL to initialCustomModels
         )
         AgentRuntimeState.ensureVaultLoaded(application)
@@ -202,20 +206,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 repository.ensureActiveNormalSessionInitialized()
                 val initEpoch = configMutationEpoch.get()
                 val cfg = AiProviderConfigStore.current()
-                val activeMode = if (cfg.mode == AiProviderMode.CUSTOM_BASE_URL) {
-                    AiProviderMode.CUSTOM_BASE_URL
-                } else {
-                    AiProviderMode.GROQ_API
+                val activeMode = when (cfg.mode) {
+                    AiProviderMode.CUSTOM_BASE_URL -> AiProviderMode.CUSTOM_BASE_URL
+                    AiProviderMode.GEMINI_API -> AiProviderMode.GEMINI_API
+                    else -> AiProviderMode.GROQ_API
                 }
-                val canAutoFetch = activeMode == AiProviderMode.CUSTOM_BASE_URL ||
-                    cfg.groqProfile.primaryApiKey().isNotBlank()
+                val canAutoFetch = when (activeMode) {
+                    AiProviderMode.CUSTOM_BASE_URL -> true
+                    AiProviderMode.GEMINI_API -> cfg.geminiNormalProfile.primaryApiKey().isNotBlank()
+                    else -> cfg.groqProfile.primaryApiKey().isNotBlank()
+                }
                 if (canAutoFetch) {
                     val fetchedResult = SuperAvonAiClient.fetchAvailableModelsForConfig(cfg, activeMode)
                     val liveModels = fetchedResult.getOrNull().orEmpty()
                     if (liveModels.isNotEmpty() && initEpoch == configMutationEpoch.get()) {
                         val currentNow = AiProviderConfigStore.current()
                         val explicit = currentNow.profileFor(activeMode).selectedModel.trim()
-                        val chosenDefault = if (activeMode == AiProviderMode.CUSTOM_BASE_URL) {
+                        val chosenDefault = if (activeMode == AiProviderMode.CUSTOM_BASE_URL ||
+                            activeMode == AiProviderMode.GEMINI_API
+                        ) {
                             explicit.ifBlank { liveModels.firstOrNull().orEmpty() }
                         } else {
                             com.example.ai.TapMindDirectAiFallback.pickDefaultGroqModel(
@@ -327,14 +336,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun bindAuthorizedBand(name: String, address: String) {
         bandManager.bindAuthorizedBand(name, address)
         AgentRuntimeState.update {
-            it.copy(lastBandHubFeedback = "🔒 Authorized Smart Band bound: $name ($address)")
+            it.copy(
+                lastBandHubFeedback = "🔒 Permanent Hardware Security Lock: TapMind सिर्फ़ ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) के लिए लॉक्ड है।"
+            )
         }
     }
 
     fun clearAuthorizedBand() {
         bandManager.clearAuthorizedBand()
         AgentRuntimeState.update {
-            it.copy(lastBandHubFeedback = "🔓 Smart Band unbound — any paired Bluetooth speaker can now connect.")
+            it.copy(
+                lastBandHubFeedback = "🔒 Unbind Disabled: सुरक्षा के लिए ऐप हमेशा ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) से लॉक रहेगा।"
+            )
         }
     }
 
@@ -342,29 +355,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         bandManager.setHardwareLockEnabled(enabled)
         AgentRuntimeState.update {
             it.copy(
-                lastBandHubFeedback = if (enabled) {
-                    "🔒 Hardware Lock ON: Normal Band AI & audio strictly locked to authorized Smart Band."
-                } else {
-                    "🔓 Hardware Lock OFF: Any paired Bluetooth speaker allowed (phone speaker still strictly blocked)."
-                }
+                lastBandHubFeedback = "🔒 Permanent Hardware Security Lock ON: App केवल verified ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) से ही खुलेगा।"
             )
         }
     }
 
     fun testBandSpeakerAudio() {
         val st = bandManager.refreshState()
-        if (st.isAuthorizedBandConnected) {
+        if (st.isAppUnlockedForBand && st.isAuthorizedBandConnected) {
             TapMindAgentService.speakStrictlyOnBand(
                 context = getApplication(),
                 text = "टैपमाइंड स्मार्ट बैंड ऑडियो टेस्ट सफल। आवाज़ सीधे आपके ब्लूटूथ बैंड से आ रही है।",
                 languageTag = "hi-IN"
             )
             AgentRuntimeState.update {
-                it.copy(lastBandHubFeedback = "🔊 Test Audio sent to ${st.connectedAudioDeviceName.ifBlank { "Smart Band" }} (Phone speaker 100% muted).")
+                it.copy(lastBandHubFeedback = "🔊 Test Audio sent to ${st.connectedAudioDeviceName.ifBlank { TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME }} (Phone speaker 100% muted).")
             }
         } else {
             AgentRuntimeState.update {
-                it.copy(lastBandHubFeedback = "🔇 Test Blocked Safely: पहले Bluetooth Smart Band (M3) कनेक्ट करें — Phone Speaker कभी नहीं बजेगा!")
+                it.copy(lastBandHubFeedback = "🔒 Test Blocked: पहले authorized Bluetooth device ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) कनेक्ट करें!")
             }
         }
     }
@@ -604,14 +613,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun normalizeDraftForGroq(draftConfig: AiProviderConfig): AiProviderConfig {
-        val safeMode = if (draftConfig.mode == AiProviderMode.CUSTOM_BASE_URL) {
-            AiProviderMode.CUSTOM_BASE_URL
-        } else {
-            AiProviderMode.GROQ_API
+        val safeMode = when (draftConfig.mode) {
+            AiProviderMode.GEMINI_API -> AiProviderMode.GEMINI_API
+            AiProviderMode.CUSTOM_BASE_URL -> AiProviderMode.CUSTOM_BASE_URL
+            AiProviderMode.GROQ_API,
+            AiProviderMode.GEMINI_TASK_LIVE -> AiProviderMode.GROQ_API
         }
         val cleanedGroq = draftConfig.groqProfile
             .sanitizedForPersistence(forGeminiTask = false)
             .copy(baseUrl = AiProviderConfig.GROQ_BASE_URL)
+        val cleanedGeminiNormal = draftConfig.geminiNormalProfile
+            .sanitizedForPersistence(forGeminiTask = false, allowGeminiModels = true, forGeminiNormal = true)
+            .copy(baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL)
         val cleanedCustom = draftConfig.customBaseUrlProfile
             .sanitizedForPersistence(forGeminiTask = false, allowGeminiModels = true)
             .let { prof ->
@@ -626,6 +639,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         return AiProviderConfig(
             mode = safeMode,
             groqProfile = cleanedGroq,
+            geminiNormalProfile = cleanedGeminiNormal,
             customBaseUrlProfile = cleanedCustom,
             geminiTaskProfile = cleanedGemini
         )
@@ -638,12 +652,62 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         modelFetchJob?.cancel()
         val fetchEpoch = configMutationEpoch.get()
         modelFetchJob = viewModelScope.launch {
-            val activeTarget = if (targetMode == AiProviderMode.CUSTOM_BASE_URL) {
-                AiProviderMode.CUSTOM_BASE_URL
-            } else {
-                AiProviderMode.GROQ_API
+            val activeTarget = when (targetMode) {
+                AiProviderMode.GEMINI_API -> AiProviderMode.GEMINI_API
+                AiProviderMode.CUSTOM_BASE_URL -> AiProviderMode.CUSTOM_BASE_URL
+                AiProviderMode.GROQ_API,
+                AiProviderMode.GEMINI_TASK_LIVE -> AiProviderMode.GROQ_API
             }
             val normalizedDraft = normalizeDraftForGroq(draftConfig)
+
+            if (activeTarget == AiProviderMode.GEMINI_API) {
+                val rawGemKeys = draftConfig.geminiNormalProfile.apiKeys.map { it.trim() }.filter { it.isNotBlank() }
+                if (rawGemKeys.isEmpty()) {
+                    _providerStatusMessage.value = "⚠️ Paste at least one Gemini API Key (AIza...) above."
+                    return@launch
+                }
+                if (rawGemKeys.all { it.startsWith("gsk_") }) {
+                    _providerStatusMessage.value = "⚠️ Groq key (gsk_...) unsupported here — paste a Gemini API key (AIza...)."
+                    return@launch
+                }
+                val keys = normalizedDraft.geminiNormalProfile.apiKeys
+                _isFetchingModels.value = true
+                _providerStatusMessage.value = "Fetching live Gemini models (${keys.size} key(s))..."
+                val result = com.example.ai.TapMindDirectAiFallback.fetchGeminiNormalModels(
+                    apiKeys = keys,
+                    selectedKeyIndex = normalizedDraft.geminiNormalProfile.selectedKeyIndex
+                )
+                if (fetchEpoch != configMutationEpoch.get()) {
+                    _isFetchingModels.value = false
+                    return@launch
+                }
+                result.onSuccess { fetchRes ->
+                    val liveModels = fetchRes.models
+                    val chosenModel = normalizedDraft.geminiNormalProfile.selectedModel
+                        .takeIf { it.isNotBlank() && liveModels.contains(it) }
+                        ?: liveModels.firstOrNull().orEmpty()
+                    _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (AiProviderMode.GEMINI_API to liveModels)
+                    AiProviderConfigStore.updateFetchedModelsCacheSafely(
+                        context = getApplication(),
+                        targetMode = AiProviderMode.GEMINI_API,
+                        fetchedModels = liveModels,
+                        activeKeyIndex = fetchRes.activeKeyIndex,
+                        preferredSelectedModelIfBlank = chosenModel
+                    )
+                    val latest = AiProviderConfigStore.current()
+                    AgentRuntimeState.update {
+                        it.copy(
+                            activeModel = latest.shortBadgeLabel(),
+                            normalLiveWsModel = latest.selectedModel
+                        )
+                    }
+                    _providerStatusMessage.value = "✅ Loaded ${liveModels.size} live Gemini models (${fetchRes.latencyMs}ms) — tap any model below to select!"
+                }.onFailure { err ->
+                    _providerStatusMessage.value = "Could not fetch Gemini models: ${err.message ?: "Check Gemini API key or internet"}"
+                }
+                _isFetchingModels.value = false
+                return@launch
+            }
 
             if (activeTarget == AiProviderMode.CUSTOM_BASE_URL) {
                 val baseUrl = normalizedDraft.customBaseUrlProfile.baseUrl
@@ -693,7 +757,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             if (rawKeys.all { it.startsWith("AIza") || it.startsWith("AQ.") }) {
-                _providerStatusMessage.value = "⚠️ Gemini keys are removed — paste a Groq API key (gsk_...)."
+                _providerStatusMessage.value = "⚠️ Gemini keys belong in Gemini AI tab — paste a Groq API key (gsk_...) here."
                 return@launch
             }
             val keys = normalizedDraft.groqProfile.apiKeys
@@ -759,7 +823,57 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         TapMindAgentService.notifyProviderConfigUpdated(getApplication())
 
         val hasGeminiKey = savedCfg.geminiTaskProfile.primaryApiKey().isNotBlank()
+        val hasGeminiNormalKey = savedCfg.geminiNormalProfile.primaryApiKey().isNotBlank()
         val hasGroqKey = savedCfg.groqProfile.primaryApiKey().isNotBlank()
+
+        if (savedCfg.mode == AiProviderMode.GEMINI_API) {
+            if (!hasGeminiNormalKey) {
+                _providerStatusMessage.value = "⚠️ Saved Gemini AI mode — paste a Gemini API key (AIza...) in the Gemini AI vault to auto-fetch live models."
+                return
+            }
+            _providerStatusMessage.value = if (activeModelId.isNotBlank()) {
+                "✅ Saved Gemini Normal AI ($activeModelId) — verifying live models..."
+            } else {
+                "✅ Saved Gemini Normal AI key — fetching live Gemini models..."
+            }
+            modelFetchJob = viewModelScope.launch(Dispatchers.IO) {
+                _isFetchingModels.value = true
+                val result = com.example.ai.TapMindDirectAiFallback.fetchGeminiNormalModels(
+                    apiKeys = savedCfg.geminiNormalProfile.apiKeys,
+                    selectedKeyIndex = savedCfg.geminiNormalProfile.selectedKeyIndex
+                )
+                if (saveEpoch != configMutationEpoch.get()) {
+                    _isFetchingModels.value = false
+                    return@launch
+                }
+                result.onSuccess { fetchRes ->
+                    val liveModels = fetchRes.models
+                    val finalModel = activeModelId.takeIf { it.isNotBlank() && liveModels.contains(it) }
+                        ?: liveModels.firstOrNull().orEmpty()
+                    AiProviderConfigStore.updateFetchedModelsCacheSafely(
+                        context = getApplication(),
+                        targetMode = AiProviderMode.GEMINI_API,
+                        fetchedModels = liveModels,
+                        activeKeyIndex = fetchRes.activeKeyIndex,
+                        preferredSelectedModelIfBlank = finalModel
+                    )
+                    _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (AiProviderMode.GEMINI_API to liveModels)
+                    val updatedNow = AiProviderConfigStore.current()
+                    AgentRuntimeState.update {
+                        it.copy(
+                            activeModel = updatedNow.shortBadgeLabel(),
+                            normalLiveWsModel = updatedNow.selectedModel
+                        )
+                    }
+                    val geminiTaskNote = if (hasGeminiKey) "Task: Gemini 4 Live ✓ • " else ""
+                    _providerStatusMessage.value = "✅ ${geminiTaskNote}Normal AI: ${updatedNow.selectedModel} (${liveModels.size} live Gemini models, ${fetchRes.latencyMs}ms)"
+                }.onFailure { err ->
+                    _providerStatusMessage.value = "Saved${if (activeModelId.isNotBlank()) " ($activeModelId)" else ""}, Gemini models fetch failed: ${err.message ?: "Check Gemini API key"}"
+                }
+                _isFetchingModels.value = false
+            }
+            return
+        }
 
         if (savedCfg.mode == AiProviderMode.CUSTOM_BASE_URL) {
             val baseUrl = savedCfg.customBaseUrlProfile.baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL }
@@ -816,9 +930,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         if (!hasGroqKey) {
             _providerStatusMessage.value = when {
-                hasGeminiKey -> "✅ Saved Task Mode Gemini 4 Live key! (Add a Groq key below for Normal AI & Notes PDF)"
-                hadLegacyGemini -> "⚠️ Paste Gemini keys in the Task Mode (Gemini 4 Live) vault above, and Groq keys (gsk_...) in the Groq vault below."
-                else -> "⚠️ Saved empty vaults — add a Gemini key for Task Mode and/or a Groq key (gsk_...) for Normal AI & PDF."
+                hasGeminiKey -> "✅ Saved Task Mode Gemini 4 Live key! (Add a Groq key or switch Normal Provider to Gemini AI / SuperAvon)"
+                hadLegacyGemini -> "⚠️ Paste Gemini keys in the Task Mode or Gemini AI vault, and Groq keys (gsk_...) in the Groq vault."
+                else -> "⚠️ Saved empty vaults — add a Gemini key and/or a Groq key (gsk_...)."
             }
             return
         }
@@ -933,8 +1047,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Routes the user's message strictly inside the user's currently active tab (Normal AI or Task Mode).
-     * Never auto-detects or forces mode switches.
+     * Enforces strict device verification, intercepts exact offline "1"/"2" shortcuts before AI,
+     * and routes commands to Normal AI by default (which automatically dispatches UI tasks to Task Mode).
      */
     fun sendUnifiedCommand(customCommand: String? = null, @Suppress("UNUSED_PARAMETER") fromVoice: Boolean = false) {
         val textToSend = (customCommand ?: _inputText.value).trim()
@@ -942,9 +1056,29 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (customCommand == null) {
             _inputText.value = ""
         }
+        if (!bandManager.refreshState().isAppUnlockedForBand) {
+            AgentRuntimeState.update {
+                it.copy(
+                    lastBandHubFeedback = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) first."
+                )
+            }
+            return
+        }
+
+        when (com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand(textToSend)) {
+            com.example.band.StrictOfflineVoiceCommand.OFFLINE_SOS -> {
+                TapMindAgentService.triggerEmergencySosAction(getApplication())
+                return
+            }
+            com.example.band.StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
+                TapMindAgentService.runOfflineUtilityAction(getApplication())
+                return
+            }
+            com.example.band.StrictOfflineVoiceCommand.NONE -> Unit
+        }
 
         val live = AgentRuntimeState.state.value
-        if (live.activeAppMode == TapMindAppMode.NORMAL_MODE) {
+        if (live.activeAppMode != TapMindAppMode.TASK_MODE) {
             sendNormalAiMessage(textToSend)
         } else {
             sendCommandAndStartBot(textToSend)
@@ -957,6 +1091,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (customPrompt == null) {
             _inputText.value = ""
         }
+        if (!bandManager.refreshState().isAppUnlockedForBand) return
+
+        when (com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand(textToSend)) {
+            com.example.band.StrictOfflineVoiceCommand.OFFLINE_SOS -> {
+                TapMindAgentService.triggerEmergencySosAction(getApplication())
+                return
+            }
+            com.example.band.StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
+                TapMindAgentService.runOfflineUtilityAction(getApplication())
+                return
+            }
+            com.example.band.StrictOfflineVoiceCommand.NONE -> Unit
+        }
+
         viewModelScope.launch {
             repository.addNormalUserMessage(textToSend)
             TapMindAgentService.sendNormalAiPrompt(getApplication(), textToSend)
@@ -964,6 +1112,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun triggerNormalVoiceTurn() {
+        if (!bandManager.refreshState().isAppUnlockedForBand) return
         TapMindAgentService.triggerNormalVoiceListen(getApplication())
     }
 
@@ -973,6 +1122,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         if (customCommand == null) {
             _inputText.value = ""
+        }
+        if (!bandManager.refreshState().isAppUnlockedForBand) return
+
+        when (com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand(textToSend)) {
+            com.example.band.StrictOfflineVoiceCommand.OFFLINE_SOS -> {
+                TapMindAgentService.triggerEmergencySosAction(getApplication())
+                return
+            }
+            com.example.band.StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
+                TapMindAgentService.runOfflineUtilityAction(getApplication())
+                return
+            }
+            com.example.band.StrictOfflineVoiceCommand.NONE -> Unit
         }
 
         refreshPermissions()

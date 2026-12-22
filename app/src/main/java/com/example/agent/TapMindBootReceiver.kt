@@ -7,9 +7,8 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 
 /**
- * Restores background "Hey Remind" / "Hey Mind" wake-word listening after device boot,
- * app update, or task removal so saying "Hey Remind" pops up the Top HUD Bar + Mic
- * even when the app is completely closed and not in recents.
+ * Restores background "Hey Mind" wake-word listening after device boot, app update, or task removal
+ * ONLY when the user explicitly opted into background Wake Word mode (under Option B it is OFF by default).
  */
 class TapMindBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
@@ -20,11 +19,11 @@ class TapMindBootReceiver : BroadcastReceiver() {
         ) {
             AgentRuntimeState.ensureVaultLoaded(context.applicationContext)
             val state = AgentRuntimeState.state.value
-            val shouldRunWake = (state.isHeyMindWakeWordEnabled ||
-                state.activationMode == BandActivationMode.WAKE_WORD) &&
+            val shouldRunWake = state.isHeyMindWakeWordEnabled &&
+                state.activationMode == BandActivationMode.WAKE_WORD &&
                 PermissionUtils.isMicrophonePermissionGranted(context.applicationContext)
             if (shouldRunWake) {
-                Log.i(TAG, "Restoring TapMind background Hey Remind service on $action")
+                Log.i(TAG, "Restoring TapMind background Hey Mind service on $action")
                 val svcIntent = Intent(context.applicationContext, TapMindAgentService::class.java).apply {
                     this.action = TapMindAgentService.ACTION_SYNC_WAKE_WORD
                 }

@@ -235,7 +235,7 @@ fun SmartBandHubScreen(
                             }
                             Column {
                                 Text(
-                                    text = "TapMind Smart Band (M3)",
+                                    text = "Verified Device: Mini boost 4",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -278,40 +278,47 @@ fun SmartBandHubScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = "Strict Band-Only Audio Active: Phone speaker is permanently blocked. Voice plays ONLY through your Bluetooth Smart Band.",
+                                text = "Strict Band-Only Audio Active: Phone speaker is permanently blocked. Voice plays ONLY through Mini boost 4 (${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}).",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }
                     }
 
-                    // Hardware Lock Toggle
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    // Permanent Hardware Lock Status (Unbypassable)
+                    Surface(
+                        color = TapMindSuccessGreen.copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, TapMindSuccessGreen.copy(alpha = 0.4f))
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Band Hardware Lock",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = if (bandState.authorizedBandName.isNotBlank()) {
-                                    "Bound to: ${bandState.authorizedBandName} (${bandState.authorizedBandAddress})"
-                                } else {
-                                    "Lock Normal Band AI to your paired M3 Speaker"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp)
+                                .testTag("hardware_lock_permanent_badge"),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "🔒 Permanent Hardware Lock ACTIVE",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TapMindSuccessGreen
+                                )
+                                Text(
+                                    text = "Verified MAC: ${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC} (${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME})",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = "Permanently Locked",
+                                tint = TapMindSuccessGreen,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
-                        Switch(
-                            checked = bandState.hardwareLockEnabled,
-                            onCheckedChange = onToggleHardwareLock,
-                            modifier = Modifier.testTag("hardware_lock_switch")
-                        )
                     }
 
                     Row(
@@ -335,15 +342,7 @@ fun SmartBandHubScreen(
                                 .weight(1f)
                                 .testTag("open_bt_settings_button")
                         ) {
-                            Text("Pair M3 in Settings")
-                        }
-                        if (bandState.authorizedBandName.isNotBlank()) {
-                            OutlinedButton(
-                                onClick = onClearAuthorizedBand,
-                                modifier = Modifier.testTag("unbind_band_button")
-                            ) {
-                                Text("Unbind")
-                            }
+                            Text("Bluetooth Settings")
                         }
                     }
 
@@ -375,7 +374,7 @@ fun SmartBandHubScreen(
 
                     if (bandState.pairedDevices.isNotEmpty()) {
                         Text(
-                            text = "Paired Bluetooth Devices (Tap to Bind M3 Band)",
+                            text = "Paired Bluetooth Devices (Strict MAC Verification)",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -385,12 +384,11 @@ fun SmartBandHubScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(12.dp))
-                                        .clickable { onBindBandDevice(device.name, device.address) }
                                         .testTag("paired_bt_${device.address}"),
                                     color = if (device.isAuthorized) {
                                         TapMindSuccessGreen.copy(alpha = 0.14f)
                                     } else {
-                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
                                     },
                                     border = BorderStroke(
                                         1.dp,
@@ -415,24 +413,25 @@ fun SmartBandHubScreen(
                                             Text(
                                                 text = buildString {
                                                     append(device.address)
+                                                    if (device.isAuthorized) append(" • Authorized") else append(" • Unauthorized")
                                                     if (device.isConnectedNow) append(" • Connected")
                                                 },
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = if (device.isConnectedNow) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                                color = if (device.isAuthorized) TapMindSuccessGreen else TapMindErrorRose
                                             )
                                         }
                                         if (device.isAuthorized) {
                                             Icon(
                                                 imageVector = Icons.Default.CheckCircle,
-                                                contentDescription = "Bound Band",
+                                                contentDescription = "Verified Device",
                                                 tint = TapMindSuccessGreen,
                                                 modifier = Modifier.size(20.dp)
                                             )
                                         } else {
                                             Icon(
                                                 imageVector = Icons.Default.Lock,
-                                                contentDescription = "Bind this Band",
-                                                tint = TapMindCyan,
+                                                contentDescription = "Unauthorized Device",
+                                                tint = TapMindErrorRose,
                                                 modifier = Modifier.size(18.dp)
                                             )
                                         }
