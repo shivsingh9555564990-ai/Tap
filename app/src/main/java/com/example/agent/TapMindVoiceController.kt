@@ -2,6 +2,7 @@ package com.example.agent
 
 import android.content.Context
 import android.content.Intent
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -18,11 +19,20 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.util.Locale
 
 data class HeyMindWakeWordMatch(
     val detected: Boolean,
     val inlineCommand: String = ""
+)
+
+data class PushToTalkCaptureResult(
+    val transcript: String = "",
+    val audioFile: File? = null,
+    val mimeType: String = "audio/mp4",
+    val durationSeconds: Int = 0,
+    val hadVoiceActivity: Boolean = false
 )
 
 /**
@@ -81,9 +91,36 @@ class TapMindVoiceController(private val context: Context) {
     private var pttFlushDeferred: CompletableDeferred<Unit>? = null
     @Volatile
     private var pttStopping: Boolean = false
+    @Volatile
+    private var pttMediaRecorder: MediaRecorder? = null
+    @Volatile
+    private var pttAudioFile: File? = null
+    @Volatile
+    private var pttAudioMimeType: String = "audio/mp4"
+    @Volatile
+    private var pttStartedAtMs: Long = 0L
+    @Volatile
+    private var pttHadVoiceEnergy: Boolean = false
+    @Volatile
+    private var pttUsingMediaRecorder: Boolean = false
+    @Volatile
+    private var pttPreferOfflineRecognizer: Boolean = false
 
     private val pttRestartRunnable = Runnable {
         startPushToTalkChunkOnMain()
+    }
+
+    private val pttTickerRunnable = object : Runnable {
+        override fun run() {
+            if (!isPushToTalkActive || pttStopping || !pttUsingMediaRecorder) return
+            val elapsedSec = ((System.currentTimeMillis() - pttStartedAtMs) / 1000L).toInt().coerceAtLeast(0)
+            val amp = runCatching { pttMediaRecorder?.maxAmplitude ?: 0 }.getOrDefault(0)
+            if (amp > 250) {
+                pttHadVoiceEnergy = true
+            }
+            pttPartialCallback?.invoke("सुन रहा हूँ (${elapsedSec}s)... फिर बटन दबाकर भेजें")
+            mainHandler.postDelayed(this, 450L)
+        }
     }
 
     private val wakeRestartRunnable = Runnable {
@@ -507,7 +544,8 @@ class TapMindVoiceController(private val context: Context) {
     private fun buildSpeechRecognizerIntent(
         isWakeWordMode: Boolean,
         languageTag: String = if (isWakeWordMode) wakeLanguageTag else "hi-IN",
-        preferOffline: Boolean = false
+        preferOffline: Boolean = false,
+        isPushToTalkMode: Boolean = false
     ): Intent {
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -529,6 +567,11 @@ class TapMindVoiceController(private val context: Context) {
                         arrayListOf("en-IN", "hi-IN")
                     )
                 }
+            } else if (isPushToTalkMode) {
+                // Keep Push-to-Talk SpeechRecognizer fallback open during natural user pauses until 2nd click
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 15000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 15000L)
             } else {
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
@@ -676,8 +719,9 @@ class TapMindVoiceController(private val context: Context) {
     }
 
     /**
-     * Continuous Push-to-Talk Mode (1st button press -> Mic ON and stays open across pauses;
-     * 2nd button press -> stopAndFlushPushToTalk() turns Mic 100% OFF and returns combined text).
+     * Continuous Push-to-Talk Mode (1st button press -> Phone Mic ON and stays open continuously
+     * across any pauses without auto-sending; 2nd button press -> stopAndFlushPushToTalkCapture()
+     * turns Phone Mic 100% OFF and returns the full recorded audio/transcript).
      */
     suspend fun startContinuousPushToTalk(
         languageTag: String = "hi-IN",
@@ -687,20 +731,17 @@ class TapMindVoiceController(private val context: Context) {
             Log.w(TAG, "RECORD_AUDIO permission missing for Push-to-Talk")
             return@withContext false
         }
-        if (!SpeechRecognizer.isRecognitionAvailable(context.applicationContext)) {
-            Log.w(TAG, "SpeechRecognizer unavailable for Push-to-Talk")
-            return@withContext false
-        }
         if (isWakeWordLoopEnabled) {
             pauseWakeWordForActiveVoiceOnMain()
         }
         stopSpeaking()
-        if (bandManager.state.value.isAuthorizedBandConnected) {
-            bandManager.startBandScoMic()
-        }
-        delay(180L)
+        // Strictly keep Bluetooth SCO OFF so A2DP speaker (Mini boost 4) stays clean and Phone Mic works reliably
+        bandManager.stopBandScoMic()
+        delay(220L)
 
         mainHandler.removeCallbacks(pttRestartRunnable)
+        mainHandler.removeCallbacks(pttTickerRunnable)
+        releasePttMediaRecorderOnMain(deleteFile = true)
         synchronized(pttLock) {
             pttSegments.clear()
             pttCurrentPartial = ""
@@ -708,8 +749,36 @@ class TapMindVoiceController(private val context: Context) {
             pttPartialCallback = onPartialTranscript
             pttStopping = false
             pttFlushDeferred = null
+            pttHadVoiceEnergy = false
+            pttUsingMediaRecorder = false
             isPushToTalkActive = true
         }
+
+        val hasInternet = com.example.band.TapMindUtilityEngine.isNetworkOnline(context)
+        val hasCloudTranscription = com.example.ai.TapMindDirectAiFallback.hasAnyAudioTranscriptionKey()
+        pttPreferOfflineRecognizer = !hasInternet
+
+        if (hasInternet && hasCloudTranscription && startPttMediaRecorderOnMain()) {
+            AgentRuntimeState.update {
+                it.copy(
+                    isListeningVoice = true,
+                    liveStatusLine = "🎙️ फ़ोन माइक चालू है — बोलते रहें, फिर बटन दबाकर भेजें",
+                    activeActionBadge = "MIC ON 🎙️"
+                )
+            }
+            mainHandler.postDelayed(pttTickerRunnable, 450L)
+            return@withContext true
+        }
+
+        if (!isAnySpeechRecognitionAvailable()) {
+            synchronized(pttLock) {
+                isPushToTalkActive = false
+                pttPartialCallback = null
+            }
+            Log.w(TAG, "Neither MediaRecorder nor SpeechRecognizer available for Push-to-Talk")
+            return@withContext false
+        }
+
         AgentRuntimeState.update {
             it.copy(
                 isListeningVoice = true,
@@ -719,6 +788,111 @@ class TapMindVoiceController(private val context: Context) {
         }
         startPushToTalkChunkOnMain()
         true
+    }
+
+    private fun startPttMediaRecorderOnMain(): Boolean {
+        val dir = File(context.cacheDir, "tapmind_ptt").apply { mkdirs() }
+        data class PttRecProfile(
+            val audioSource: Int,
+            val outputFormat: Int,
+            val audioEncoder: Int,
+            val sampleRate: Int,
+            val bitRate: Int,
+            val ext: String,
+            val mimeType: String
+        )
+        val profiles = listOf(
+            PttRecProfile(
+                audioSource = MediaRecorder.AudioSource.MIC,
+                outputFormat = MediaRecorder.OutputFormat.MPEG_4,
+                audioEncoder = MediaRecorder.AudioEncoder.AAC,
+                sampleRate = 16_000,
+                bitRate = 32_000,
+                ext = "m4a",
+                mimeType = "audio/mp4"
+            ),
+            PttRecProfile(
+                audioSource = MediaRecorder.AudioSource.MIC,
+                outputFormat = MediaRecorder.OutputFormat.MPEG_4,
+                audioEncoder = MediaRecorder.AudioEncoder.AAC,
+                sampleRate = 44_100,
+                bitRate = 64_000,
+                ext = "m4a",
+                mimeType = "audio/mp4"
+            ),
+            PttRecProfile(
+                audioSource = MediaRecorder.AudioSource.DEFAULT,
+                outputFormat = MediaRecorder.OutputFormat.THREE_GPP,
+                audioEncoder = MediaRecorder.AudioEncoder.AMR_NB,
+                sampleRate = 8_000,
+                bitRate = 12_200,
+                ext = "3gp",
+                mimeType = "audio/3gpp"
+            )
+        )
+
+        for (profile in profiles) {
+            val outFile = File(dir, "ptt_${System.currentTimeMillis()}.${profile.ext}")
+            val rec = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    MediaRecorder(context.applicationContext)
+                } else {
+                    @Suppress("DEPRECATION")
+                    MediaRecorder()
+                }
+            }.getOrNull() ?: continue
+
+            try {
+                bandManager.stopBandScoMic()
+                rec.setAudioSource(profile.audioSource)
+                rec.setOutputFormat(profile.outputFormat)
+                rec.setAudioEncoder(profile.audioEncoder)
+                if (profile.outputFormat == MediaRecorder.OutputFormat.MPEG_4) {
+                    rec.setAudioChannels(1)
+                    rec.setAudioSamplingRate(profile.sampleRate)
+                    rec.setAudioEncodingBitRate(profile.bitRate)
+                }
+                rec.setOutputFile(outFile.absolutePath)
+                rec.prepare()
+                rec.start()
+
+                pttMediaRecorder = rec
+                pttAudioFile = outFile
+                pttAudioMimeType = profile.mimeType
+                pttStartedAtMs = System.currentTimeMillis()
+                pttHadVoiceEnergy = false
+                pttUsingMediaRecorder = true
+                Log.i(TAG, "Push-to-Talk continuous Phone Mic started -> ${outFile.name}")
+                return true
+            } catch (e: Throwable) {
+                Log.w(TAG, "PTT MediaRecorder profile failed (${profile.ext}): ${e.message}")
+                runCatching { rec.reset() }
+                runCatching { rec.release() }
+                runCatching { outFile.delete() }
+            }
+        }
+        pttUsingMediaRecorder = false
+        return false
+    }
+
+    private fun releasePttMediaRecorderOnMain(deleteFile: Boolean): Pair<File?, String> {
+        val rec = pttMediaRecorder
+        val file = pttAudioFile
+        val mime = pttAudioMimeType
+        pttMediaRecorder = null
+        if (rec != null) {
+            runCatching { rec.stop() }
+                .onFailure { Log.w(TAG, "PTT MediaRecorder stop warning: ${it.message}") }
+            runCatching { rec.reset() }
+            runCatching { rec.release() }
+        }
+        if (deleteFile) {
+            runCatching { file?.delete() }
+            pttAudioFile = null
+            return null to mime
+        }
+        pttAudioFile = null
+        return file to mime
     }
 
     private fun buildCombinedPttTranscriptLocked(): String {
@@ -731,23 +905,38 @@ class TapMindVoiceController(private val context: Context) {
     }
 
     private fun schedulePttRestartOnMain(delayMs: Long) {
-        if (!isPushToTalkActive || pttStopping) return
+        if (!isPushToTalkActive || pttStopping || pttUsingMediaRecorder) return
         mainHandler.removeCallbacks(pttRestartRunnable)
-        mainHandler.postDelayed(pttRestartRunnable, delayMs)
+        // Destroy existing recognizer BEFORE waiting so Google ASR binder tears down cleanly before re-creating
+        runCatching {
+            activeSpeechRecognizer?.cancel()
+            activeSpeechRecognizer?.destroy()
+            activeSpeechRecognizer = null
+        }
+        mainHandler.postDelayed(pttRestartRunnable, delayMs.coerceAtLeast(240L))
     }
 
     private fun startPushToTalkChunkOnMain() {
-        if (!isPushToTalkActive || pttStopping) return
+        if (!isPushToTalkActive || pttStopping || pttUsingMediaRecorder) return
         if (!PermissionUtils.isMicrophonePermissionGranted(context)) {
             isPushToTalkActive = false
             AgentRuntimeState.update { it.copy(isListeningVoice = false) }
             return
         }
+        bandManager.stopBandScoMic()
 
         val recognizer = runCatching {
             activeSpeechRecognizer?.cancel()
             activeSpeechRecognizer?.destroy()
-            SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+            activeSpeechRecognizer = null
+            if (pttPreferOfflineRecognizer &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context.applicationContext) }.getOrDefault(false)
+            ) {
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(context.applicationContext)
+            } else {
+                SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+            }
         }.getOrNull()
         if (recognizer == null) {
             schedulePttRestartOnMain(450L)
@@ -794,7 +983,7 @@ class TapMindVoiceController(private val context: Context) {
                 if (pttStopping && flushDef != null && !flushDef.isCompleted) {
                     flushDef.complete(Unit)
                 } else if (isPushToTalkActive && !pttStopping) {
-                    schedulePttRestartOnMain(120L)
+                    schedulePttRestartOnMain(260L)
                 }
             }
 
@@ -823,10 +1012,10 @@ class TapMindVoiceController(private val context: Context) {
                 }
                 val delayMs = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 140L
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 260L
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
-                    SpeechRecognizer.ERROR_AUDIO -> 380L
-                    else -> 280L
+                    SpeechRecognizer.ERROR_AUDIO -> 450L
+                    else -> 340L
                 }
                 schedulePttRestartOnMain(delayMs)
             }
@@ -836,19 +1025,51 @@ class TapMindVoiceController(private val context: Context) {
 
         val intent = buildSpeechRecognizerIntent(
             isWakeWordMode = false,
-            languageTag = pttLanguageTag
+            languageTag = pttLanguageTag,
+            preferOffline = pttPreferOfflineRecognizer,
+            isPushToTalkMode = true
         )
         runCatching {
             recognizer.startListening(intent)
         }.onFailure { e ->
             Log.w(TAG, "Push-to-Talk chunk start failed: ${e.message}")
-            schedulePttRestartOnMain(320L)
+            schedulePttRestartOnMain(380L)
         }
     }
 
-    suspend fun stopAndFlushPushToTalk(): String = withContext(Dispatchers.Main) {
-        if (!isPushToTalkActive) return@withContext ""
+    suspend fun stopAndFlushPushToTalkCapture(): PushToTalkCaptureResult = withContext(Dispatchers.Main) {
+        if (!isPushToTalkActive) return@withContext PushToTalkCaptureResult()
         mainHandler.removeCallbacks(pttRestartRunnable)
+        mainHandler.removeCallbacks(pttTickerRunnable)
+
+        if (pttUsingMediaRecorder) {
+            val elapsedSec = ((System.currentTimeMillis() - pttStartedAtMs) / 1000L).toInt().coerceAtLeast(1)
+            val hadEnergy = pttHadVoiceEnergy
+            val (file, mime) = releasePttMediaRecorderOnMain(deleteFile = false)
+            synchronized(pttLock) {
+                pttSegments.clear()
+                pttCurrentPartial = ""
+                pttPartialCallback = null
+                pttFlushDeferred = null
+                pttUsingMediaRecorder = false
+                pttHadVoiceEnergy = false
+                isPushToTalkActive = false
+                pttStopping = false
+            }
+            bandManager.stopBandScoMic()
+            AgentRuntimeState.update { it.copy(isListeningVoice = false) }
+            val validFile = file?.takeIf { it.exists() && it.length() >= 700L }
+            if (validFile == null) {
+                runCatching { file?.delete() }
+            }
+            return@withContext PushToTalkCaptureResult(
+                audioFile = validFile,
+                mimeType = mime,
+                durationSeconds = elapsedSec,
+                hadVoiceActivity = hadEnergy
+            )
+        }
+
         val flushDef = CompletableDeferred<Unit>()
         synchronized(pttLock) {
             pttStopping = true
@@ -876,11 +1097,14 @@ class TapMindVoiceController(private val context: Context) {
         }
         bandManager.stopBandScoMic()
         AgentRuntimeState.update { it.copy(isListeningVoice = false) }
-        finalTranscript
+        PushToTalkCaptureResult(transcript = finalTranscript)
     }
+
+    suspend fun stopAndFlushPushToTalk(): String = stopAndFlushPushToTalkCapture().transcript
 
     fun cancelPushToTalkImmediately() {
         mainHandler.removeCallbacks(pttRestartRunnable)
+        mainHandler.removeCallbacks(pttTickerRunnable)
         synchronized(pttLock) {
             pttSegments.clear()
             pttCurrentPartial = ""
@@ -889,8 +1113,11 @@ class TapMindVoiceController(private val context: Context) {
             pttFlushDeferred = null
             isPushToTalkActive = false
             pttStopping = false
+            pttUsingMediaRecorder = false
+            pttHadVoiceEnergy = false
         }
         mainHandler.post {
+            releasePttMediaRecorderOnMain(deleteFile = true)
             runCatching {
                 activeSpeechRecognizer?.cancel()
                 activeSpeechRecognizer?.destroy()

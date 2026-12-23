@@ -186,10 +186,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         refreshPermissions()
-        if (AgentRuntimeState.state.value.isHeyMindWakeWordEnabled &&
-            PermissionUtils.isMicrophonePermissionGranted(application)
+        if ((AgentRuntimeState.state.value.isHeyMindWakeWordEnabled &&
+                PermissionUtils.isMicrophonePermissionGranted(application)) ||
+            bandManager.refreshState().isAppUnlockedForBand
         ) {
-            TapMindAgentService.sendControlAction(application, TapMindAgentService.ACTION_SYNC_WAKE_WORD)
+            TapMindAgentService.syncActivationMode(application)
         }
         if (AgentRuntimeState.state.value.activeAppMode == TapMindAppMode.TASK_MODE) {
             TapMindAgentService.prewarmTaskLiveSocket(application)

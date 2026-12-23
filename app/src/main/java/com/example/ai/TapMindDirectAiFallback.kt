@@ -1,6 +1,7 @@
 package com.example.ai
 
 import android.content.Context
+import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -1255,6 +1256,171 @@ object TapMindDirectAiFallback {
         throw IllegalStateException(
             "Audio transcription failed on Groq Whisper: ${lastErr?.message ?: "Check Groq API key"}"
         )
+    }
+
+    fun hasAnyAudioTranscriptionKey(): Boolean {
+        val cfg = AiProviderConfigStore.current()
+        return cfg.groqProfile.orderedKeysForFailover().isNotEmpty() ||
+            cfg.geminiNormalProfile.orderedKeysForFailover().isNotEmpty() ||
+            cfg.geminiTaskProfile.orderedKeysForFailover().isNotEmpty()
+    }
+
+    internal fun buildGeminiAudioTranscriptionBodyJson(
+        audioBase64: String,
+        mimeType: String,
+        languageTag: String = "hi-IN"
+    ): String {
+        val langHint = if (languageTag.startsWith("en", ignoreCase = true)) {
+            "English or Hindi"
+        } else {
+            "Hindi (Devanagari) or English"
+        }
+        val promptText =
+            "Listen carefully to this voice recording and transcribe ONLY the exact words spoken by the user in $langHint. " +
+                "If the user spoke only a single digit ('1' or '2' / 'ek' or 'do' / 'one' or 'two'), return just '1' or '2'. " +
+                "Do NOT add explanations, labels, or quotes. If completely silent or noise only, return empty string."
+        return JSONObject()
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put(
+                            "parts",
+                            JSONArray()
+                                .put(JSONObject().put("text", promptText))
+                                .put(
+                                    JSONObject().put(
+                                        "inlineData",
+                                        JSONObject()
+                                            .put("mimeType", mimeType.ifBlank { "audio/mp4" })
+                                            .put("data", audioBase64)
+                                    )
+                                )
+                        )
+                )
+            )
+            .put("generationConfig", JSONObject().put("temperature", 0.0))
+            .toString()
+    }
+
+    private suspend fun transcribeAudioFileWithGemini(
+        audioFile: File,
+        mimeType: String,
+        languageTag: String = "hi-IN"
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        val cfg = AiProviderConfigStore.current()
+        val geminiKeys = cfg.geminiNormalProfile.orderedKeysForFailover()
+            .ifEmpty { cfg.geminiTaskProfile.orderedKeysForFailover() }
+        if (geminiKeys.isEmpty()) {
+            throw IllegalStateException(missingGeminiNormalSetupGuidanceHindi())
+        }
+        var modelId = cfg.geminiNormalProfile.selectedModel.trim()
+        if (modelId.isBlank()) {
+            val fetched = fetchGeminiNormalModels(geminiKeys, 0).getOrNull()
+            modelId = fetched?.models?.firstOrNull {
+                it.contains("flash", ignoreCase = true)
+            } ?: fetched?.models?.firstOrNull().orEmpty()
+        }
+        if (modelId.isBlank()) {
+            throw IllegalStateException("No live Gemini model available for audio transcription.")
+        }
+
+        val audioBytes = audioFile.readBytes()
+        val audioB64 = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
+        val reqBody = buildGeminiAudioTranscriptionBodyJson(
+            audioBase64 = audioB64,
+            mimeType = mimeType,
+            languageTag = languageTag
+        )
+        var recoveredUnavailable = false
+        var lastErr: Throwable? = null
+        for (key in geminiKeys) {
+            currentCoroutineContext().ensureActive()
+            for (attempt in 0..1) {
+                try {
+                    val respJson = try {
+                        executeGeminiNormalGenerateContent(
+                            client = pdfRestHttpClient,
+                            apiKey = key,
+                            modelId = modelId,
+                            requestBodyJson = reqBody
+                        )
+                    } catch (httpErr: GroqHttpException) {
+                        if (isModelUnavailableError(httpErr) && !recoveredUnavailable) {
+                            val fetched = fetchGeminiNormalModels(listOf(key), 0).getOrNull()
+                            val replacement = fetched?.models?.firstOrNull { !it.equals(modelId, ignoreCase = true) }
+                                ?: fetched?.models?.firstOrNull()
+                            if (!replacement.isNullOrBlank()) {
+                                modelId = replacement
+                                recoveredUnavailable = true
+                                continue
+                            }
+                        }
+                        if (httpErr.statusCode == 429 && attempt == 0) {
+                            delay(1_500L)
+                            continue
+                        }
+                        throw httpErr
+                    }
+                    val parsed = parseGeminiNormalResponse(respJson)
+                    return@withContext parsed.text.trim() to "Gemini ${AiProviderConfig.shortModelDisplayName(modelId)}"
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    lastErr = t
+                    Log.w(TAG, "Gemini audio transcription failed ($modelId): ${t.message}")
+                    if (t is GroqHttpException && (t.statusCode == 401 || t.statusCode == 403)) {
+                        break
+                    }
+                    break
+                }
+            }
+        }
+        throw IllegalStateException("Audio transcription failed on Gemini: ${lastErr?.message ?: "Check Gemini API key"}")
+    }
+
+    /**
+     * Transcribes Push-to-Talk audio seamlessly across Groq Whisper and Gemini REST audio input
+     * so voice capture works regardless of which Normal Mode AI provider the user selected.
+     */
+    suspend fun transcribePushToTalkAudioFile(
+        audioFile: File,
+        mimeType: String,
+        languageTag: String = "hi-IN"
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        val cfg = AiProviderConfigStore.current()
+        val hasGroq = cfg.groqProfile.orderedKeysForFailover().isNotEmpty()
+        val hasGemini = cfg.geminiNormalProfile.orderedKeysForFailover().isNotEmpty() ||
+            cfg.geminiTaskProfile.orderedKeysForFailover().isNotEmpty()
+
+        val preferGeminiFirst = cfg.mode == AiProviderMode.GEMINI_API && hasGemini
+        val attempts: List<suspend () -> Pair<String, String>> = buildList {
+            if (preferGeminiFirst) {
+                add { transcribeAudioFileWithGemini(audioFile, mimeType, languageTag) }
+                if (hasGroq) add { transcribeAudioFileWithUserKey(audioFile, mimeType) }
+            } else {
+                if (hasGroq) add { transcribeAudioFileWithUserKey(audioFile, mimeType) }
+                if (hasGemini) add { transcribeAudioFileWithGemini(audioFile, mimeType, languageTag) }
+            }
+        }
+        if (attempts.isEmpty()) {
+            throw IllegalStateException(missingSetupGuidanceHindi())
+        }
+        var lastErr: Throwable? = null
+        for (attempt in attempts) {
+            currentCoroutineContext().ensureActive()
+            try {
+                val res = attempt()
+                return@withContext res
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                lastErr = t
+                Log.w(TAG, "Push-to-Talk transcription attempt failed, trying fallback: ${t.message}")
+            }
+        }
+        throw lastErr ?: IllegalStateException("Voice transcription failed")
     }
 
     /**

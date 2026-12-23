@@ -197,5 +197,29 @@ class ExampleRobolectricTest {
             "app_control",
             convertedGeminiTools.getJSONObject(0).getJSONArray("functionDeclarations").getJSONObject(0).getString("name")
         )
+
+        assertTrue(com.example.ai.TapMindDirectAiFallback.hasAnyAudioTranscriptionKey())
+        val audioReqJson = org.json.JSONObject(
+            com.example.ai.TapMindDirectAiFallback.buildGeminiAudioTranscriptionBodyJson(
+                audioBase64 = "AAAA",
+                mimeType = "audio/mp4",
+                languageTag = "hi-IN"
+            )
+        )
+        val inlinePart = audioReqJson.getJSONArray("contents")
+            .getJSONObject(0)
+            .getJSONArray("parts")
+            .getJSONObject(1)
+            .getJSONObject("inlineData")
+        assertEquals("audio/mp4", inlinePart.getString("mimeType"))
+        assertEquals("AAAA", inlinePart.getString("data"))
+
+        val pttRes = com.example.agent.PushToTalkCaptureResult(
+            transcript = "hello",
+            durationSeconds = 3,
+            hadVoiceActivity = true
+        )
+        assertEquals("hello", pttRes.transcript)
+        assertTrue(pttRes.hadVoiceActivity)
     }
 }
