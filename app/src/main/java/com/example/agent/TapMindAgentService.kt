@@ -74,7 +74,6 @@ import com.example.band.BandButtonTapRouter
 import com.example.band.BandCueTone
 import com.example.band.DynamicTaskStepVoiceBuilder
 import com.example.band.LocalUtilityMatch
-import com.example.band.StrictOfflineVoiceCommand
 import com.example.band.TapMindBluetoothBandManager
 import com.example.band.TapMindMediaButtonReceiver
 import com.example.band.TapMindUtilityEngine
@@ -683,7 +682,7 @@ class TapMindAgentService : Service() {
             stopPushToTalkSessionAndDispatch()
         } else if (pushToTalkJob?.isActive == true) {
             val elapsedMs = System.currentTimeMillis() - pttSessionStartTimestampMs
-            if (elapsedMs < 650L) {
+            if (elapsedMs < 350L) {
                 return
             }
             pushToTalkJob?.cancel()
@@ -749,8 +748,6 @@ class TapMindAgentService : Service() {
                 devanagariText = "हाँ, मैं सुन रहा हूँ, बोलिए।",
                 flushQueue = true
             )
-            // Ensure A2DP speaker AudioTrack & SCO lock settle cleanly before opening Phone Mic
-            delay(100L)
             promoteToForeground(
                 title = "TapMind • 🎙️ Phone Mic ON",
                 body = "माइक चालू है — बोलते रहें, फिर बटन दबाकर भेजें",
@@ -817,18 +814,25 @@ class TapMindAgentService : Service() {
 
             val audioFile = capture.audioFile
             var clean = capture.transcript.trim()
+            var spokeDispatchAck = false
             if (audioFile != null) {
-                voiceController.playBandToneNonBlocking(BandCueTone.SENT_CLICK_TONE, flushQueue = true)
+                // Speak immediately at 0ms in parallel with fast audio transcription (zero dead wait!)
+                voiceController.playToneAndSpeakNonBlocking(
+                    tone = BandCueTone.SENT_CLICK_TONE,
+                    devanagariText = "मैंने भेज दिया है, आपका काम चल रहा है।",
+                    flushQueue = true
+                )
+                spokeDispatchAck = true
                 AgentRuntimeState.update {
                     it.copy(
-                        liveStatusLine = "⚡ रिकॉर्ड की गई आवाज़ समझ रहा हूँ...",
+                        liveStatusLine = "⚡ भेज दिया है — काम शुरू हो रहा है...",
                         activeActionBadge = "PROCESSING ⚡"
                     )
                 }
                 if (isFloatingNow && isPhoneUnlocked) {
                     refreshFloatingOrbOverlayState(
                         badgeOverride = "PROCESSING ⚡",
-                        statusOverride = "आवाज़ समझ रहा हूँ...",
+                        statusOverride = "भेज दिया है — चल रहा है...",
                         listeningGlowOverride = false
                     )
                 }
@@ -871,18 +875,8 @@ class TapMindAgentService : Service() {
                 return@launch
             }
 
-            when (BandButtonTapRouter.classifyStrictOfflineVoiceCommand(clean)) {
-                StrictOfflineVoiceCommand.OFFLINE_SOS -> {
-                    voiceController.playBandToneNonBlocking(BandCueTone.SOS_ALERT_CHIME, flushQueue = true)
-                    triggerEmergencySosInService(skipLeadingTone = true)
-                    return@launch
-                }
-                StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
-                    voiceController.playBandToneNonBlocking(BandCueTone.STATUS_INFO_CHIME, flushQueue = true)
-                    runOfflineUtilitySummaryInService(skipLeadingTone = true)
-                    return@launch
-                }
-                StrictOfflineVoiceCommand.NONE -> Unit
+            if (handleLocalUtilityMatchIfAny(clean, updateFloatingReply = isFloatingNow)) {
+                return@launch
             }
 
             if (!TapMindVoiceController.isValidVoiceUtterance(clean)) {
@@ -899,10 +893,15 @@ class TapMindAgentService : Service() {
             // Always enter Normal Mode AI by default; Normal AI announces "मैंने भेज दिया है, आपका काम चल रहा है।" and auto-dispatches UI tasks to Task Mode.
             AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.NORMAL_MODE)
             if (isFloatingNow) {
-                handleFloatingSkydiveUserTurn(clean, fromVoice = true)
+                handleFloatingSkydiveUserTurn(clean, fromVoice = true, skipDispatchVoiceAck = spokeDispatchAck)
             } else {
                 chatRepository.addNormalUserMessage("🎙️ $clean")
-                handleNormalModeMessage(clean, fromVoice = true, showHudOverlay = isPhoneUnlocked)
+                handleNormalModeMessage(
+                    userText = clean,
+                    fromVoice = true,
+                    showHudOverlay = isPhoneUnlocked,
+                    skipDispatchVoiceAck = spokeDispatchAck
+                )
             }
         }
     }
@@ -963,13 +962,7 @@ class TapMindAgentService : Service() {
             clearUserHardKillGate()
             val live = AgentRuntimeState.state.value
             val cleanInline = inlineCommand.trim()
-            val strictCmd = BandButtonTapRouter.classifyStrictOfflineVoiceCommand(cleanInline)
-            if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_SOS) {
-                triggerEmergencySosInService()
-                return@startHeyMindWakeWordListening
-            }
-            if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_STATUS) {
-                runOfflineUtilitySummaryInService()
+            if (handleLocalUtilityMatchIfAny(cleanInline, updateFloatingReply = live.isFloatingSkydiveActive)) {
                 return@startHeyMindWakeWordListening
             }
             if (live.isFloatingSkydiveActive) {
@@ -1520,12 +1513,7 @@ class TapMindAgentService : Service() {
                 )
                 if (!isActive || !AgentRuntimeState.state.value.isNormalLiveWsConnected) break
                 val cleanSpoken = spoken?.trim().orEmpty()
-                val strictCmd = BandButtonTapRouter.classifyStrictOfflineVoiceCommand(cleanSpoken)
-                if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_SOS) {
-                    triggerEmergencySosInService()
-                    delay(380L)
-                } else if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_STATUS) {
-                    runOfflineUtilitySummaryInService()
+                if (handleLocalUtilityMatchIfAny(cleanSpoken)) {
                     delay(380L)
                 } else if (TapMindVoiceController.isValidVoiceUtterance(cleanSpoken)) {
                     chatRepository.addNormalUserMessage("🎙️ $cleanSpoken")
@@ -1669,12 +1657,7 @@ class TapMindAgentService : Service() {
                 )
                 if (!isActive || !AgentRuntimeState.state.value.isTaskLiveWsConnected) break
                 val cleanSpoken = spoken?.trim().orEmpty()
-                val strictCmd = BandButtonTapRouter.classifyStrictOfflineVoiceCommand(cleanSpoken)
-                if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_SOS) {
-                    triggerEmergencySosInService()
-                    delay(500L)
-                } else if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_STATUS) {
-                    runOfflineUtilitySummaryInService()
+                if (handleLocalUtilityMatchIfAny(cleanSpoken)) {
                     delay(500L)
                 } else if (TapMindVoiceController.isValidVoiceUtterance(cleanSpoken)) {
                     AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.NORMAL_MODE)
@@ -1722,10 +1705,136 @@ class TapMindAgentService : Service() {
         }
     }
 
+    private fun handleLocalUtilityMatchIfAny(
+        userText: String,
+        updateFloatingReply: Boolean = false
+    ): Boolean {
+        val match = TapMindUtilityEngine.matchLocalUtilityCommand(applicationContext, userText) ?: return false
+        when (match) {
+            is LocalUtilityMatch.TriggerSos -> {
+                triggerEmergencySosInService()
+                if (updateFloatingReply) {
+                    AgentRuntimeState.update {
+                        it.copy(
+                            isNormalAiResponding = false,
+                            floatingReplyText = "🚨 Emergency SOS trigger kar diya gaya hai!",
+                            floatingReplySeq = it.floatingReplySeq + 1L,
+                            floatingStatusSummary = ""
+                        )
+                    }
+                    refreshFloatingOrbOverlayState()
+                }
+            }
+            is LocalUtilityMatch.OfflineReply -> {
+                serviceScope.launch {
+                    chatRepository.addNormalAiReplyMessage(match.displayText, badge = "OFFLINE UTILITY ⚡")
+                    AgentRuntimeState.update {
+                        it.copy(
+                            isNormalAiResponding = false,
+                            liveStatusLine = match.spokenHindi,
+                            activeActionBadge = "OFFLINE ⚡",
+                            floatingReplyText = if (updateFloatingReply) match.displayText else it.floatingReplyText,
+                            floatingReplySeq = if (updateFloatingReply) it.floatingReplySeq + 1L else it.floatingReplySeq,
+                            floatingStatusSummary = if (updateFloatingReply) "" else it.floatingStatusSummary
+                        )
+                    }
+                    if (updateFloatingReply) {
+                        refreshFloatingOrbOverlayState()
+                    }
+                    voiceController.speakDevanagariAndWait(match.spokenHindi, flushQueue = true)
+                }
+            }
+            is LocalUtilityMatch.StartTimer -> {
+                startStudyTimer(match.durationSeconds, match.label)
+                if (updateFloatingReply) {
+                    AgentRuntimeState.update {
+                        it.copy(
+                            isNormalAiResponding = false,
+                            floatingReplyText = "⏱️ ${match.label} (${match.durationSeconds / 60} min) started!",
+                            floatingReplySeq = it.floatingReplySeq + 1L,
+                            floatingStatusSummary = ""
+                        )
+                    }
+                    refreshFloatingOrbOverlayState()
+                }
+            }
+            LocalUtilityMatch.CancelTimer -> {
+                cancelStudyTimer(speakConfirmation = true)
+                if (updateFloatingReply) {
+                    AgentRuntimeState.update {
+                        it.copy(
+                            isNormalAiResponding = false,
+                            floatingReplyText = "⏱️ Timer cancelled.",
+                            floatingReplySeq = it.floatingReplySeq + 1L,
+                            floatingStatusSummary = ""
+                        )
+                    }
+                    refreshFloatingOrbOverlayState()
+                }
+            }
+            is LocalUtilityMatch.SwitchTranslator -> {
+                AgentRuntimeState.setTranslatorMode(applicationContext, match.direction)
+                serviceScope.launch {
+                    val msg = when (match.direction) {
+                        TranslatorDirection.OFF -> "लाइव ट्रांसलेटर मोड बंद कर दिया गया है।"
+                        TranslatorDirection.HI_TO_EN -> "हिंदी से इंग्लिश लाइव ट्रांसलेटर चालू है। अब हिंदी में बोलिए।"
+                        TranslatorDirection.EN_TO_HI -> "इंग्लिश से हिंदी लाइव ट्रांसलेटर चालू है। अब इंग्लिश में बोलिए।"
+                    }
+                    chatRepository.addNormalAiReplyMessage("🌐 $msg", badge = "TRANSLATOR 🌐")
+                    AgentRuntimeState.update {
+                        it.copy(
+                            isNormalAiResponding = false,
+                            floatingReplyText = if (updateFloatingReply) "🌐 $msg" else it.floatingReplyText,
+                            floatingReplySeq = if (updateFloatingReply) it.floatingReplySeq + 1L else it.floatingReplySeq,
+                            floatingStatusSummary = if (updateFloatingReply) "" else it.floatingStatusSummary
+                        )
+                    }
+                    if (updateFloatingReply) {
+                        refreshFloatingOrbOverlayState()
+                    }
+                    voiceController.speakDevanagariAndWait(msg, flushQueue = true)
+                }
+            }
+            LocalUtilityMatch.StartLectureRecording -> {
+                startLectureRecordingInService(AgentRuntimeState.state.value.lectureMicSource)
+                if (updateFloatingReply) {
+                    AgentRuntimeState.update {
+                        it.copy(
+                            isNormalAiResponding = false,
+                            floatingReplyText = "🔴 Recording chalu ho gayi hai!",
+                            floatingReplySeq = it.floatingReplySeq + 1L,
+                            floatingStatusSummary = ""
+                        )
+                    }
+                    refreshFloatingOrbOverlayState()
+                }
+            }
+            LocalUtilityMatch.StopLectureRecording -> {
+                stopLectureRecordingAndGeneratePdf()
+                if (updateFloatingReply) {
+                    AgentRuntimeState.update {
+                        it.copy(
+                            isNormalAiResponding = false,
+                            floatingReplyText = "⏹️ Recording band ho gayi — Short Notes PDF ban raha hai.",
+                            floatingReplySeq = it.floatingReplySeq + 1L,
+                            floatingStatusSummary = ""
+                        )
+                    }
+                    refreshFloatingOrbOverlayState()
+                }
+            }
+            LocalUtilityMatch.SwitchToTaskMode -> {
+                switchNormalToTaskModeWithVoice(announceAloud = true)
+            }
+        }
+        return true
+    }
+
     private fun handleNormalModeMessage(
         userText: String,
         fromVoice: Boolean,
-        showHudOverlay: Boolean = false
+        showHudOverlay: Boolean = false,
+        skipDispatchVoiceAck: Boolean = false
     ) {
         val bandState = bandManager.refreshState()
         if (!bandState.isAppUnlockedForBand) {
@@ -1743,90 +1852,14 @@ class TapMindAgentService : Service() {
             return
         }
 
-        // Strict offline shortcuts ONLY on exact "1" (SOS) and exact "2" (Date/Time/Battery/BT status)
-        when (BandButtonTapRouter.classifyStrictOfflineVoiceCommand(userText)) {
-            StrictOfflineVoiceCommand.OFFLINE_SOS -> {
-                triggerEmergencySosInService()
-                return
-            }
-            StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
-                runOfflineUtilitySummaryInService()
-                return
-            }
-            StrictOfflineVoiceCommand.NONE -> Unit
-        }
-
-        // Emergency SOS safety & Switch-to-Task-Mode shortcuts work immediately offline & online without delay
-        val directUtilityCheck = TapMindUtilityEngine.matchLocalUtilityCommand(applicationContext, userText)
-        if (directUtilityCheck is LocalUtilityMatch.TriggerSos) {
-            triggerEmergencySosInService()
-            return
-        }
-        if (directUtilityCheck is LocalUtilityMatch.SwitchToTaskMode) {
-            switchNormalToTaskModeWithVoice(announceAloud = true)
+        // Exact named offline commands execute immediately (offline OR online) with 0 AI latency!
+        if (handleLocalUtilityMatchIfAny(userText, updateFloatingReply = false)) {
             return
         }
 
-        // Offline utilities & local matching run ONLY when offline; when online, let Groq + tools handle naturally!
         if (!TapMindUtilityEngine.isNetworkOnline(applicationContext)) {
-            if (directUtilityCheck != null) {
-                when (directUtilityCheck) {
-                    is LocalUtilityMatch.OfflineReply -> {
-                        serviceScope.launch {
-                            chatRepository.addNormalAiReplyMessage(directUtilityCheck.displayText, badge = "OFFLINE UTILITY ⚡")
-                            AgentRuntimeState.update {
-                                it.copy(
-                                    isNormalAiResponding = false,
-                                    liveStatusLine = directUtilityCheck.spokenHindi,
-                                    activeActionBadge = "OFFLINE ⚡"
-                                )
-                            }
-                            voiceController.speakDevanagariAndWait(directUtilityCheck.spokenHindi, flushQueue = true)
-                        }
-                        return
-                    }
-                    is LocalUtilityMatch.StartTimer -> {
-                        startStudyTimer(directUtilityCheck.durationSeconds, directUtilityCheck.label)
-                        return
-                    }
-                    LocalUtilityMatch.CancelTimer -> {
-                        cancelStudyTimer(speakConfirmation = true)
-                        return
-                    }
-                    is LocalUtilityMatch.SwitchTranslator -> {
-                        AgentRuntimeState.setTranslatorMode(applicationContext, directUtilityCheck.direction)
-                        serviceScope.launch {
-                            val msg = when (directUtilityCheck.direction) {
-                                TranslatorDirection.OFF -> "लाइव ट्रांसलेटर मोड बंद कर दिया गया है।"
-                                TranslatorDirection.HI_TO_EN -> "हिंदी से इंग्लिश लाइव ट्रांसलेटर चालू है। अब हिंदी में बोलिए।"
-                                TranslatorDirection.EN_TO_HI -> "इंग्लिश से हिंदी लाइव ट्रांसलेटर चालू है। अब इंग्लिश में बोलिए।"
-                            }
-                            chatRepository.addNormalAiReplyMessage("🌐 $msg", badge = "TRANSLATOR 🌐")
-                            AgentRuntimeState.update { it.copy(isNormalAiResponding = false) }
-                            voiceController.speakDevanagariAndWait(msg, flushQueue = true)
-                        }
-                        return
-                    }
-                    LocalUtilityMatch.TriggerSos -> {
-                        triggerEmergencySosInService()
-                        return
-                    }
-                    LocalUtilityMatch.StartLectureRecording -> {
-                        startLectureRecordingInService(AgentRuntimeState.state.value.lectureMicSource)
-                        return
-                    }
-                    LocalUtilityMatch.StopLectureRecording -> {
-                        stopLectureRecordingAndGeneratePdf()
-                        return
-                    }
-                    LocalUtilityMatch.SwitchToTaskMode -> {
-                        switchNormalToTaskModeWithVoice(announceAloud = true)
-                        return
-                    }
-                }
-            }
             serviceScope.launch {
-                val offlineMsg = "इंटरनेट अभी बंद है। ऑफलाइन मोड में आप मुझसे समय, तारीख, फ़ोन बैटरी, बैंड स्टेटस या स्टडी टाइमर पूछ सकते हैं।"
+                val offlineMsg = "इंटरनेट अभी बंद है। ऑफलाइन मोड में आप मुझसे \"Time btao\", \"Date btao\", \"Battery status\", \"Enable emergency sos\", \"Recording on karo\", या स्टडी टाइमर बोल सकते हैं।"
                 chatRepository.addNormalAiReplyMessage("📡 Offline Mode: $offlineMsg", badge = "OFFLINE 📡")
                 AgentRuntimeState.update { it.copy(isNormalAiResponding = false) }
                 voiceController.speakDevanagariAndWait(offlineMsg, flushQueue = true)
@@ -1836,7 +1869,7 @@ class TapMindAgentService : Service() {
 
         normalAiJob?.cancel()
         normalAiJob = serviceScope.launch {
-            if (fromVoice) {
+            if (fromVoice && !skipDispatchVoiceAck) {
                 voiceController.playToneAndSpeakNonBlocking(
                     tone = BandCueTone.SENT_CLICK_TONE,
                     devanagariText = "मैंने भेज दिया है, आपका काम चल रहा है।",
@@ -2089,11 +2122,8 @@ class TapMindAgentService : Service() {
             }
 
             val clean = spoken?.trim().orEmpty()
-            val strictCmd = BandButtonTapRouter.classifyStrictOfflineVoiceCommand(clean)
-            if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_SOS) {
-                triggerEmergencySosInService()
-            } else if (strictCmd == StrictOfflineVoiceCommand.OFFLINE_STATUS) {
-                runOfflineUtilitySummaryInService()
+            if (handleLocalUtilityMatchIfAny(clean, updateFloatingReply = true)) {
+                return@launch
             } else if (clean.isNotBlank() && TapMindVoiceController.isValidVoiceUtterance(clean)) {
                 handleFloatingSkydiveUserTurn(clean, fromVoice = true)
             } else {
@@ -2104,7 +2134,11 @@ class TapMindAgentService : Service() {
         }
     }
 
-    private fun handleFloatingSkydiveUserTurn(userText: String, fromVoice: Boolean) {
+    private fun handleFloatingSkydiveUserTurn(
+        userText: String,
+        fromVoice: Boolean,
+        skipDispatchVoiceAck: Boolean = false
+    ) {
         val bandState = bandManager.refreshState()
         if (!bandState.isAppUnlockedForBand) {
             val lockMsg = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})."
@@ -2122,40 +2156,13 @@ class TapMindAgentService : Service() {
             return
         }
 
-        when (BandButtonTapRouter.classifyStrictOfflineVoiceCommand(userText)) {
-            StrictOfflineVoiceCommand.OFFLINE_SOS -> {
-                triggerEmergencySosInService()
-                AgentRuntimeState.update {
-                    it.copy(
-                        isNormalAiResponding = false,
-                        floatingReplyText = "🚨 Emergency SOS trigger kar diya gaya hai!",
-                        floatingReplySeq = it.floatingReplySeq + 1L,
-                        floatingStatusSummary = ""
-                    )
-                }
-                refreshFloatingOrbOverlayState()
-                return
-            }
-            StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
-                runOfflineUtilitySummaryInService()
-                val report = TapMindUtilityEngine.buildOfflineStatusReport(applicationContext)
-                AgentRuntimeState.update {
-                    it.copy(
-                        isNormalAiResponding = false,
-                        floatingReplyText = report.displayText,
-                        floatingReplySeq = it.floatingReplySeq + 1L,
-                        floatingStatusSummary = ""
-                    )
-                }
-                refreshFloatingOrbOverlayState()
-                return
-            }
-            StrictOfflineVoiceCommand.NONE -> Unit
+        if (handleLocalUtilityMatchIfAny(userText, updateFloatingReply = true)) {
+            return
         }
 
         normalAiJob?.cancel()
         normalAiJob = serviceScope.launch {
-            if (fromVoice) {
+            if (fromVoice && !skipDispatchVoiceAck) {
                 voiceController.playToneAndSpeakNonBlocking(
                     tone = BandCueTone.SENT_CLICK_TONE,
                     devanagariText = "मैंने भेज दिया है, आपका काम चल रहा है।",
@@ -4095,16 +4102,8 @@ class TapMindAgentService : Service() {
             }
             return
         }
-        when (BandButtonTapRouter.classifyStrictOfflineVoiceCommand(initialUserCommand)) {
-            StrictOfflineVoiceCommand.OFFLINE_SOS -> {
-                triggerEmergencySosInService()
-                return
-            }
-            StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
-                runOfflineUtilitySummaryInService()
-                return
-            }
-            StrictOfflineVoiceCommand.NONE -> Unit
+        if (handleLocalUtilityMatchIfAny(initialUserCommand)) {
+            return
         }
         // Smart Lock-Aware Task Execution (Pocket Mode):
         // If phone screen is locked during a Mobile Task (Mode 1), queue the command, alert strictly on Band,

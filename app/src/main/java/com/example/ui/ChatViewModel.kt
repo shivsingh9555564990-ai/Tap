@@ -37,6 +37,7 @@ import com.example.data.LectureNoteEntity
 import com.example.data.NormalMemoryEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -142,6 +143,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val _guardianPhone = MutableStateFlow(TapMindUtilityEngine.getGuardianPhone(application))
     val guardianPhone: StateFlow<String> = _guardianPhone.asStateFlow()
 
+    private val permissionPrefs by lazy {
+        application.getSharedPreferences(PERMISSION_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    private var permissionRecheckJob: Job? = null
+
     private val _permissionStatus = MutableStateFlow(
         PermissionStatusReport(
             isAccessibilityEnabled = false,
@@ -153,6 +159,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         )
     )
     val permissionStatus: StateFlow<PermissionStatusReport> = _permissionStatus.asStateFlow()
+
+    private val _skippedPermissionIds = MutableStateFlow(loadSkippedPermissionIds())
+    val skippedPermissionIds: StateFlow<Set<String>> = _skippedPermissionIds.asStateFlow()
 
     private val _inputText = MutableStateFlow("")
     val inputText: StateFlow<String> = _inputText.asStateFlow()
@@ -1022,22 +1031,60 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _inputText.value = newText
     }
 
-    fun refreshPermissions() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val report = runCatching {
-                PermissionUtils.checkAllPermissions(getApplication())
-            }.getOrNull() ?: return@launch
-            bandManager.refreshState()
-            withContext(Dispatchers.Main) {
-                _permissionStatus.value = report
-                val live = AgentRuntimeState.state.value
-                if (report.isMicrophoneEnabled &&
-                    live.activationMode == BandActivationMode.WAKE_WORD &&
-                    live.isHeyMindWakeWordEnabled &&
-                    !live.isWakeWordListening &&
-                    !live.isActiveOrPaused
-                ) {
-                    syncHeyMindWakeWord()
+    private fun loadSkippedPermissionIds(): Set<String> {
+        return runCatching {
+            permissionPrefs.getStringSet(KEY_SKIPPED_GATE_PERMS, emptySet())?.toSet() ?: emptySet()
+        }.getOrDefault(emptySet())
+    }
+
+    private fun saveSkippedPermissionIds(ids: Set<String>) {
+        _skippedPermissionIds.value = ids
+        runCatching {
+            permissionPrefs.edit().putStringSet(KEY_SKIPPED_GATE_PERMS, ids.toSet()).apply()
+        }
+    }
+
+    fun skipPermission(permissionId: String) {
+        if (permissionId.isBlank()) return
+        saveSkippedPermissionIds(_skippedPermissionIds.value + permissionId)
+    }
+
+    fun skipAllRemainingPermissions() {
+        val currentMissing = _permissionStatus.value.missingPermissionIds
+        saveSkippedPermissionIds(_skippedPermissionIds.value + currentMissing)
+    }
+
+    fun reopenPermissionSetupGate() {
+        saveSkippedPermissionIds(emptySet())
+        refreshPermissions(scheduleFollowUpRecheck = true)
+    }
+
+    fun refreshPermissions(scheduleFollowUpRecheck: Boolean = false) {
+        permissionRecheckJob?.cancel()
+        permissionRecheckJob = viewModelScope.launch(Dispatchers.IO) {
+            val delaysMs = if (scheduleFollowUpRecheck) listOf(0L, 300L, 900L) else listOf(0L)
+            for (waitMs in delaysMs) {
+                if (waitMs > 0L) delay(waitMs)
+                val report = runCatching {
+                    PermissionUtils.checkAllPermissions(getApplication())
+                }.getOrNull() ?: continue
+                bandManager.refreshState()
+                withContext(Dispatchers.Main) {
+                    _permissionStatus.value = report
+                    val currentSkipped = _skippedPermissionIds.value
+                    val prunedSkipped = currentSkipped.intersect(report.missingPermissionIds)
+                    if (prunedSkipped != currentSkipped) {
+                        saveSkippedPermissionIds(prunedSkipped)
+                    }
+                    val live = AgentRuntimeState.state.value
+                    if (report.isMicrophoneEnabled &&
+                        live.activationMode == BandActivationMode.WAKE_WORD &&
+                        live.isHeyMindWakeWordEnabled &&
+                        !live.isWakeWordListening &&
+                        !live.isActiveOrPaused
+                    ) {
+                        syncHeyMindWakeWord()
+                    }
                 }
             }
         }
@@ -1047,8 +1094,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         TapMindAgentService.ensureWakeWordServiceAlive(getApplication())
     }
 
+    companion object {
+        private const val PERMISSION_PREFS_NAME = "tapmind_permission_prefs"
+        private const val KEY_SKIPPED_GATE_PERMS = "skipped_gate_permission_ids"
+    }
+
     /**
-     * Enforces strict device verification, intercepts exact offline "1"/"2" shortcuts before AI,
+     * Enforces strict device verification, intercepts exact named offline commands before AI,
      * and routes commands to Normal AI by default (which automatically dispatches UI tasks to Task Mode).
      */
     fun sendUnifiedCommand(customCommand: String? = null, @Suppress("UNUSED_PARAMETER") fromVoice: Boolean = false) {
@@ -1066,16 +1118,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        when (com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand(textToSend)) {
-            com.example.band.StrictOfflineVoiceCommand.OFFLINE_SOS -> {
-                TapMindAgentService.triggerEmergencySosAction(getApplication())
-                return
-            }
-            com.example.band.StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
-                TapMindAgentService.runOfflineUtilityAction(getApplication())
-                return
-            }
-            com.example.band.StrictOfflineVoiceCommand.NONE -> Unit
+        if (com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(getApplication(), textToSend) != null) {
+            sendNormalAiMessage(textToSend)
+            return
         }
 
         val live = AgentRuntimeState.state.value
@@ -1093,18 +1138,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             _inputText.value = ""
         }
         if (!bandManager.refreshState().isAppUnlockedForBand) return
-
-        when (com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand(textToSend)) {
-            com.example.band.StrictOfflineVoiceCommand.OFFLINE_SOS -> {
-                TapMindAgentService.triggerEmergencySosAction(getApplication())
-                return
-            }
-            com.example.band.StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
-                TapMindAgentService.runOfflineUtilityAction(getApplication())
-                return
-            }
-            com.example.band.StrictOfflineVoiceCommand.NONE -> Unit
-        }
 
         viewModelScope.launch {
             repository.addNormalUserMessage(textToSend)
@@ -1126,16 +1159,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (!bandManager.refreshState().isAppUnlockedForBand) return
 
-        when (com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand(textToSend)) {
-            com.example.band.StrictOfflineVoiceCommand.OFFLINE_SOS -> {
-                TapMindAgentService.triggerEmergencySosAction(getApplication())
-                return
-            }
-            com.example.band.StrictOfflineVoiceCommand.OFFLINE_STATUS -> {
-                TapMindAgentService.runOfflineUtilityAction(getApplication())
-                return
-            }
-            com.example.band.StrictOfflineVoiceCommand.NONE -> Unit
+        if (com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(getApplication(), textToSend) != null) {
+            sendNormalAiMessage(textToSend)
+            return
         }
 
         refreshPermissions()

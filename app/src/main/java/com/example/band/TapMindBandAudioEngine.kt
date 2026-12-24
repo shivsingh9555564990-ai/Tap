@@ -99,6 +99,7 @@ class TapMindBandAudioEngine(
     private var lastQueuedCompletion: CompletableDeferred<Boolean>? = null
 
     private val synthesisWaiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val staticCueWavCache = ConcurrentHashMap<String, Pair<ByteArray, ParsedWavPcm>>()
     private val cancelEpoch = AtomicInteger(0)
     private val isCurrentlyPlaying = AtomicBoolean(false)
 
@@ -176,6 +177,7 @@ class TapMindBandAudioEngine(
                                 configureVoices(engine)
                                 engine.setOnUtteranceProgressListener(ttsListener)
                                 isTtsReady = true
+                                prewarmStaticCueCache(engine)
                             }
                         }
                     } else if (preferredPackage != null) {
@@ -206,6 +208,41 @@ class TapMindBandAudioEngine(
         }
         engine.setPitch(0.88f)
         engine.setSpeechRate(1.06f)
+    }
+
+    private suspend fun prewarmStaticCueCache(engine: TextToSpeech) {
+        val maleVoice = resolveStrictHindiMaleCandidates(engine).firstOrNull() ?: return
+        for (phrase in STATIC_PREWARM_CUES) {
+            if (staticCueWavCache.containsKey(phrase) || !isTtsReady) continue
+            runCatching {
+                if (!applyStrictHindiMaleVoice(engine, maleVoice)) return@runCatching
+                val id = "prewarm_${UUID.randomUUID()}"
+                val tempWav = File(context.cacheDir, "$id.wav")
+                try {
+                    val synthDeferred = CompletableDeferred<Boolean>()
+                    synthesisWaiters[id] = synthDeferred
+                    val params = Bundle().apply {
+                        putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, id)
+                    }
+                    val status = engine.synthesizeToFile(phrase, params, tempWav, id)
+                    if (status == TextToSpeech.ERROR) {
+                        synthesisWaiters.remove(id)
+                        return@runCatching
+                    }
+                    val ok = withTimeoutOrNull(8_000L) { synthDeferred.await() } ?: false
+                    synthesisWaiters.remove(id)
+                    if (ok && tempWav.exists() && tempWav.length() >= 48L) {
+                        val bytes = tempWav.readBytes()
+                        val info = parseWavHeader(bytes)
+                        if (info != null) {
+                            staticCueWavCache[phrase] = bytes to info
+                        }
+                    }
+                } finally {
+                    runCatching { tempWav.delete() }
+                }
+            }
+        }
     }
 
     private fun resolveStrictHindiMaleCandidates(engine: TextToSpeech): List<Voice> {
@@ -423,9 +460,21 @@ class TapMindBandAudioEngine(
             return tonePlayed
         }
 
+        // Fast 0ms RAM cache hit for static Push-to-Talk cues
+        val cachedCue = staticCueWavCache[request.text]
+        if (cachedCue != null) {
+            val liveBtDevice = bandManager.findAuthorizedBluetoothOutputDevice() ?: return false
+            return playPcmStrictlyOnBluetoothDevice(
+                wavBytes = cachedCue.first,
+                wavInfo = cachedCue.second,
+                btDevice = liveBtDevice,
+                startEpoch = startEpoch
+            )
+        }
+
         var waitTicks = 0
         while (!isTtsReady && waitTicks < 25 && cancelEpoch.get() == startEpoch) {
-            delay(80L)
+            delay(60L)
             waitTicks++
         }
         val engine = tts
@@ -480,6 +529,10 @@ class TapMindBandAudioEngine(
                 val liveBtDevice = bandManager.findAuthorizedBluetoothOutputDevice() ?: return false
                 val wavBytes = tempWav.readBytes()
                 val wavInfo = parseWavHeader(wavBytes) ?: continue
+
+                if (request.text in STATIC_PREWARM_CUES) {
+                    staticCueWavCache[request.text] = wavBytes to wavInfo
+                }
 
                 selectedHindiMaleVoice = maleVoice
                 selectedEnglishVoice = maleVoice
@@ -572,9 +625,9 @@ class TapMindBandAudioEngine(
                 if (written <= 0) break
                 cursor += written
             }
-            // Brief tail drain only if still connected and active
+            // Minimal tail drain only so playback releases instantaneously
             if (cancelEpoch.get() == startEpoch && bandManager.findAuthorizedBluetoothOutputDevice() != null) {
-                Thread.sleep(160L)
+                Thread.sleep(35L)
             }
             true
         } catch (e: Throwable) {
@@ -614,6 +667,10 @@ class TapMindBandAudioEngine(
 
     companion object {
         private const val TAG = "TapMindBandAudio"
+        private val STATIC_PREWARM_CUES = setOf(
+            "हाँ, मैं सुन रहा हूँ, बोलिए।",
+            "मैंने भेज दिया है, आपका काम चल रहा है।"
+        )
 
         /**
          * Parses a standard RIFF/WAVE header (even with extra metadata chunks before 'data')

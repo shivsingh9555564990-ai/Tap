@@ -2,12 +2,6 @@ package com.example.band
 
 import com.example.ai.AgentActionType
 
-enum class StrictOfflineVoiceCommand {
-    NONE,
-    OFFLINE_SOS,
-    OFFLINE_STATUS
-}
-
 /**
  * 0ms Instant Single-Click Button Router (Double/Triple tap delays removed completely):
  * Every non-bounced press invokes [onSingleTap] immediately on the spot.
@@ -40,31 +34,6 @@ class BandButtonTapRouter(
     fun reset() {
         lastAcceptedTapMs = 0L
         cancelPendingFlush()
-    }
-
-    companion object {
-        private val edgePunctRegex = Regex("^[\\s\\p{Punct}।,!?\u200B\"'“”‘’]+|[\\s\\p{Punct}।,!?\u200B\"'“”‘’]+$")
-        private val exactOneTokens = setOf("1", "१", "ek", "एक", "one", "वन")
-        private val exactTwoTokens = setOf("2", "२", "do", "दो", "two", "टू")
-
-        /**
-         * Strict Offline Voice Shortcut Classifier:
-         * - Exact "1" (no extra words) -> OFFLINE_SOS
-         * - Exact "2" (no extra words) -> OFFLINE_STATUS
-         * - Anything else (e.g. "1 alarm lagao", "2 number par call karo") -> NONE (routed to AI)
-         */
-        fun classifyStrictOfflineVoiceCommand(rawText: String): StrictOfflineVoiceCommand {
-            val cleaned = rawText
-                .replace(edgePunctRegex, "")
-                .replace(Regex("\\s+"), " ")
-                .trim()
-                .lowercase()
-            return when {
-                cleaned in exactOneTokens -> StrictOfflineVoiceCommand.OFFLINE_SOS
-                cleaned in exactTwoTokens -> StrictOfflineVoiceCommand.OFFLINE_STATUS
-                else -> StrictOfflineVoiceCommand.NONE
-            }
-        }
     }
 }
 

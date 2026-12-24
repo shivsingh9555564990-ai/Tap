@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -113,6 +114,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -184,6 +186,7 @@ fun TapMindChatScreen(
     val bandState by viewModel.bandState.collectAsStateWithLifecycle()
     val maleVoiceState by viewModel.maleVoiceState.collectAsStateWithLifecycle()
     val permissionStatus by viewModel.permissionStatus.collectAsStateWithLifecycle()
+    val skippedPermissionIds by viewModel.skippedPermissionIds.collectAsStateWithLifecycle()
     val inputText by viewModel.inputText.collectAsStateWithLifecycle()
     val providerConfig by viewModel.providerConfig.collectAsStateWithLifecycle()
     val fetchedModelsByProvider by viewModel.fetchedModelsByProvider.collectAsStateWithLifecycle()
@@ -275,11 +278,11 @@ fun TapMindChatScreen(
         viewModel.selectAppMode(TapMindAppMode.NORMAL_MODE)
     }
 
-    // Re-check all permissions & Bluetooth band connection on resume
+    // Re-check all permissions & Bluetooth band connection on resume (plus delayed follow-up for OS commit lag)
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.refreshPermissions()
+                viewModel.refreshPermissions(scheduleFollowUpRecheck = true)
                 viewModel.refreshBandState()
             }
         }
@@ -289,26 +292,51 @@ fun TapMindChatScreen(
         }
     }
 
+    val windowInfo = LocalWindowInfo.current
+    LaunchedEffect(windowInfo.isWindowFocused) {
+        if (windowInfo.isWindowFocused) {
+            viewModel.refreshPermissions(scheduleFollowUpRecheck = true)
+            viewModel.refreshBandState()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshPermissions(scheduleFollowUpRecheck = true)
+        viewModel.refreshBandState()
+    }
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        viewModel.refreshPermissions()
+        viewModel.refreshPermissions(scheduleFollowUpRecheck = true)
         if (!granted) {
             PermissionUtils.openNotificationSettingsDirect(context)
         }
     }
 
+    var redirectedFromGateOnDeny by remember { mutableStateOf(false) }
+
     val bluetoothPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        viewModel.refreshPermissions()
+    ) { results ->
+        viewModel.refreshPermissions(scheduleFollowUpRecheck = true)
         viewModel.refreshBandState()
+        val allGranted = results.values.all { it }
+        if (!allGranted && redirectedFromGateOnDeny) {
+            PermissionUtils.openAppDetailsSettings(context)
+        }
+        redirectedFromGateOnDeny = false
     }
 
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        viewModel.refreshPermissions()
+    ) { results ->
+        viewModel.refreshPermissions(scheduleFollowUpRecheck = true)
+        val anyLocationGranted = results.values.any { it }
+        if (!anyLocationGranted && redirectedFromGateOnDeny) {
+            PermissionUtils.openAppDetailsSettings(context)
+        }
+        redirectedFromGateOnDeny = false
     }
 
     var pendingEnableWakeWordAfterMicGrant by remember { mutableStateOf(false) }
@@ -370,7 +398,7 @@ fun TapMindChatScreen(
     val assistantRoleLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
-        viewModel.refreshPermissions()
+        viewModel.refreshPermissions(scheduleFollowUpRecheck = true)
         if (!PermissionUtils.isDefaultAssistantEnabled(context)) {
             PermissionUtils.openDefaultAssistantSettingsDirect(context)
         }
@@ -408,24 +436,71 @@ fun TapMindChatScreen(
         }
     }
 
-    if (!bandState.isAppUnlockedForBand) {
-        UnauthorizedDeviceLockScreen(
-            bandState = bandState,
+    if (!permissionStatus.isGateSatisfied(skippedPermissionIds)) {
+        PermissionSetupGateScreen(
             permissionStatus = permissionStatus,
-            onRequestBluetoothPermission = {
+            bandState = bandState,
+            skippedPermissionIds = skippedPermissionIds,
+            onRequestMicrophone = {
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            },
+            onRequestBluetooth = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    redirectedFromGateOnDeny = true
                     bluetoothPermissionLauncher.launch(
                         arrayOf(
                             Manifest.permission.BLUETOOTH_CONNECT,
                             Manifest.permission.BLUETOOTH_SCAN
                         )
                     )
+                } else {
+                    PermissionUtils.openBluetoothSettingsDirect(context)
                 }
             },
-            onOpenBluetoothSettings = { PermissionUtils.openBluetoothSettingsDirect(context) },
-            onRefreshVerification = {
-                viewModel.refreshPermissions()
+            onRequestNotifications = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    PermissionUtils.openNotificationSettingsDirect(context)
+                }
+            },
+            onRequestLocation = {
+                redirectedFromGateOnDeny = true
+                locationPermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    )
+                )
+            },
+            onOpenAccessibilitySettings = {
+                PermissionUtils.openAccessibilitySettingsDirect(context)
+            },
+            onOpenOverlaySettings = {
+                PermissionUtils.openOverlaySettingsDirect(context)
+            },
+            onOpenBatterySettings = {
+                PermissionUtils.openBatteryOptimizationSettingsDirect(context)
+            },
+            onOpenDefaultAssistant = {
+                val roleIntent = PermissionUtils.createAssistantRoleRequestIntent(context)
+                if (roleIntent != null) {
+                    runCatching { assistantRoleLauncher.launch(roleIntent) }.onFailure {
+                        PermissionUtils.openDefaultAssistantSettingsDirect(context)
+                    }
+                } else {
+                    PermissionUtils.openDefaultAssistantSettingsDirect(context)
+                }
+            },
+            onRefreshStatus = {
+                viewModel.refreshPermissions(scheduleFollowUpRecheck = true)
                 viewModel.refreshBandState()
+            },
+            onSkipPermission = { permissionId ->
+                viewModel.skipPermission(permissionId)
+            },
+            onContinueWithoutMissing = {
+                viewModel.skipAllRemainingPermissions()
             },
             modifier = modifier
         )
@@ -703,12 +778,7 @@ fun TapMindChatScreen(
                         isNormalTab = activeTab == TapMindNavTab.NORMAL_AI,
                         liveState = liveState,
                         isLockedByBand = activeTab == TapMindNavTab.NORMAL_AI && !bandState.isAppUnlockedForBand,
-                        missingPermissionsCount = listOf(
-                            !permissionStatus.isAccessibilityEnabled,
-                            !permissionStatus.isMicrophoneEnabled,
-                            !permissionStatus.isNotificationEnabled,
-                            !permissionStatus.isOverlayEnabled
-                        ).count { it },
+                        missingPermissionsCount = permissionStatus.missingRequiredPermissionsCount,
                         isPermissionsExpanded = showPermissionsPanelExpanded,
                         onTogglePermissionsExpanded = { showPermissionsPanelExpanded = !showPermissionsPanelExpanded },
                         onToggleLiveSession = {
@@ -747,7 +817,7 @@ fun TapMindChatScreen(
 
                     // Collapsible Permission Setup Card (expands cleanly only when user taps Setup)
                     AnimatedVisibility(
-                        visible = showPermissionsPanelExpanded && !permissionStatus.allGranted,
+                        visible = showPermissionsPanelExpanded && !permissionStatus.allRequiredPermissionsGranted,
                         enter = expandVertically() + fadeIn(),
                         exit = shrinkVertically() + fadeOut()
                     ) {
@@ -781,6 +851,10 @@ fun TapMindChatScreen(
                             },
                             onOpenBatteryOptimization = {
                                 PermissionUtils.openBatteryOptimizationSettingsDirect(context)
+                            },
+                            onOpenFullPermissionSetup = {
+                                showPermissionsPanelExpanded = false
+                                viewModel.reopenPermissionSetupGate()
                             }
                         )
                     }
@@ -814,13 +888,13 @@ fun TapMindChatScreen(
                                 Icon(Icons.Default.Lock, contentDescription = null, tint = TapMindErrorRose)
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Smart Band Locked • Connect M3 Speaker",
+                                        text = "Hardware Lock Active • Connect ${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME}",
                                         style = MaterialTheme.typography.labelLarge,
                                         color = TapMindErrorRose,
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        text = "Hardware Lock is ON. Connect your Bluetooth Band or disable Hardware Lock in Band Hub.",
+                                        text = "Audio & AI sirf verified ${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) connect hone par chalega.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
@@ -1597,7 +1671,8 @@ private fun PermissionRedirectBanner(
     onEnableNotifications: () -> Unit,
     onEnableMicrophone: () -> Unit,
     onEnableDefaultAssistant: () -> Unit,
-    onOpenBatteryOptimization: () -> Unit
+    onOpenBatteryOptimization: () -> Unit,
+    onOpenFullPermissionSetup: () -> Unit = {}
 ) {
     Card(
         modifier = Modifier
@@ -1893,6 +1968,23 @@ private fun PermissionRedirectBanner(
                             style = MaterialTheme.typography.labelLarge
                         )
                     }
+                }
+            }
+
+            if (!permissionStatus.allRequiredPermissionsGranted) {
+                OutlinedButton(
+                    onClick = onOpenFullPermissionSetup,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("reopen_permission_gate_button"),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        text = "Open A-to-Z Permission Setup Checklist",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
         }
@@ -2707,183 +2799,4 @@ private fun AlarmRingingBanner(
 private fun formatTimestamp(timestamp: Long): String {
     val sdf = SimpleDateFormat("hh:mm a", Locale.getDefault())
     return sdf.format(Date(timestamp))
-}
-
-@Composable
-private fun UnauthorizedDeviceLockScreen(
-    bandState: BluetoothBandState,
-    permissionStatus: PermissionStatusReport,
-    onRequestBluetoothPermission: () -> Unit,
-    onOpenBluetoothSettings: () -> Unit,
-    onRefreshVerification: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        modifier = modifier
-            .fillMaxSize()
-            .testTag("unauthorized_device_lock_screen"),
-        color = MaterialTheme.colorScheme.background
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(24.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 460.dp),
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.5.dp, TapMindErrorRose.copy(alpha = 0.7f))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(22.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(68.dp)
-                            .clip(CircleShape)
-                            .background(TapMindErrorRose.copy(alpha = 0.16f))
-                            .border(1.5.dp, TapMindErrorRose.copy(alpha = 0.55f), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = "Unverified Device Locked",
-                            tint = TapMindErrorRose,
-                            modifier = Modifier.size(34.dp)
-                        )
-                    }
-
-                    Text(
-                        text = "UNVERIFIED DEVICE",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = TapMindErrorRose
-                    )
-
-                    Text(
-                        text = "यह ऐप केवल अधिकृत हार्डवेयर डिवाइस से वेरीफाइड होने के बाद ही खुलेगा। कोई अन्य फोन या ब्लूटूथ डिवाइस इसे एक्सेस नहीं कर सकता।",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.45f))
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = "Required Verified Hardware:",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = TapMindCyan,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "Device: ${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "MAC Address: ${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = TapMindSuccessGreen
-                            )
-                        }
-                    }
-
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        color = TapMindErrorRose.copy(alpha = 0.12f),
-                        border = BorderStroke(1.dp, TapMindErrorRose.copy(alpha = 0.4f))
-                    ) {
-                        Text(
-                            text = bandState.statusSummary,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TapMindErrorRose,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(12.dp)
-                        )
-                    }
-
-                    if (!permissionStatus.isBluetoothEnabled) {
-                        Button(
-                            onClick = onRequestBluetoothPermission,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(50.dp)
-                                .testTag("lock_grant_bluetooth_button"),
-                            colors = ButtonDefaults.buttonColors(containerColor = TapMindCyan),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Bluetooth,
-                                contentDescription = null,
-                                tint = Color(0xFF080D1A)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Allow Bluetooth Verification",
-                                color = Color(0xFF080D1A),
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = onOpenBluetoothSettings,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("lock_open_bt_settings_button"),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Text("Bluetooth Settings", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-
-                        Button(
-                            onClick = onRefreshVerification,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("lock_verify_refresh_button"),
-                            colors = ButtonDefaults.buttonColors(containerColor = TapMindCyan),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Verify",
-                                tint = Color(0xFF080D1A),
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Verify Now",
-                                color = Color(0xFF080D1A),
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
 }

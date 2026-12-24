@@ -731,13 +731,16 @@ class TapMindVoiceController(private val context: Context) {
             Log.w(TAG, "RECORD_AUDIO permission missing for Push-to-Talk")
             return@withContext false
         }
-        if (isWakeWordLoopEnabled) {
+        val hadWakeWordActive = isWakeWordLoopEnabled
+        if (hadWakeWordActive) {
             pauseWakeWordForActiveVoiceOnMain()
         }
         stopSpeaking()
-        // Strictly keep Bluetooth SCO OFF so A2DP speaker (Mini boost 4) stays clean and Phone Mic works reliably
+        // Strictly keep Bluetooth SCO OFF so A2DP speaker (Mini boost 4) stays clean and Phone Mic works instantaneously
         bandManager.stopBandScoMic()
-        delay(220L)
+        if (hadWakeWordActive) {
+            delay(35L)
+        }
 
         mainHandler.removeCallbacks(pttRestartRunnable)
         mainHandler.removeCallbacks(pttTickerRunnable)
@@ -1078,7 +1081,7 @@ class TapMindVoiceController(private val context: Context) {
         val rec = activeSpeechRecognizer
         if (rec != null) {
             runCatching { rec.stopListening() }
-            withTimeoutOrNull(650L) { flushDef.await() }
+            withTimeoutOrNull(140L) { flushDef.await() }
         }
         val finalTranscript = synchronized(pttLock) {
             val out = buildCombinedPttTranscriptLocked()

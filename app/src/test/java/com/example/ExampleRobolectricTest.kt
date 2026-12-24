@@ -222,4 +222,61 @@ class ExampleRobolectricTest {
         assertEquals("hello", pttRes.transcript)
         assertTrue(pttRes.hadVoiceActivity)
     }
+
+    @Test
+    fun `permission gate requires all 8 A-to-Z permissions and named offline commands replace 1 and 2`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. A-to-Z permission gate check
+        val missingLocation = com.example.agent.PermissionStatusReport(
+            isAccessibilityEnabled = true,
+            isNotificationEnabled = true,
+            isMicrophoneEnabled = true,
+            isDefaultAssistantEnabled = true,
+            isBluetoothEnabled = true,
+            isLocationEnabled = false,
+            isOverlayEnabled = true,
+            isBatteryOptimizationIgnored = true
+        )
+        assertFalse(missingLocation.allRequiredPermissionsGranted)
+        assertEquals(7, missingLocation.grantedRequiredPermissionsCount)
+        assertEquals(1, missingLocation.missingRequiredPermissionsCount)
+
+        val allAllowed = missingLocation.copy(isLocationEnabled = true)
+        assertTrue(allAllowed.allRequiredPermissionsGranted)
+        assertEquals(8, allAllowed.grantedRequiredPermissionsCount)
+        assertEquals(0, allAllowed.missingRequiredPermissionsCount)
+
+        // 2. Old numeric "1" / "2" must NOT trigger offline shortcuts anymore
+        assertEquals(null, com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "1"))
+        assertEquals(null, com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "2"))
+        assertEquals(null, com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "ek"))
+        assertEquals(null, com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "do"))
+
+        // 3. Exact named offline commands must match immediately
+        assertTrue(
+            com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "Time btao")
+                is com.example.band.LocalUtilityMatch.OfflineReply
+        )
+        assertTrue(
+            com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "Date btao")
+                is com.example.band.LocalUtilityMatch.OfflineReply
+        )
+        assertTrue(
+            com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "Battery status")
+                is com.example.band.LocalUtilityMatch.OfflineReply
+        )
+        assertEquals(
+            com.example.band.LocalUtilityMatch.TriggerSos,
+            com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "Enable emergency sos")
+        )
+        assertEquals(
+            com.example.band.LocalUtilityMatch.StartLectureRecording,
+            com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "Recording on karo")
+        )
+        assertEquals(
+            com.example.band.LocalUtilityMatch.StopLectureRecording,
+            com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "Recording band karo")
+        )
+    }
 }

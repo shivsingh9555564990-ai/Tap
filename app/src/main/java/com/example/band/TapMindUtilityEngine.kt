@@ -516,41 +516,83 @@ object TapMindUtilityEngine {
     }
 
     /**
-     * Checks if a spoken/typed command is a direct Smart Band utility (Offline info, Timer, SOS,
-     * Translator mode toggle, Lecture recording trigger, or Switch to Task Mode).
+     * Checks if a spoken/typed command matches an exact named Smart Band offline utility
+     * (Offline Time/Date/Battery/Band Status, Timer, SOS, Recording ON/OFF, Translator toggle, or Task Mode).
+     * Never matches bare numbers like "1" or "2".
      */
     fun matchLocalUtilityCommand(context: Context, rawText: String): LocalUtilityMatch? {
-        val lower = rawText.trim().lowercase(Locale.ROOT)
+        val lower = rawText
+            .trim()
+            .lowercase(Locale.ROOT)
+            .replace(Regex("^[\\s\\p{Punct}।,!?\u200B\"'“”‘’]+|[\\s\\p{Punct}।,!?\u200B\"'“”‘’]+$"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
         if (lower.isBlank()) return null
+
+        val isInfoQuestionAboutFeature = lower.contains("kya hai") ||
+            lower.contains("kya hota") ||
+            lower.contains("what is emergency") ||
+            lower.contains("what is sos")
 
         // 0. Switch to Task Mode (fast-path works offline & online)
         if (isSwitchToTaskModeCommand(rawText)) {
             return LocalUtilityMatch.SwitchToTaskMode
         }
 
-        // 1. Emergency SOS
-        if (lower.contains("emergency sos") ||
+        // 1. Exact Named Emergency SOS commands
+        val mentionsSos = lower.contains("emergency sos") ||
             lower == "sos" ||
+            lower.contains("enable sos") ||
+            lower.contains("start sos") ||
+            lower.contains("sos on") ||
             lower.contains("sos bhejo") ||
             lower.contains("help sos") ||
+            lower.contains("emergency on") ||
+            lower.contains("enable emergency") ||
             lower.contains("इमरजेंसी एसओएस") ||
+            lower.contains("एसओएस चालू") ||
             lower.contains("आपातकालीन मदद")
+        if (mentionsSos &&
+            !isInfoQuestionAboutFeature &&
+            !lower.contains("band karo") &&
+            !lower.contains("stop") &&
+            !lower.contains("setting")
         ) {
             return LocalUtilityMatch.TriggerSos
         }
 
-        // 2. Lecture / Class Recorder voice commands
-        if ((lower.contains("lecture") || lower.contains("class") || lower.contains("meeting") || lower.contains("notes") || lower.contains("नोट्स") || lower.contains("लेक्चर")) &&
-            (lower.contains("stop") || lower.contains("band") || lower.contains("बंद") || lower.contains("रोक") || lower.contains("pdf banao") || lower.contains("पीडीएफ"))
-        ) {
-            if (lower.contains("stop") || lower.contains("band") || lower.contains("बंद") || lower.contains("रोक")) {
+        // 2. Audio / Lecture Recording ON & OFF commands (works with or without "lecture/class")
+        val mentionsRecord = (lower.contains("recording") ||
+            lower.contains("record") ||
+            lower.contains("रिकॉर्डिंग") ||
+            lower.contains("रिकॉर्ड")) &&
+            !lower.contains("screen record") &&
+            !lower.contains("call record")
+        if (mentionsRecord) {
+            val asksStopRecording = lower.contains("stop") ||
+                lower.contains("band") ||
+                lower.contains("off") ||
+                lower.contains("rok") ||
+                lower.contains("बंद") ||
+                lower.contains("रोक") ||
+                lower.contains("pdf banao") ||
+                lower.contains("पीडीएफ")
+            if (asksStopRecording) {
                 return LocalUtilityMatch.StopLectureRecording
             }
-        }
-        if ((lower.contains("record") || lower.contains("रिकॉर्ड")) &&
-            (lower.contains("lecture") || lower.contains("class") || lower.contains("meeting") || lower.contains("notes") || lower.contains("लेक्चर") || lower.contains("क्लास"))
-        ) {
-            return LocalUtilityMatch.StartLectureRecording
+            val asksStartRecording = lower.contains("on") ||
+                lower.contains("start") ||
+                lower.contains("chalu") ||
+                lower.contains("shuru") ||
+                lower.contains("karo") ||
+                lower.contains("enable") ||
+                lower.contains("चालू") ||
+                lower.contains("शुरू") ||
+                lower.contains("ऑन") ||
+                lower.contains("करो")
+            if (asksStartRecording) {
+                return LocalUtilityMatch.StartLectureRecording
+            }
         }
 
         // 3. Translator mode toggle
@@ -570,15 +612,58 @@ object TapMindUtilityEngine {
         }
 
         // 5. Offline Quick Utilities (Time, Date, Battery, Band Status)
-        val asksTime = lower.contains("kitna baja") || lower.contains("time kya") || lower.contains("what time") ||
-            lower.contains("samay kya") || lower.contains("समय क्या") || lower.contains("कितना बजा") ||
-            lower == "time" || lower == "टाइम"
-        val asksDate = lower.contains("aaj ki tarikh") || lower.contains("tarikh kya") || lower.contains("today's date") ||
-            lower.contains("what date") || lower.contains("date kya") || lower.contains("तारीख क्या") ||
-            lower.contains("आज कौन सा दिन") || lower == "date"
-        val asksBattery = lower.contains("battery") || lower.contains("बैटरी") || lower.contains("charge kitna")
-        val asksBandStatus = (lower.contains("band") || lower.contains("बैंड") || lower.contains("bluetooth") || lower.contains("ब्लूटूथ")) &&
-            (lower.contains("status") || lower.contains("connect") || lower.contains("कनेक्ट") || lower.contains("जुड़ा"))
+        val asksTime = lower.contains("time btao") ||
+            lower.contains("time batao") ||
+            lower.contains("time bta") ||
+            lower.contains("time bata") ||
+            lower.contains("samay btao") ||
+            lower.contains("samay batao") ||
+            lower.contains("kitna baja") ||
+            lower.contains("kitne baje") ||
+            lower.contains("time kya") ||
+            lower.contains("what time") ||
+            lower.contains("what is the time") ||
+            lower.contains("current time") ||
+            lower.contains("samay kya") ||
+            lower.contains("समय क्या") ||
+            lower.contains("समय बताओ") ||
+            lower.contains("कितना बजा") ||
+            lower.contains("कितने बजे") ||
+            lower == "time" ||
+            lower == "टाइम"
+
+        val asksDate = lower.contains("date btao") ||
+            lower.contains("date batao") ||
+            lower.contains("date bta") ||
+            lower.contains("date bata") ||
+            lower.contains("tarikh btao") ||
+            lower.contains("tarikh batao") ||
+            lower.contains("aaj ki tarikh") ||
+            lower.contains("tarikh kya") ||
+            lower.contains("today's date") ||
+            lower.contains("todays date") ||
+            lower.contains("what date") ||
+            lower.contains("what is the date") ||
+            lower.contains("date kya") ||
+            lower.contains("aaj kaun sa din") ||
+            lower.contains("आज कौन सा दिन") ||
+            lower.contains("तारीख क्या") ||
+            lower.contains("तारीख बताओ") ||
+            lower.contains("आज की तारीख") ||
+            lower == "date" ||
+            lower == "तारीख"
+
+        val asksBattery = (lower.contains("battery") || lower.contains("बैटरी") || lower.contains("charge kitna")) &&
+            !lower.contains("setting") &&
+            !lower.contains("saver") &&
+            !lower.contains("optimization")
+
+        val asksBandStatus = ((lower.contains("band") || lower.contains("बैंड") || lower.contains("bluetooth") || lower.contains("ब्लूटूथ")) &&
+            (lower.contains("status") || lower.contains("btao") || lower.contains("batao") || lower.contains("connect") || lower.contains("कनेक्ट") || lower.contains("जुड़ा") || lower.contains("स्टेटस"))) &&
+            !lower.contains("setting") &&
+            !lower.contains("on karo") &&
+            !lower.contains("off karo") &&
+            !lower.contains("band karo")
 
         if (asksTime || asksDate || asksBattery || asksBandStatus) {
             return buildOfflineStatusReport(

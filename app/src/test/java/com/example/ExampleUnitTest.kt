@@ -2111,43 +2111,21 @@ class ExampleUnitTest {
         assertEquals(0, dbl)
         assertEquals(0, triple)
 
-        // Strict offline voice commands: ONLY exact "1" or "2" trigger offline SOS/Status; phrases route to AI
-        assertEquals(
-            com.example.band.StrictOfflineVoiceCommand.OFFLINE_SOS,
-            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("1")
+        // A-to-Z Permission Gate requires all 8 permissions
+        val partialPerms = com.example.agent.PermissionStatusReport(
+            isAccessibilityEnabled = true,
+            isNotificationEnabled = true,
+            isMicrophoneEnabled = true,
+            isDefaultAssistantEnabled = true,
+            isBluetoothEnabled = true,
+            isLocationEnabled = false,
+            isOverlayEnabled = true,
+            isBatteryOptimizationIgnored = true
         )
-        assertEquals(
-            com.example.band.StrictOfflineVoiceCommand.OFFLINE_SOS,
-            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("एक!")
-        )
-        assertEquals(
-            com.example.band.StrictOfflineVoiceCommand.OFFLINE_SOS,
-            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("One")
-        )
-        assertEquals(
-            com.example.band.StrictOfflineVoiceCommand.OFFLINE_STATUS,
-            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("2")
-        )
-        assertEquals(
-            com.example.band.StrictOfflineVoiceCommand.OFFLINE_STATUS,
-            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("दो।")
-        )
-        assertEquals(
-            com.example.band.StrictOfflineVoiceCommand.OFFLINE_STATUS,
-            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("two")
-        )
-        assertEquals(
-            com.example.band.StrictOfflineVoiceCommand.NONE,
-            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("1 alarm lagao")
-        )
-        assertEquals(
-            com.example.band.StrictOfflineVoiceCommand.NONE,
-            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("2 number par call karo")
-        )
-        assertEquals(
-            com.example.band.StrictOfflineVoiceCommand.NONE,
-            com.example.band.BandButtonTapRouter.classifyStrictOfflineVoiceCommand("aaj mausam kaisa hai")
-        )
+        assertFalse(partialPerms.allRequiredPermissionsGranted)
+        assertEquals(7, partialPerms.grantedRequiredPermissionsCount)
+        assertEquals(1, partialPerms.missingRequiredPermissionsCount)
+        assertTrue(partialPerms.copy(isLocationEnabled = true).allRequiredPermissionsGranted)
 
         // Strict Bluetooth hardware lock constants & anti-spoofing MAC check
         assertEquals("Mini boost 4", com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME)
@@ -2304,5 +2282,37 @@ class ExampleUnitTest {
             isSearchSubmit = false
         )
         assertEquals("स्क्रीन पर Subscribe button दिखाया।", voiceHighlight)
+    }
+
+    @Test
+    fun permissionGate_allowsUserToSkipSelectedOrAllMissingPermissions() {
+        val batteryOnlyMissing = com.example.agent.PermissionStatusReport(
+            isAccessibilityEnabled = true,
+            isNotificationEnabled = true,
+            isMicrophoneEnabled = true,
+            isDefaultAssistantEnabled = true,
+            isBluetoothEnabled = true,
+            isLocationEnabled = true,
+            isOverlayEnabled = true,
+            isBatteryOptimizationIgnored = false
+        )
+        assertFalse(batteryOnlyMissing.allRequiredPermissionsGranted)
+        assertEquals(setOf(com.example.agent.PermissionGateIds.BATTERY), batteryOnlyMissing.missingPermissionIds)
+        assertFalse(batteryOnlyMissing.isGateSatisfied(emptySet()))
+        assertTrue(batteryOnlyMissing.isGateSatisfied(setOf(com.example.agent.PermissionGateIds.BATTERY)))
+
+        val batteryAndLocationMissing = batteryOnlyMissing.copy(isLocationEnabled = false)
+        assertEquals(
+            setOf(
+                com.example.agent.PermissionGateIds.BATTERY,
+                com.example.agent.PermissionGateIds.LOCATION
+            ),
+            batteryAndLocationMissing.missingPermissionIds
+        )
+        // Skipping only battery is not enough until location is either granted or also skipped
+        assertFalse(batteryAndLocationMissing.isGateSatisfied(setOf(com.example.agent.PermissionGateIds.BATTERY)))
+        assertTrue(
+            batteryAndLocationMissing.isGateSatisfied(batteryAndLocationMissing.missingPermissionIds)
+        )
     }
 }
