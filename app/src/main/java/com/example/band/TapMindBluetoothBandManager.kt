@@ -107,6 +107,38 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
     @Volatile
     private var scoMicActive = false
 
+    private var pendingDisconnectConfirmRunnable: Runnable? = null
+
+    private fun cancelPendingDisconnectKillCheck() {
+        pendingDisconnectConfirmRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingDisconnectConfirmRunnable = null
+    }
+
+    private fun scheduleDebouncedDisconnectCheck(immediateIfAdapterOff: Boolean = false) {
+        if (immediateIfAdapterOff || bluetoothManager?.adapter?.isEnabled != true) {
+            cancelPendingDisconnectKillCheck()
+            syncConnectedProfileAddresses()
+            val updated = refreshState()
+            if (!updated.isAudioOutputPermitted) {
+                triggerEmergencyDisconnectKillSwitch()
+            }
+            return
+        }
+        cancelPendingDisconnectKillCheck()
+        val confirmTask = Runnable {
+            pendingDisconnectConfirmRunnable = null
+            syncConnectedProfileAddresses()
+            val latest = refreshState()
+            if (!latest.isAudioOutputPermitted) {
+                triggerEmergencyDisconnectKillSwitch()
+            } else {
+                Log.i(TAG, "Transient Bluetooth blip recovered within ${DISCONNECT_CONFIRM_DELAY_MS}ms — keeping task active.")
+            }
+        }
+        pendingDisconnectConfirmRunnable = confirmTask
+        mainHandler.postDelayed(confirmTask, DISCONNECT_CONFIRM_DELAY_MS)
+    }
+
     private val profileServiceListener = object : BluetoothProfile.ServiceListener {
         @SuppressLint("MissingPermission")
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
@@ -118,6 +150,9 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
             syncConnectedProfileAddresses()
             val wasAuthorized = _state.value.isAuthorizedBandConnected
             val updated = refreshState()
+            if (updated.isAuthorizedBandConnected) {
+                cancelPendingDisconnectKillCheck()
+            }
             if (!wasAuthorized && updated.isAuthorizedBandConnected) {
                 notifyAuthorizedConnected()
             }
@@ -133,7 +168,7 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
             val wasPermitted = _state.value.isAudioOutputPermitted
             refreshState()
             if (wasPermitted && !_state.value.isAudioOutputPermitted) {
-                triggerEmergencyDisconnectKillSwitch()
+                scheduleDebouncedDisconnectCheck()
             }
         }
     }
@@ -143,6 +178,9 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
             val wasAuthorized = _state.value.isAuthorizedBandConnected
             syncConnectedProfileAddresses()
             val updated = refreshState()
+            if (updated.isAuthorizedBandConnected) {
+                cancelPendingDisconnectKillCheck()
+            }
             if (!wasAuthorized && updated.isAuthorizedBandConnected) {
                 notifyAuthorizedConnected()
             }
@@ -153,7 +191,7 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
             syncConnectedProfileAddresses()
             refreshState()
             if (wasPermitted && !_state.value.isAudioOutputPermitted) {
-                triggerEmergencyDisconnectKillSwitch()
+                scheduleDebouncedDisconnectCheck()
             }
         }
     }
@@ -169,10 +207,16 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
                 BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
                     val wasPermitted = _state.value.isAudioOutputPermitted
                     val wasAuthorized = _state.value.isAuthorizedBandConnected
+                    val adapterState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    val btTurnedOff = action == BluetoothAdapter.ACTION_STATE_CHANGED &&
+                        (adapterState == BluetoothAdapter.STATE_OFF || adapterState == BluetoothAdapter.STATE_TURNING_OFF)
                     syncConnectedProfileAddresses()
                     val updated = refreshState()
+                    if (updated.isAuthorizedBandConnected) {
+                        cancelPendingDisconnectKillCheck()
+                    }
                     if (wasPermitted && !updated.isAudioOutputPermitted) {
-                        triggerEmergencyDisconnectKillSwitch()
+                        scheduleDebouncedDisconnectCheck(immediateIfAdapterOff = btTurnedOff)
                     } else if (!wasAuthorized && updated.isAuthorizedBandConnected) {
                         notifyAuthorizedConnected()
                     }
@@ -182,6 +226,9 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
                     val wasAuthorized = _state.value.isAuthorizedBandConnected
                     syncConnectedProfileAddresses()
                     val updated = refreshState()
+                    if (updated.isAuthorizedBandConnected) {
+                        cancelPendingDisconnectKillCheck()
+                    }
                     if (!wasAuthorized && updated.isAuthorizedBandConnected) {
                         notifyAuthorizedConnected()
                     }
@@ -221,6 +268,7 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
     }
 
     private fun notifyAuthorizedConnected() {
+        cancelPendingDisconnectKillCheck()
         connectListeners.forEach { listener ->
             runCatching { listener.invoke() }
         }
@@ -243,7 +291,7 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
     }
 
     private fun triggerEmergencyDisconnectKillSwitch() {
-        Log.w(TAG, "Authorized device ($AUTHORIZED_BAND_MAC) disconnected! Firing instant kill-switch.")
+        Log.w(TAG, "Authorized device ($AUTHORIZED_BAND_MAC) disconnected! Firing hardware lock kill-switch.")
         stopBandScoMic()
         AgentRuntimeState.update {
             it.copy(
@@ -800,6 +848,7 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
 
     companion object {
         private const val TAG = "TapMindBandMgr"
+        private const val DISCONNECT_CONFIRM_DELAY_MS = 2_500L
         private const val PREFS_NAME = "tapmind_smart_band_prefs"
         private const val KEY_AUTH_BAND_NAME = "authorized_band_name"
         private const val KEY_AUTH_BAND_ADDRESS = "authorized_band_address"

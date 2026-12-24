@@ -927,6 +927,7 @@ object AppLauncherHelper {
                     else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
                 }
                 val now = SystemClock.uptimeMillis()
+                TapMindAgentService.markSyntheticMediaControlWindow()
                 am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
                 am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
                 "Dispatched media command: $cmd"

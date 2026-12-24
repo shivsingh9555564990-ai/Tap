@@ -129,6 +129,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.agent.AgentLiveState
 import com.example.agent.AgentRunStatus
+import com.example.agent.PermissionGateIds
 import com.example.agent.PermissionStatusReport
 import com.example.agent.PermissionUtils
 import com.example.ai.MaleVoicePlaybackState
@@ -429,7 +430,7 @@ fun TapMindChatScreen(
         }
     }
 
-    LaunchedEffect(displayedMessages.size) {
+    LaunchedEffect(displayedMessages.size, displayedMessages.lastOrNull()?.id) {
         if (displayedMessages.isNotEmpty() && scrollToBottomJob?.isActive != true) {
             val targetIdx = (displayedMessages.size - 1).coerceAtLeast(0)
             runCatching { activeListState.scrollToItem(targetIdx) }
@@ -549,7 +550,8 @@ fun TapMindChatScreen(
         bottomBar = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 if (activeTab == TapMindNavTab.TASK_AGENT || activeTab == TapMindNavTab.NORMAL_AI) {
-                    val isNormalLocked = activeTab == TapMindNavTab.NORMAL_AI && !bandState.isAppUnlockedForBand
+                    val isNormalTab = activeTab == TapMindNavTab.NORMAL_AI
+                    val isNormalLocked = isNormalTab && !bandState.isAppUnlockedForBand
                     val isAiRunning = liveState.status == AgentRunStatus.RUNNING ||
                         liveState.status == AgentRunStatus.PLANNING ||
                         liveState.status == AgentRunStatus.ASKING_USER_VOICE ||
@@ -559,16 +561,18 @@ fun TapMindChatScreen(
                         inputText = inputText,
                         isListeningVoice = liveState.isListeningVoice,
                         isAiRunning = isAiRunning,
-                        isNormalMode = activeTab == TapMindNavTab.NORMAL_AI,
-                        isLockedByBand = isNormalLocked,
+                        isNormalMode = isNormalTab,
+                        isLockedByBand = false,
+                        isBandDisconnectedNotice = isNormalLocked,
                         onInputChanged = viewModel::updateInputText,
                         onSendClick = {
                             if (!permissionStatus.isNotificationEnabled &&
+                                PermissionGateIds.NOTIFICATIONS !in skippedPermissionIds &&
                                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                             ) {
                                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                             }
-                            viewModel.sendUnifiedCommand()
+                            viewModel.sendUnifiedCommand(preferNormalMode = isNormalTab)
                         },
                         onStopAiClick = {
                             viewModel.stopActiveAiAndDisconnect(isNormalTab = activeTab == TapMindNavTab.NORMAL_AI)
@@ -944,7 +948,10 @@ fun TapMindChatScreen(
                         if (displayedMessages.isEmpty() && liveState.normalLivePartialTranscript.isBlank()) {
                             EmptyChatWelcomeState(
                                 onQuickPromptClick = { quickCommand ->
-                                    viewModel.sendUnifiedCommand(quickCommand)
+                                    viewModel.sendUnifiedCommand(
+                                        customCommand = quickCommand,
+                                        preferNormalMode = isNormalTab
+                                    )
                                 }
                             )
                         } else {
@@ -964,7 +971,10 @@ fun TapMindChatScreen(
                                             viewModel.toggleSpeakMessageWithGeminiMaleVoice(id, text)
                                         },
                                         onRunSuggestedTask = { nextTask ->
-                                            viewModel.sendUnifiedCommand(nextTask)
+                                            viewModel.sendUnifiedCommand(
+                                                customCommand = nextTask,
+                                                preferNormalMode = isNormalTab
+                                            )
                                         }
                                     )
                                 }
@@ -2555,6 +2565,7 @@ private fun TapMindChatInputBar(
     isAiRunning: Boolean = false,
     isNormalMode: Boolean = false,
     isLockedByBand: Boolean = false,
+    isBandDisconnectedNotice: Boolean = false,
     onInputChanged: (String) -> Unit,
     onSendClick: () -> Unit,
     onStopAiClick: () -> Unit = {},
@@ -2611,8 +2622,9 @@ private fun TapMindChatInputBar(
                 placeholder = {
                     Text(
                         text = when {
-                            isLockedByBand -> "🔒 Connect M3 Smart Band to unlock Normal AI..."
+                            isLockedByBand -> "🔒 Connect Mini boost 4 to unlock..."
                             isListeningVoice -> "🎙️ सुन रहा हूँ... बोलिए"
+                            isBandDisconnectedNotice -> "Message TapMind (🔒 Mini boost 4 needed for AI)"
                             isNormalMode -> "Message TapMind or tap Live Voice..."
                             else -> stringResource(R.string.chat_input_placeholder)
                         },

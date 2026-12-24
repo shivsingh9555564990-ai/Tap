@@ -200,6 +200,7 @@
                 <action android:name="com.example.tapmind.ACTION_TOGGLE_WAKE_WORD" />
                 <action android:name="com.example.tapmind.ACTION_STOP_ALARM" />
                 <action android:name="com.example.tapmind.ACTION_ALARM_TRIGGERED" />
+                <action android:name="com.example.tapmind.ACTION_RESUME_CHECKPOINT" />
             </intent-filter>
         </receiver>
 
@@ -210,6 +211,7 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="com.example.tapmind.ACTION_RESTART_WAKE_SERVICE" />
+                <action android:name="com.example.tapmind.ACTION_RESTART_TASK_RECOVERY" />
             </intent-filter>
         </receiver>
 

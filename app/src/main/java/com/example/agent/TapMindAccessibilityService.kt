@@ -13,12 +13,15 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.Display
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.example.band.TapMindBluetoothBandManager
 import com.example.ai.AgentActionType
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -495,6 +498,42 @@ class TapMindAccessibilityService : AccessibilityService() {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
         }.getOrNull().orEmpty()
+    }
+
+    override fun onKeyEvent(event: KeyEvent?): Boolean {
+        val ke = event ?: return super.onKeyEvent(event)
+        if (TapMindAgentService.isSyntheticMediaControlWindowActive()) {
+            return super.onKeyEvent(event)
+        }
+        val keyCode = ke.keyCode
+        val isBandKey = keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+            keyCode == KeyEvent.KEYCODE_HEADSETHOOK ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_STOP ||
+            keyCode == KeyEvent.KEYCODE_VOICE_ASSIST
+        if (!isBandKey) {
+            return super.onKeyEvent(event)
+        }
+        val bandConnected = runCatching {
+            TapMindBluetoothBandManager.getInstance(applicationContext).refreshState().isAppUnlockedForBand
+        }.getOrDefault(false)
+        if (!bandConnected) {
+            return super.onKeyEvent(event)
+        }
+        // Never hijack hardware button during an active cellular/VoIP phone call
+        val audioMode = runCatching {
+            (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.mode ?: AudioManager.MODE_NORMAL
+        }.getOrDefault(AudioManager.MODE_NORMAL)
+        if (audioMode == AudioManager.MODE_IN_CALL || audioMode == AudioManager.MODE_RINGTONE) {
+            return super.onKeyEvent(event)
+        }
+
+        if (ke.action == KeyEvent.ACTION_DOWN && ke.repeatCount == 0) {
+            TapMindAgentService.dispatchHardwareMediaButtonClick(applicationContext)
+        }
+        // Swallow BOTH ACTION_DOWN and ACTION_UP so YouTube/Spotify/etc. never receive the band press
+        return true
     }
 
     override fun onInterrupt() {

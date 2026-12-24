@@ -71,6 +71,11 @@ interface LiveAgentPipe {
     val supportsLiveVideoStream: Boolean
         get() = false
 
+    val needsContextRehydrate: Boolean
+        get() = false
+
+    fun markContextRehydrated() {}
+
     suspend fun pushLiveVideoFrame(jpegBytes: ByteArray) {}
 
     suspend fun close()

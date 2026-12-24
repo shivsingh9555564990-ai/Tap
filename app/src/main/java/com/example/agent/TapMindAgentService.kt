@@ -101,10 +101,12 @@ class TapMindAgentService : Service() {
     private var bandMediaSession: MediaSession? = null
     private val bandTapHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var pendingBandTapRunnable: Runnable? = null
+    private var previousUncaughtHandler: Thread.UncaughtExceptionHandler? = null
+    private var bandAudioFocusListener: AudioManager.OnAudioFocusChangeListener? = null
     private val bandTapRouter by lazy {
         BandButtonTapRouter(
             tapWindowMs = 0L,
-            bounceDebounceMs = 110L,
+            bounceDebounceMs = 160L,
             scheduleFlush = { _, _ -> },
             cancelPendingFlush = {
                 pendingBandTapRunnable?.let { bandTapHandler.removeCallbacks(it) }
@@ -115,6 +117,37 @@ class TapMindAgentService : Service() {
     }
     private val bandDisconnectKillListener: () -> Unit = {
         bandTapHandler.post {
+            val existingSession = activeLoopSession
+            val runtimeStatus = AgentRuntimeState.state.value.status
+            val hadActiveTask = !isHardKilledByUser && (
+                existingSession != null ||
+                    runtimeStatus == AgentRunStatus.RUNNING ||
+                    runtimeStatus == AgentRunStatus.PLANNING
+                )
+            val savedReason = "🔒 Mini boost 4 डिस्कनेक्ट हुआ — बैंड वापस कनेक्ट होते ही ▶ Resume दबाएँ"
+            val savedCheckpoint = if (hadActiveTask) {
+                val cp = existingSession?.let {
+                    buildCheckpointFromSession(
+                        session = it,
+                        status = LongTaskCheckpoint.STATUS_INTERRUPTED,
+                        interruptReason = savedReason
+                    )
+                } ?: AgentRuntimeState.state.value.activeGoal.takeIf { it.isNotBlank() }?.let { g ->
+                    LongTaskCheckpoint(
+                        activeUserCommand = g,
+                        stepNum = AgentRuntimeState.state.value.currentStep.coerceAtLeast(1),
+                        status = LongTaskCheckpoint.STATUS_INTERRUPTED,
+                        interruptReason = savedReason
+                    )
+                }
+                if (cp != null) {
+                    LongTaskCheckpointStore.save(applicationContext, cp)
+                }
+                cp
+            } else {
+                null
+            }
+
             pushToTalkJob?.cancel()
             pushToTalkJob = null
             voiceController.cancelPushToTalkImmediately()
@@ -126,13 +159,19 @@ class TapMindAgentService : Service() {
             taskLiveVoiceLoopJob = null
             normalAiJob?.cancel()
             normalAiJob = null
+            existingSession?.liveVideoStreamJob?.cancel()
             executionJob?.cancel()
             executionJob = null
+            if (hadActiveTask) {
+                activeLoopSession = null
+                releaseLongTaskWakeLock()
+            }
             voiceController.stopSpeaking()
             GeminiMaleVoiceTtsEngine.getInstance(applicationContext).stopSpeaking()
             bandMediaSession?.isActive = false
             AgentRuntimeState.update {
                 it.copy(
+                    status = if (hadActiveTask) AgentRunStatus.PAUSED else it.status,
                     isListeningVoice = false,
                     isNormalAiResponding = false,
                     isNormalLiveVoiceLoopActive = false,
@@ -141,8 +180,29 @@ class TapMindAgentService : Service() {
                     isFloatingListeningGlow = false,
                     normalLivePartialTranscript = "",
                     activeActionBadge = "LOCKED 🔒",
-                    liveStatusLine = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})"
+                    liveStatusLine = if (hadActiveTask) {
+                        savedReason
+                    } else {
+                        "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})"
+                    }
                 )
+            }
+            if (hadActiveTask) {
+                val goalForAlert = savedCheckpoint?.activeUserCommand
+                    ?: AgentRuntimeState.state.value.activeGoal
+                postTaskInterruptedAlertNotification(
+                    goal = goalForAlert,
+                    reasonHindi = savedReason,
+                    stepNum = savedCheckpoint?.stepNum ?: 1
+                )
+                serviceScope.launch {
+                    runCatching {
+                        chatRepository.addSystemMessage(
+                            text = "⏸️ $savedReason (Step ${savedCheckpoint?.stepNum ?: 1} पर सुरक्षित सेव है)",
+                            badge = "LOCKED • PAUSED 🔒"
+                        )
+                    }
+                }
             }
             runCatching {
                 TapMindAccessibilityService.instance.value?.closeHudPreservingPermissions(explicitUserClose = false)
@@ -155,7 +215,7 @@ class TapMindAgentService : Service() {
     private val bandAuthorizedConnectListener: () -> Unit = {
         bandTapHandler.post {
             setupBandMediaSession()
-            claimMediaButtonAudioFocusIfIdle()
+            claimMediaButtonAudioFocusForBandLock(pulseSilentTrack = true)
         }
     }
     private val alarmLock = Any()
@@ -470,6 +530,7 @@ class TapMindAgentService : Service() {
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
+        installGlobalCrashCheckpointHandler()
         AiProviderConfigStore.init(applicationContext)
         AgentRuntimeState.ensureVaultLoaded(applicationContext)
         bandManager.startMonitoring()
@@ -479,10 +540,46 @@ class TapMindAgentService : Service() {
         registerUserUnlockReceiver()
         setupBandMediaSession()
         if (bandManager.refreshState().isAppUnlockedForBand) {
-            claimMediaButtonAudioFocusIfIdle()
+            claimMediaButtonAudioFocusForBandLock(pulseSilentTrack = false)
         }
         syncActivationModeEngine()
         prewarmTaskSocketAndAppsInBackground(connectSocketOnlyIfTaskMode = true)
+    }
+
+    private fun installGlobalCrashCheckpointHandler() {
+        val currentDefault = Thread.getDefaultUncaughtExceptionHandler()
+        if (currentDefault != null && previousUncaughtHandler === currentDefault) return
+        previousUncaughtHandler = currentDefault
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val active = activeLoopSession
+                val st = AgentRuntimeState.state.value
+                if (!isHardKilledByUser &&
+                    (active != null || st.status == AgentRunStatus.RUNNING || st.status == AgentRunStatus.PLANNING)
+                ) {
+                    val reason = "अप्रत्याशित एरर (${throwable.javaClass.simpleName}: ${throwable.message?.take(80) ?: "Crash"})"
+                    val cp = active?.let {
+                        buildCheckpointFromSession(
+                            session = it,
+                            status = LongTaskCheckpoint.STATUS_INTERRUPTED,
+                            interruptReason = reason
+                        )
+                    } ?: LongTaskCheckpoint(
+                        activeUserCommand = st.activeGoal.ifBlank { "Interrupted Task" },
+                        stepNum = st.currentStep.coerceAtLeast(1),
+                        status = LongTaskCheckpoint.STATUS_INTERRUPTED,
+                        interruptReason = reason
+                    )
+                    LongTaskCheckpointStore.save(applicationContext, cp)
+                    postTaskInterruptedAlertNotification(
+                        goal = cp.activeUserCommand,
+                        reasonHindi = reason,
+                        stepNum = cp.stepNum
+                    )
+                }
+            }
+            previousUncaughtHandler?.uncaughtException(thread, throwable)
+        }
     }
 
     private fun prewarmTaskSocketAndAppsInBackground(connectSocketOnlyIfTaskMode: Boolean = false) {
@@ -534,9 +631,14 @@ class TapMindAgentService : Service() {
         }
     }
 
+    private fun isPhoneCallActive(): Boolean {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        return am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_RINGTONE
+    }
+
     /**
-     * Intercepts Mini boost 4 Bluetooth tactile 1-click button presses (Play/Pause/Stop/Hook)
-     * reliably even while the phone screen is locked.
+     * Intercepts Mini boost 4 Bluetooth tactile 1-click button presses (Play/Pause/Stop/Hook/VoiceAssist)
+     * reliably even while the phone screen is locked or YouTube/Spotify is in foreground.
      */
     private fun setupBandMediaSession() {
         runCatching {
@@ -559,6 +661,9 @@ class TapMindAgentService : Service() {
             session.setMediaButtonReceiver(mediaButtonPendingIntent)
             session.setCallback(object : MediaSession.Callback() {
                 override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                    if (isSyntheticMediaControlWindowActive() || isPhoneCallActive()) {
+                        return false
+                    }
                     val event = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
                     } else {
@@ -571,7 +676,8 @@ class TapMindAgentService : Service() {
                             KeyEvent.KEYCODE_HEADSETHOOK,
                             KeyEvent.KEYCODE_MEDIA_PLAY,
                             KeyEvent.KEYCODE_MEDIA_PAUSE,
-                            KeyEvent.KEYCODE_MEDIA_STOP -> {
+                            KeyEvent.KEYCODE_MEDIA_STOP,
+                            KeyEvent.KEYCODE_VOICE_ASSIST -> {
                                 handleSmartBandPhysicalButtonClick()
                                 return true
                             }
@@ -581,14 +687,27 @@ class TapMindAgentService : Service() {
                 }
 
                 override fun onPlay() {
+                    if (isSyntheticMediaControlWindowActive() || isPhoneCallActive()) return
                     handleSmartBandPhysicalButtonClick()
                 }
 
                 override fun onPause() {
+                    if (isSyntheticMediaControlWindowActive() || isPhoneCallActive()) return
                     handleSmartBandPhysicalButtonClick()
                 }
 
                 override fun onStop() {
+                    if (isSyntheticMediaControlWindowActive() || isPhoneCallActive()) return
+                    handleSmartBandPhysicalButtonClick()
+                }
+
+                override fun onSkipToNext() {
+                    if (isSyntheticMediaControlWindowActive() || isPhoneCallActive()) return
+                    handleSmartBandPhysicalButtonClick()
+                }
+
+                override fun onSkipToPrevious() {
+                    if (isSyntheticMediaControlWindowActive() || isPhoneCallActive()) return
                     handleSmartBandPhysicalButtonClick()
                 }
             })
@@ -597,12 +716,14 @@ class TapMindAgentService : Service() {
                     PlaybackState.ACTION_PLAY or
                         PlaybackState.ACTION_PAUSE or
                         PlaybackState.ACTION_PLAY_PAUSE or
-                        PlaybackState.ACTION_STOP
+                        PlaybackState.ACTION_STOP or
+                        PlaybackState.ACTION_SKIP_TO_NEXT or
+                        PlaybackState.ACTION_SKIP_TO_PREVIOUS
                 )
                 .setState(PlaybackState.STATE_PAUSED, 0L, 1.0f)
                 .build()
             session.setPlaybackState(state)
-            session.isActive = true
+            session.isActive = bandManager.refreshState().isAppUnlockedForBand
             bandMediaSession = session
         }.onFailure { e ->
             Log.w(TAG, "Band MediaSession init warning: ${e.message}")
@@ -610,11 +731,34 @@ class TapMindAgentService : Service() {
     }
 
     private fun claimMediaButtonAudioFocusIfIdle() {
+        claimMediaButtonAudioFocusForBandLock(pulseSilentTrack = false)
+    }
+
+    private fun claimMediaButtonAudioFocusForBandLock(pulseSilentTrack: Boolean = false) {
         runCatching {
             if (!bandManager.refreshState().isAppUnlockedForBand) return
+            if (isPhoneCallActive()) return
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             if (audioManager.isMusicActive) return
-            val focusListener = AudioManager.OnAudioFocusChangeListener { }
+            bandMediaSession?.isActive = true
+
+            val listener = bandAudioFocusListener ?: AudioManager.OnAudioFocusChangeListener { focusChange ->
+                if (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
+                    focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                ) {
+                    bandTapHandler.postDelayed({
+                        if (bandManager.refreshState().isAppUnlockedForBand &&
+                            !isPhoneCallActive() &&
+                            !audioManager.isMusicActive &&
+                            !AgentRuntimeState.state.value.isListeningVoice &&
+                            !AgentRuntimeState.state.value.isRecordingLecture
+                        ) {
+                            bandMediaSession?.isActive = true
+                        }
+                    }, 350L)
+                }
+            }.also { bandAudioFocusListener = it }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val attrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
@@ -622,17 +766,50 @@ class TapMindAgentService : Service() {
                     .build()
                 val req = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                     .setAudioAttributes(attrs)
-                    .setOnAudioFocusChangeListener(focusListener)
+                    .setOnAudioFocusChangeListener(listener)
                     .setAcceptsDelayedFocusGain(false)
                     .build()
                 audioManager.requestAudioFocus(req)
             } else {
                 @Suppress("DEPRECATION")
                 audioManager.requestAudioFocus(
-                    focusListener,
+                    listener,
                     AudioManager.STREAM_MUSIC,
                     AudioManager.AUDIOFOCUS_GAIN
                 )
+            }
+
+            if (pulseSilentTrack) {
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val sr = 16000
+                        val numSamples = (sr * 0.064f).toInt().coerceAtLeast(512)
+                        val silence = ShortArray(numSamples)
+                        val track = android.media.AudioTrack.Builder()
+                            .setAudioAttributes(
+                                AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                    .build()
+                            )
+                            .setAudioFormat(
+                                android.media.AudioFormat.Builder()
+                                    .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                                    .setSampleRate(sr)
+                                    .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                                    .build()
+                            )
+                            .setTransferMode(android.media.AudioTrack.MODE_STATIC)
+                            .setBufferSizeInBytes(silence.size * 2)
+                            .build()
+                        track.setVolume(0f)
+                        track.write(silence, 0, silence.size)
+                        track.play()
+                        delay(70L)
+                        runCatching { track.stop() }
+                        runCatching { track.release() }
+                    }
+                }
             }
         }
     }
@@ -1000,6 +1177,11 @@ class TapMindAgentService : Service() {
     }
 
     private fun restoreWakeWordStandbyIfEnabled(delayMs: Long = 450L) {
+        if (bandManager.refreshState().isAppUnlockedForBand && !isPhoneCallActive()) {
+            bandTapHandler.postDelayed({
+                claimMediaButtonAudioFocusForBandLock(pulseSilentTrack = false)
+            }, delayMs.coerceAtLeast(150L))
+        }
         val st = AgentRuntimeState.state.value
         val floatingContinuous = st.isFloatingSkydiveActive && isSkydiveContinuousVoiceArmed
         val wakeConfigured = floatingContinuous ||
@@ -1051,9 +1233,12 @@ class TapMindAgentService : Service() {
         return TapMindAccessibilityService.instance.value
     }
 
-    private fun acquireLongTaskWakeLock() {
+    private fun acquireLongTaskWakeLock(forceRefresh: Boolean = false) {
         runCatching {
-            if (longTaskWakeLock?.isHeld == true) return
+            if (!forceRefresh && longTaskWakeLock?.isHeld == true) return
+            if (forceRefresh && longTaskWakeLock?.isHeld == true) {
+                runCatching { longTaskWakeLock?.release() }
+            }
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
             longTaskWakeLock = pm.newWakeLock(
                 PowerManager.PARTIAL_WAKE_LOCK,
@@ -1079,6 +1264,14 @@ class TapMindAgentService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         when (action) {
+            null,
+            ACTION_RESTART_TASK_RECOVERY -> {
+                handleCheckpointRecoveryOnStart(fromUserTap = false)
+            }
+            ACTION_RESUME_CHECKPOINT -> {
+                clearUserHardKillGate()
+                handleCheckpointRecoveryOnStart(fromUserTap = true)
+            }
             ACTION_START_TASK -> {
                 if (!bandManager.refreshState().isAppUnlockedForBand) return START_STICKY
                 val command = intent.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
@@ -1214,19 +1407,22 @@ class TapMindAgentService : Service() {
                 executeEmergencyHardKill()
             }
             ACTION_START_NORMAL -> {
-                if (!bandManager.refreshState().isAppUnlockedForBand) return START_STICKY
                 val prompt = intent.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
                 if (prompt.isNotBlank()) {
-                    clearUserHardKillGate()
-                    promoteToForeground(
-                        title = "TapMind Live AI ⚡",
-                        body = "जवाब तैयार हो रहा है...",
-                        badge = "LIVE AI ⚡",
-                        isPaused = false,
-                        isRunning = true,
-                        showHud = false
-                    )
-                    handleNormalModeMessage(prompt, fromVoice = false)
+                    if (!bandManager.refreshState().isAppUnlockedForBand) {
+                        handleNormalModeMessage(prompt, fromVoice = false)
+                    } else {
+                        clearUserHardKillGate()
+                        promoteToForeground(
+                            title = "TapMind Live AI ⚡",
+                            body = "जवाब तैयार हो रहा है...",
+                            badge = "LIVE AI ⚡",
+                            isPaused = false,
+                            isRunning = true,
+                            showHud = false
+                        )
+                        handleNormalModeMessage(prompt, fromVoice = false)
+                    }
                 }
             }
             ACTION_AUTO_ROUTE_MESSAGE -> {
@@ -1372,6 +1568,48 @@ class TapMindAgentService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val st = AgentRuntimeState.state.value
+        val active = activeLoopSession
+        val hasRecoverableTask = !isHardKilledByUser &&
+            (active != null || st.status == AgentRunStatus.RUNNING || st.status == AgentRunStatus.PLANNING)
+        if (hasRecoverableTask) {
+            val reason = "ऐप रिसेंट से हटाया गया — ऑटो-रिकवरी हो रही है"
+            val cp = active?.let {
+                buildCheckpointFromSession(
+                    session = it,
+                    status = LongTaskCheckpoint.STATUS_INTERRUPTED,
+                    interruptReason = reason
+                )
+            } ?: LongTaskCheckpoint(
+                activeUserCommand = st.activeGoal.ifBlank { "Interrupted Task" },
+                stepNum = st.currentStep.coerceAtLeast(1),
+                status = LongTaskCheckpoint.STATUS_INTERRUPTED,
+                interruptReason = reason
+            )
+            LongTaskCheckpointStore.save(applicationContext, cp)
+            postTaskInterruptedAlertNotification(
+                goal = cp.activeUserCommand,
+                reasonHindi = reason,
+                stepNum = cp.stepNum
+            )
+            runCatching {
+                val recoverIntent = Intent(applicationContext, TapMindBootReceiver::class.java).apply {
+                    action = TapMindBootReceiver.ACTION_RESTART_TASK_RECOVERY
+                    setPackage(packageName)
+                }
+                val pi = PendingIntent.getBroadcast(
+                    applicationContext,
+                    708,
+                    recoverIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                am?.set(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    SystemClock.elapsedRealtime() + 1500L,
+                    pi
+                )
+            }
+        }
         val keepWakeAlive = !isHardKilledByUser &&
             (st.isHeyMindWakeWordEnabled || st.activationMode == BandActivationMode.WAKE_WORD) &&
             PermissionUtils.isMicrophonePermissionGranted(applicationContext)
@@ -3892,6 +4130,8 @@ class TapMindAgentService : Service() {
             PermissionUtils.isMicrophonePermissionGranted(applicationContext)
         isHardKilledByUser = true
         isSkydiveContinuousVoiceArmed = false
+        LongTaskCheckpointStore.clear(applicationContext)
+        runCatching { notificationManager.cancel(TASK_INTERRUPTED_NOTIFICATION_ID) }
         queuedFollowUpTasks.clear()
         floatingVoiceCaptureJob?.cancel()
         floatingVoiceCaptureJob = null
@@ -4083,7 +4323,9 @@ class TapMindAgentService : Service() {
         @Volatile var awaitingAiTurnResponse: Boolean = false,
         val pendingMidTaskUpdates: java.util.concurrent.ConcurrentLinkedQueue<String> = java.util.concurrent.ConcurrentLinkedQueue(),
         @Volatile var midTaskWakeRequested: Boolean = false,
-        var lastDynamicSpokenStepLine: String = ""
+        var lastDynamicSpokenStepLine: String = "",
+        var archivedProgressDigest: String = "",
+        var consecutiveEngineErrorCount: Int = 0
     )
 
     private fun launchAgentTask(initialUserCommand: String, fromNotification: Boolean) {
@@ -4105,6 +4347,7 @@ class TapMindAgentService : Service() {
         if (handleLocalUtilityMatchIfAny(initialUserCommand)) {
             return
         }
+        runCatching { notificationManager.cancel(TASK_INTERRUPTED_NOTIFICATION_ID) }
         // Smart Lock-Aware Task Execution (Pocket Mode):
         // If phone screen is locked during a Mobile Task (Mode 1), queue the command, alert strictly on Band,
         // and auto-execute immediately when the user unlocks the phone (ACTION_USER_PRESENT)!
@@ -4141,6 +4384,15 @@ class TapMindAgentService : Service() {
 
         // Clear any completed-paused flag when starting a fresh task
         AgentRuntimeState.update { it.copy(isTaskCompletedPaused = false, pendingUnlockTaskCommand = null) }
+
+        if (!PermissionUtils.isBatteryOptimizationIgnored(applicationContext)) {
+            serviceScope.launch {
+                chatRepository.addSystemMessage(
+                    text = "💡 2–4 घंटे के लंबे टास्क बिना रुके चलाने के लिए फोन Settings में TapMind की Battery को 'Unrestricted' रखें।",
+                    badge = "BATTERY TIP 🔋"
+                )
+            }
+        }
 
         // If the agent is currently PAUSED with a live session and the user selected a task-related suggestion
         // or replied from the Notification Bar, feed that guidance directly into the active session and resume!
@@ -4182,7 +4434,36 @@ class TapMindAgentService : Service() {
                 if (t is OutOfMemoryError) {
                     System.gc()
                 }
-                Log.w(TAG, "Agent outer startup issue: ${t.message}")
+                val errMsg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                Log.e(TAG, "Agent execution failed safely with pause & alert: $errMsg", t)
+                if (!isHardKilledByUser) {
+                    val failedSession = currentSession ?: activeLoopSession
+                    val cp = failedSession?.let {
+                        buildCheckpointFromSession(
+                            session = it,
+                            status = LongTaskCheckpoint.STATUS_INTERRUPTED,
+                            interruptReason = errMsg
+                        )
+                    } ?: LongTaskCheckpoint(
+                        activeUserCommand = initialUserCommand,
+                        stepNum = 1,
+                        status = LongTaskCheckpoint.STATUS_INTERRUPTED,
+                        interruptReason = errMsg
+                    )
+                    LongTaskCheckpointStore.save(applicationContext, cp)
+                    runCatching {
+                        chatRepository.addErrorMessage("⚠️ टास्क बीच में रुका (Step ${cp.stepNum}): $errMsg — Notification या ▶ Resume से वहीं से चालू कर सकते हैं।")
+                    }
+                    pauseExecution(
+                        reason = "टास्क एरर के कारण रुका: ${errMsg.take(100)} — ▶ दबाकर फिर चलाएँ",
+                        speakAloud = false
+                    )
+                    postTaskInterruptedAlertNotification(
+                        goal = cp.activeUserCommand,
+                        reasonHindi = errMsg,
+                        stepNum = cp.stepNum
+                    )
+                }
             } finally {
                 withContext(NonCancellable) {
                     val ownsActiveSession = currentSession != null && activeLoopSession === currentSession
@@ -4663,6 +4944,10 @@ class TapMindAgentService : Service() {
         }
         // Start Demo Max change-driven live vision stream when Demo Max mode is toggled ON!
         startLiveVideoStreamer(session, accessibilityService)
+        LongTaskCheckpointStore.save(
+            applicationContext,
+            buildCheckpointFromSession(session, status = LongTaskCheckpoint.STATUS_RUNNING)
+        )
         return session
     }
 
@@ -4948,6 +5233,10 @@ class TapMindAgentService : Service() {
                 break
             }
 
+            if (session.stepNum % 40 == 0) {
+                acquireLongTaskWakeLock(forceRefresh = true)
+            }
+
             val liveA11y = TapMindAccessibilityService.instance.value
             if (liveA11y == null) {
                 delay(300L)
@@ -4965,9 +5254,32 @@ class TapMindAgentService : Service() {
                 if (stepErr is OutOfMemoryError) {
                     System.gc()
                 }
-                Log.w(TAG, "Recovering from step ${session.stepNum} throwable without stopping loop: ${stepErr.message}")
-                delay(200L)
-                session.stepNum++
+                session.consecutiveEngineErrorCount++
+                val errSummary = stepErr.message?.takeIf { it.isNotBlank() } ?: stepErr.javaClass.simpleName
+                Log.w(TAG, "Step ${session.stepNum} error (${session.consecutiveEngineErrorCount}/6): $errSummary")
+                if (session.consecutiveEngineErrorCount >= 6) {
+                    val stopReason = "लगातार एरर के कारण टास्क पॉज़ किया गया: ${errSummary.take(100)}"
+                    val cp = buildCheckpointFromSession(
+                        session = session,
+                        status = LongTaskCheckpoint.STATUS_INTERRUPTED,
+                        interruptReason = stopReason
+                    )
+                    LongTaskCheckpointStore.save(applicationContext, cp)
+                    runCatching {
+                        chatRepository.addErrorMessage("⚠️ $stopReason (Step ${session.stepNum}) — ▶ Resume से दुबारा चलाएँ।")
+                    }
+                    pauseExecution(
+                        reason = "$stopReason — ▶ Resume दबाएँ",
+                        speakAloud = false
+                    )
+                    postTaskInterruptedAlertNotification(
+                        goal = session.activeUserCommand,
+                        reasonHindi = stopReason,
+                        stepNum = session.stepNum
+                    )
+                    break
+                }
+                delay((session.consecutiveEngineErrorCount * 1000L).coerceAtMost(5000L))
             }
         }
     }
@@ -5111,8 +5423,15 @@ class TapMindAgentService : Service() {
             ?: throw IllegalStateException(com.example.ai.GeminiTaskLiveWebSocketEngine.missingGeminiTaskKeyGuidanceHindi())
 
         // Strictly sequential: Task 1 runs undisturbed until verified completion before any queued task starts.
-        val effectiveLastActionOutcome = session.lastStepVerificationSummary.ifBlank {
+        val baseLastOutcome = session.lastStepVerificationSummary.ifBlank {
             session.actionHistory.lastOrNull().orEmpty()
+        }
+        val effectiveLastActionOutcome = if (activePipe.needsContextRehydrate) {
+            val brief = buildRollingTaskContinuityBrief(session)
+            activePipe.markContextRehydrated()
+            if (baseLastOutcome.isBlank()) brief else "$brief\n$baseLastOutcome"
+        } else {
+            baseLastOutcome
         }
 
         val rawDecision = try {
@@ -5163,6 +5482,7 @@ class TapMindAgentService : Service() {
                 }
             }
             val resolvedTurn = liveTurn ?: throw (lastPipeErr ?: IllegalStateException("${activePipe.pipeLabel} lost connection"))
+            session.consecutiveEngineErrorCount = 0
             session.lastTurnHadVisualInspection = attachVisionScreenshot || resolvedTurn.usedVisionTool
             if (AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING) return false
             if (resolvedTurn.successCriteria.isNotBlank()) {
@@ -5180,9 +5500,43 @@ class TapMindAgentService : Service() {
         } catch (ce: CancellationException) {
             throw ce
         } catch (liveErr: Throwable) {
-            Log.w(TAG, "${activePipe.pipeLabel} transient error on Step ${session.stepNum} (${liveErr.message}); retrying cleanly")
+            session.consecutiveEngineErrorCount++
+            val errDesc = liveErr.message?.takeIf { it.isNotBlank() } ?: liveErr.javaClass.simpleName
+            Log.w(TAG, "${activePipe.pipeLabel} transient error (${session.consecutiveEngineErrorCount}/6) on Step ${session.stepNum}: $errDesc")
+            if (session.consecutiveEngineErrorCount >= 6) {
+                val pauseMsg = "Gemini 4 Live कनेक्शन बार-बार टूटा ($errDesc) — ▶ Resume दबाकर वहीं से आगे बढ़ाएँ"
+                val cp = buildCheckpointFromSession(
+                    session = session,
+                    status = LongTaskCheckpoint.STATUS_INTERRUPTED,
+                    interruptReason = pauseMsg
+                )
+                LongTaskCheckpointStore.save(applicationContext, cp)
+                runCatching {
+                    chatRepository.addErrorMessage("⚠️ $pauseMsg (Step ${session.stepNum})")
+                }
+                pauseExecution(reason = pauseMsg, speakAloud = false)
+                postTaskInterruptedAlertNotification(
+                    goal = session.activeUserCommand,
+                    reasonHindi = pauseMsg,
+                    stepNum = session.stepNum
+                )
+                return false
+            }
+            val backoffMs = when (session.consecutiveEngineErrorCount) {
+                1 -> 500L
+                2 -> 1500L
+                3 -> 3000L
+                else -> 5000L
+            }
+            updateLiveNotificationAndHud(
+                title = "TapMind • Reconnecting (${session.consecutiveEngineErrorCount}/6) 🔄",
+                body = "Gemini 4 Live फिर जुड़ रहा है: ${errDesc.take(70)}",
+                badge = "RETRY ${session.consecutiveEngineErrorCount}/6",
+                isPaused = false,
+                isRunning = true
+            )
             runCatching { activePipe.close() }
-            delay(500L)
+            delay(backoffMs)
             runCatching {
                 activePipe.connect()
                 AgentRuntimeState.update {
@@ -5193,7 +5547,6 @@ class TapMindAgentService : Service() {
                     )
                 }
             }
-            session.stepNum++
             return false
         } finally {
             fullPageSliceScreenshots.forEach { (_, bmp) ->
@@ -5699,6 +6052,11 @@ class TapMindAgentService : Service() {
         )
 
         session.stepNum++
+        compactSessionMemory(session)
+        LongTaskCheckpointStore.save(
+            applicationContext,
+            buildCheckpointFromSession(session, status = LongTaskCheckpoint.STATUS_RUNNING)
+        )
         return false
     }
 
@@ -6387,6 +6745,8 @@ class TapMindAgentService : Service() {
 
         chatRepository.markActiveSessionTaskCompleted()
         chatRepository.resetTaskExecutionMemory()
+        LongTaskCheckpointStore.clear(applicationContext)
+        runCatching { notificationManager.cancel(TASK_INTERRUPTED_NOTIFICATION_ID) }
 
         // Keep persistent Task Mode Gemini 4 Live WebSocket OPEN across finished tasks until explicit Disconnect!
         session.liveVideoStreamJob?.cancel()
@@ -7142,6 +7502,16 @@ class TapMindAgentService : Service() {
         customSuggestions: List<String> = emptyList()
     ) {
         val session = activeLoopSession
+        if (session != null && !isHardKilledByUser) {
+            LongTaskCheckpointStore.save(
+                applicationContext,
+                buildCheckpointFromSession(
+                    session = session,
+                    status = LongTaskCheckpoint.STATUS_PAUSED,
+                    interruptReason = reason
+                )
+            )
+        }
         val activeGoal = session?.activeUserCommand?.takeIf { it.isNotBlank() }
             ?: AgentRuntimeState.state.value.activeGoal
         val activePkg = TapMindAccessibilityService.instance.value?.getCurrentForegroundPackage().orEmpty()
@@ -7232,13 +7602,35 @@ class TapMindAgentService : Service() {
 
     private fun resumeExecution() {
         val current = AgentRuntimeState.state.value
+        if (!bandManager.refreshState().isAppUnlockedForBand) {
+            AgentRuntimeState.update {
+                it.copy(
+                    activeActionBadge = "LOCKED 🔒",
+                    liveStatusLine = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})"
+                )
+            }
+            return
+        }
+        runCatching { notificationManager.cancel(TASK_INTERRUPTED_NOTIFICATION_ID) }
+        val activeSession = activeLoopSession
+        if (activeSession == null && !current.isTaskCompletedPaused) {
+            val savedCp = LongTaskCheckpointStore.load(applicationContext)
+            if (savedCp != null) {
+                restoreAndLaunchFromCheckpoint(savedCp)
+                return
+            }
+        }
         if (current.status == AgentRunStatus.PAUSED) {
             // If paused because the previous task completed and auto-paused, Resume starts a fresh voice/command prompt!
-            if (current.isTaskCompletedPaused || activeLoopSession == null) {
+            if (current.isTaskCompletedPaused || activeSession == null) {
                 AgentRuntimeState.resetToIdle("Ready for next command")
                 triggerAssistantWakeupPopupAndListen()
                 return
             }
+            LongTaskCheckpointStore.save(
+                applicationContext,
+                buildCheckpointFromSession(activeSession, status = LongTaskCheckpoint.STATUS_RUNNING)
+            )
             AgentRuntimeState.update {
                 it.copy(
                     status = AgentRunStatus.RUNNING,
@@ -7257,6 +7649,330 @@ class TapMindAgentService : Service() {
                 isPaused = false,
                 isRunning = true
             )
+        } else if (activeSession == null) {
+            val savedCp = LongTaskCheckpointStore.load(applicationContext)
+            if (savedCp != null) {
+                restoreAndLaunchFromCheckpoint(savedCp)
+            }
+        }
+    }
+
+    private fun compactSessionMemory(session: AgentLoopSessionState) {
+        if (session.actionHistory.size > 40) {
+            val evictCount = session.actionHistory.size - 40
+            val evictedSummary = session.actionHistory.take(evictCount)
+                .joinToString(" | ") { it.take(80) }
+            session.archivedProgressDigest = buildString {
+                if (session.archivedProgressDigest.isNotBlank()) {
+                    append(session.archivedProgressDigest.takeLast(800))
+                    append(" | ")
+                }
+                append(evictedSummary)
+            }.takeLast(1200)
+            repeat(evictCount) {
+                if (session.actionHistory.isNotEmpty()) session.actionHistory.removeAt(0)
+            }
+        }
+        while (session.workingMemoryNotes.size > 30) {
+            session.workingMemoryNotes.removeAt(0)
+        }
+        while (session.failedElementsBlacklist.size > 35) {
+            val first = session.failedElementsBlacklist.firstOrNull() ?: break
+            session.failedElementsBlacklist.remove(first)
+        }
+        while (session.alreadySpokenHindiHistory.size > 20) {
+            session.alreadySpokenHindiHistory.removeAt(0)
+        }
+        while (session.requestedDeepAppXRayMap.size > 6) {
+            val firstKey = session.requestedDeepAppXRayMap.keys.firstOrNull() ?: break
+            session.requestedDeepAppXRayMap.remove(firstKey)
+        }
+    }
+
+    private fun buildRollingTaskContinuityBrief(session: AgentLoopSessionState): String {
+        val elapsedMins = ((System.currentTimeMillis() - session.taskStartTimeMs) / 60_000L).coerceAtLeast(0L)
+        val doneList = session.milestones.mapIndexedNotNull { idx, label ->
+            if (idx in session.completedMilestones) "#$idx ${label.take(40)}" else null
+        }.takeLast(5).joinToString("; ")
+        val recentActions = session.actionHistory.takeLast(5).joinToString(" -> ") { it.take(90) }
+        val notes = session.workingMemoryNotes.takeLast(6).joinToString("; ")
+        return buildString {
+            append("[CONTINUITY_BRIEF • Step #${session.stepNum} • ${elapsedMins}m elapsed]\n")
+            if (doneList.isNotBlank()) append("Completed milestones: $doneList\n")
+            if (session.archivedProgressDigest.isNotBlank()) {
+                append("Earlier digest: ${session.archivedProgressDigest.takeLast(400)}\n")
+            }
+            if (recentActions.isNotBlank()) append("Recent steps: $recentActions\n")
+            if (notes.isNotBlank()) append("Saved findings/memory: $notes\n")
+            if (session.expectedEndScreen.isNotBlank()) append("Target finish proof: ${session.expectedEndScreen.take(180)}")
+        }.trim()
+    }
+
+    private fun buildCheckpointFromSession(
+        session: AgentLoopSessionState,
+        status: String,
+        interruptReason: String = ""
+    ): LongTaskCheckpoint {
+        return LongTaskCheckpoint(
+            activeUserCommand = session.activeUserCommand,
+            stepNum = session.stepNum.coerceAtLeast(1),
+            taskStartTimeMs = session.taskStartTimeMs,
+            lastUpdatedAtMs = System.currentTimeMillis(),
+            status = status,
+            interruptReason = interruptReason,
+            milestones = session.milestones.toList(),
+            completedMilestones = session.completedMilestones.toSet(),
+            workingMemoryNotes = session.workingMemoryNotes.toList(),
+            recentActionHistory = session.actionHistory.takeLast(20),
+            failedElementsBlacklist = session.failedElementsBlacklist.toList().takeLast(30),
+            expectedEndScreen = session.expectedEndScreen,
+            lastStepVerificationSummary = session.lastStepVerificationSummary,
+            lastStepConfirmedSuccess = session.lastStepConfirmedSuccess,
+            activeSearchQueryInSession = session.activeSearchQueryInSession,
+            archivedProgressDigest = session.archivedProgressDigest,
+            autoRecoveryAttemptCount = 0
+        )
+    }
+
+    private fun postTaskInterruptedAlertNotification(
+        goal: String,
+        reasonHindi: String,
+        stepNum: Int
+    ) {
+        if (isHardKilledByUser) return
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            this,
+            210,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val resumeCheckpointIntent = Intent(this, NotificationActionReceiver::class.java).apply {
+            action = ACTION_RESUME_CHECKPOINT
+            setPackage(packageName)
+        }
+        val resumePendingIntent = PendingIntent.getBroadcast(
+            this,
+            211,
+            resumeCheckpointIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val cleanGoal = goal.trim().ifBlank { "Task Mode" }
+        val cleanReason = reasonHindi.trim().ifBlank { "टास्क बीच में रुका — नीचे ▶ Resume दबाकर वहीं से चालू करें।" }
+        val expanded = "Step #$stepNum पर टास्क सुरक्षित पॉज़ है।\nकारण: $cleanReason\n🎯 Goal: $cleanGoal"
+        val alert = NotificationCompat.Builder(this, TASK_COMPLETE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_tapmind)
+            .setContentTitle("⚠️ TapMind • Task Paused at Step #$stepNum")
+            .setContentText(cleanReason)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(expanded))
+            .setContentIntent(contentPendingIntent)
+            .addAction(android.R.drawable.ic_media_play, "▶ Resume Task", resumePendingIntent)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .setSilent(false)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ERROR)
+            .build()
+        runCatching {
+            notificationManager.notify(TASK_INTERRUPTED_NOTIFICATION_ID, alert)
+        }
+    }
+
+    private fun handleCheckpointRecoveryOnStart(fromUserTap: Boolean) {
+        val cp = LongTaskCheckpointStore.load(applicationContext) ?: return
+        if (isHardKilledByUser && !fromUserTap) return
+        if (!bandManager.refreshState().isAppUnlockedForBand) {
+            postTaskInterruptedAlertNotification(
+                goal = cp.activeUserCommand,
+                reasonHindi = "Mini boost 4 कनेक्ट करें और फिर ▶ Resume दबाएँ",
+                stepNum = cp.stepNum
+            )
+            return
+        }
+        if (activeLoopSession != null && executionJob?.isActive == true) {
+            if (fromUserTap) resumeExecution()
+            return
+        }
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (!fromUserTap && km?.isKeyguardLocked == true) {
+            postTaskInterruptedAlertNotification(
+                goal = cp.activeUserCommand,
+                reasonHindi = "फ़ोन अनलॉक करके ▶ Resume दबाएँ",
+                stepNum = cp.stepNum
+            )
+            return
+        }
+        val canAutoResume = fromUserTap || (
+            cp.status != LongTaskCheckpoint.STATUS_PAUSED &&
+                cp.autoRecoveryAttemptCount < 3 &&
+                PermissionUtils.isAccessibilityServiceEnabled(applicationContext)
+            )
+        if (!canAutoResume) {
+            val pausedReason = cp.interruptReason.ifBlank {
+                "टास्क Step ${cp.stepNum} पर रुका — ▶ Resume दबाकर आगे बढ़ाएँ"
+            }
+            AgentRuntimeState.update {
+                it.copy(
+                    status = AgentRunStatus.PAUSED,
+                    activeGoal = cp.activeUserCommand,
+                    currentStep = cp.stepNum,
+                    maxSteps = maxOf(cp.milestones.size, cp.stepNum),
+                    liveStatusLine = pausedReason,
+                    activeActionBadge = "PAUSED ⏸️",
+                    isTaskCompletedPaused = false
+                )
+            }
+            promoteToForeground(
+                title = "TapMind • Paused (Step ${cp.stepNum}) ⏸️",
+                body = pausedReason,
+                badge = "PAUSED ⏸️",
+                isPaused = true,
+                isRunning = false,
+                showHud = false
+            )
+            postTaskInterruptedAlertNotification(
+                goal = cp.activeUserCommand,
+                reasonHindi = pausedReason,
+                stepNum = cp.stepNum
+            )
+            return
+        }
+        if (!fromUserTap) {
+            LongTaskCheckpointStore.incrementAutoRecoveryAttempt(applicationContext)
+        }
+        restoreAndLaunchFromCheckpoint(cp)
+    }
+
+    private fun restoreAndLaunchFromCheckpoint(cp: LongTaskCheckpoint) {
+        if (!bandManager.refreshState().isAppUnlockedForBand) {
+            postTaskInterruptedAlertNotification(
+                goal = cp.activeUserCommand,
+                reasonHindi = "Mini boost 4 कनेक्ट करके ▶ Resume दबाएँ",
+                stepNum = cp.stepNum
+            )
+            return
+        }
+        clearUserHardKillGate()
+        runCatching { notificationManager.cancel(TASK_INTERRUPTED_NOTIFICATION_ID) }
+        AgentRuntimeState.ensureVaultLoaded(applicationContext)
+        val totalSteps = maxOf(cp.milestones.size, cp.stepNum).coerceAtLeast(1)
+        val syntheticPlan = AgentPlanResult(
+            goalSummary = cp.activeUserCommand,
+            firstSingleStep = cp.milestones.firstOrNull().orEmpty().ifBlank { cp.activeUserCommand },
+            steps = cp.milestones.ifEmpty { listOf(cp.activeUserCommand) },
+            initialActionHint = null,
+            modelUsed = com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL,
+            expectedEndScreen = cp.expectedEndScreen,
+            milestones = cp.milestones
+        )
+        val session = AgentLoopSessionState(
+            activeUserCommand = cp.activeUserCommand,
+            planResult = syntheticPlan,
+            isPlayStoreOnPhone = AppLauncherHelper.isPlayStoreInstalled(applicationContext),
+            actionHistory = cp.recentActionHistory.toMutableList(),
+            stepNum = cp.stepNum.coerceAtLeast(1),
+            failedElementsBlacklist = cp.failedElementsBlacklist.toMutableSet(),
+            activeSearchQueryInSession = cp.activeSearchQueryInSession,
+            lastStepVerificationSummary = cp.lastStepVerificationSummary,
+            lastStepConfirmedSuccess = cp.lastStepConfirmedSuccess,
+            milestones = cp.milestones.toMutableList(),
+            completedMilestones = cp.completedMilestones.toMutableSet(),
+            workingMemoryNotes = cp.workingMemoryNotes.toMutableList(),
+            expectedEndScreen = cp.expectedEndScreen,
+            taskStartTimeMs = cp.taskStartTimeMs,
+            archivedProgressDigest = cp.archivedProgressDigest
+        )
+        val brief = buildRollingTaskContinuityBrief(session)
+        session.lastStepVerificationSummary = if (session.lastStepVerificationSummary.isBlank()) {
+            "$brief\nRESUMED FROM CHECKPOINT: Continue seamlessly from Step #${session.stepNum} on current live screen."
+        } else {
+            "$brief\n${session.lastStepVerificationSummary}"
+        }
+        LongTaskCheckpointStore.save(
+            applicationContext,
+            buildCheckpointFromSession(session, status = LongTaskCheckpoint.STATUS_RUNNING)
+        )
+        AgentRuntimeState.update {
+            it.copy(
+                status = AgentRunStatus.RUNNING,
+                activeGoal = cp.activeUserCommand,
+                currentStep = cp.stepNum,
+                maxSteps = totalSteps,
+                liveStatusLine = "🔄 Resuming from Step ${cp.stepNum}/$totalSteps...",
+                activeActionBadge = "RESUMING 🔄",
+                isTaskCompletedPaused = false
+            )
+        }
+        promoteToForeground(
+            title = "TapMind • Resuming Step ${cp.stepNum}/$totalSteps 🔄",
+            body = cp.activeUserCommand,
+            badge = "RESUMED 🔄",
+            isPaused = false,
+            isRunning = true,
+            showHud = true
+        )
+        executionJob?.cancel()
+        acquireLongTaskWakeLock(forceRefresh = true)
+        executionJob = serviceScope.launch {
+            try {
+                val a11y = waitForAccessibilityServiceReady(maxWaitMs = 2500L)
+                if (a11y == null) {
+                    val warn = "Accessibility Service बंद है — ऑन करके ▶ Resume दबाएँ"
+                    LongTaskCheckpointStore.save(
+                        applicationContext,
+                        buildCheckpointFromSession(session, status = LongTaskCheckpoint.STATUS_PAUSED, interruptReason = warn)
+                    )
+                    pauseExecution(reason = warn, speakAloud = false)
+                    postTaskInterruptedAlertNotification(cp.activeUserCommand, warn, cp.stepNum)
+                    return@launch
+                }
+                val endpoint = AiProviderConfigStore.resolveTaskGeminiEndpoint()
+                val pipe = acquireOrReusePersistentTaskPipe(endpoint, forceLiveWebSocket = true)
+                    ?: throw IllegalStateException(com.example.ai.GeminiTaskLiveWebSocketEngine.missingGeminiTaskKeyGuidanceHindi())
+                if (!pipe.isConnected) {
+                    pipe.connect()
+                }
+                session.livePipe = pipe
+                activeLoopSession = session
+                runCatching {
+                    chatRepository.addSystemMessage(
+                        text = "🔄 टास्क Checkpoint से Step ${session.stepNum}/$totalSteps पर दुबारा चालू हो गया: ${cp.activeUserCommand}",
+                        badge = "RESUMED 🔄"
+                    )
+                }
+                startLiveVideoStreamer(session, a11y)
+                runContinuousExecutionLoop(session)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val errMsg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                Log.e(TAG, "Checkpoint resume error: $errMsg", t)
+                if (!isHardKilledByUser) {
+                    LongTaskCheckpointStore.save(
+                        applicationContext,
+                        buildCheckpointFromSession(session, status = LongTaskCheckpoint.STATUS_INTERRUPTED, interruptReason = errMsg)
+                    )
+                    runCatching {
+                        chatRepository.addErrorMessage("⚠️ Resume के दौरान एरर: $errMsg")
+                    }
+                    pauseExecution("Resume एरर: ${errMsg.take(90)} — ▶ फिर से दबाएँ", speakAloud = false)
+                    postTaskInterruptedAlertNotification(cp.activeUserCommand, errMsg, cp.stepNum)
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    if (activeLoopSession === session &&
+                        AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING &&
+                        AgentRuntimeState.state.value.status != AgentRunStatus.PAUSED
+                    ) {
+                        session.liveVideoStreamJob?.cancel()
+                        closePipeIfEphemeral(session.livePipe)
+                        activeLoopSession = null
+                        releaseLongTaskWakeLock()
+                    }
+                }
+            }
         }
     }
 
@@ -7332,6 +8048,8 @@ class TapMindAgentService : Service() {
             AgentRuntimeState.state.value.isHeyMindWakeWordEnabled &&
             PermissionUtils.isMicrophonePermissionGranted(applicationContext)
         isHardKilledByUser = !shouldKeepWake
+        LongTaskCheckpointStore.clear(applicationContext)
+        runCatching { notificationManager.cancel(TASK_INTERRUPTED_NOTIFICATION_ID) }
         queuedFollowUpTasks.clear()
         val prevSession = activeLoopSession
         val prevPipe = prevSession?.livePipe
@@ -7890,6 +8608,31 @@ class TapMindAgentService : Service() {
     }
 
     override fun onDestroy() {
+        val sessionNow = activeLoopSession
+        val statusNow = AgentRuntimeState.state.value.status
+        if (!isHardKilledByUser &&
+            (sessionNow != null || statusNow == AgentRunStatus.RUNNING || statusNow == AgentRunStatus.PLANNING)
+        ) {
+            val interruptReason = "Android ने बैकग्राउंड सर्विस रोकी — ▶ Resume दबाकर वहीं से आगे बढ़ाएँ"
+            val cp = sessionNow?.let {
+                buildCheckpointFromSession(
+                    session = it,
+                    status = LongTaskCheckpoint.STATUS_INTERRUPTED,
+                    interruptReason = interruptReason
+                )
+            } ?: LongTaskCheckpoint(
+                activeUserCommand = AgentRuntimeState.state.value.activeGoal.ifBlank { "Interrupted Task" },
+                stepNum = AgentRuntimeState.state.value.currentStep.coerceAtLeast(1),
+                status = LongTaskCheckpoint.STATUS_INTERRUPTED,
+                interruptReason = interruptReason
+            )
+            LongTaskCheckpointStore.save(applicationContext, cp)
+            postTaskInterruptedAlertNotification(
+                goal = cp.activeUserCommand,
+                reasonHindi = interruptReason,
+                stepNum = cp.stepNum
+            )
+        }
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -7942,10 +8685,14 @@ class TapMindAgentService : Service() {
         const val ALARM_NOTIFICATION_ID = 4043
         private const val ALARM_BACKUP_REQUEST_CODE = 4044
         const val SOS_NOTIFICATION_ID = 4045
+        const val TASK_INTERRUPTED_NOTIFICATION_ID = 4046
         const val USE_EVENT_DRIVEN_STEP_VERIFICATION = true
 
         @Volatile
         private var activeInstance: TapMindAgentService? = null
+
+        @Volatile
+        private var syntheticMediaControlUntilMs: Long = 0L
 
         const val ACTION_START_TASK = "com.example.tapmind.ACTION_START_TASK"
         const val ACTION_START_NORMAL = "com.example.tapmind.ACTION_START_NORMAL"
@@ -7983,6 +8730,8 @@ class TapMindAgentService : Service() {
         const val ACTION_FLOATING_ORB_TAP = "com.example.tapmind.ACTION_FLOATING_ORB_TAP"
         const val ACTION_FLOATING_TEXT_COMMAND = "com.example.tapmind.ACTION_FLOATING_TEXT_COMMAND"
         const val ACTION_MEDIA_BUTTON_CLICK = "com.example.tapmind.ACTION_MEDIA_BUTTON_CLICK"
+        const val ACTION_RESTART_TASK_RECOVERY = "com.example.tapmind.ACTION_RESTART_TASK_RECOVERY"
+        const val ACTION_RESUME_CHECKPOINT = "com.example.tapmind.ACTION_RESUME_CHECKPOINT"
 
         const val EXTRA_COMMAND = "extra_command"
         const val EXTRA_FROM_NOTIFICATION = "extra_from_notification"
@@ -7993,6 +8742,31 @@ class TapMindAgentService : Service() {
         const val EXTRA_LANG_TAG = "extra_lang_tag"
         const val EXTRA_TIMER_SECONDS = "extra_timer_seconds"
         const val KEY_NOTIFICATION_REPLY = "key_tapmind_notification_reply"
+
+        fun markSyntheticMediaControlWindow(durationMs: Long = 700L) {
+            syntheticMediaControlUntilMs = SystemClock.elapsedRealtime() + durationMs.coerceIn(200L, 2500L)
+        }
+
+        fun isSyntheticMediaControlWindowActive(): Boolean {
+            return SystemClock.elapsedRealtime() < syntheticMediaControlUntilMs
+        }
+
+        fun resumeCheckpointFromNotification(context: Context) {
+            val appCtx = context.applicationContext
+            val live = activeInstance
+            if (live != null) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    live.clearUserHardKillGate()
+                    live.handleCheckpointRecoveryOnStart(fromUserTap = true)
+                }
+                return
+            }
+            val intent = Intent(appCtx, TapMindAgentService::class.java).apply {
+                action = ACTION_RESUME_CHECKPOINT
+            }
+            runCatching { ContextCompat.startForegroundService(appCtx, intent) }
+                .onFailure { runCatching { appCtx.startService(intent) } }
+        }
 
         fun dispatchHardwareMediaButtonClick(context: Context) {
             val appCtx = context.applicationContext

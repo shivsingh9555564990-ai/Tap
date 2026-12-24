@@ -41,6 +41,10 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 }
                 TapMindAgentService.triggerHudActionImmediate(context, action)
             }
+            TapMindAgentService.ACTION_RESUME_CHECKPOINT -> {
+                runCatching { TapMindAccessibilityService.instance.value?.allowHudAfterUserClose() }
+                TapMindAgentService.resumeCheckpointFromNotification(context)
+            }
             TapMindAgentService.ACTION_RUN_SUGGESTION -> {
                 val suggestedCommand = intent.getStringExtra(TapMindAgentService.EXTRA_COMMAND)
                     ?.trim()

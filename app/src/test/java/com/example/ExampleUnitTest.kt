@@ -2315,4 +2315,77 @@ class ExampleUnitTest {
             batteryAndLocationMissing.isGateSatisfied(batteryAndLocationMissing.missingPermissionIds)
         )
     }
+
+    @Test
+    fun longTaskCheckpointStore_roundTripsFullMultiHourTaskState() {
+        val original = com.example.agent.LongTaskCheckpoint(
+            activeUserCommand = "Youtube pe 3 hours study music play karo aur ads skip karo",
+            stepNum = 47,
+            taskStartTimeMs = 1700000000000L,
+            lastUpdatedAtMs = 1700003600000L,
+            status = com.example.agent.LongTaskCheckpoint.STATUS_INTERRUPTED,
+            interruptReason = "Mini boost 4 डिस्कनेक्ट हुआ",
+            milestones = listOf("Open YouTube", "Search study music", "Skip ads continuously"),
+            completedMilestones = setOf(0, 1),
+            workingMemoryNotes = listOf("Video playing: Deep Focus 3h", "Skipped 2 ads"),
+            recentActionHistory = listOf("Step 45 [CLICK]: Skip Ad", "Step 46 [WAIT]: Watch 60s"),
+            failedElementsBlacklist = listOf("'Dismiss' in com.google.android.youtube"),
+            expectedEndScreen = "Video continues playing ad-free",
+            lastStepVerificationSummary = "Skipped ad cleanly",
+            lastStepConfirmedSuccess = true,
+            activeSearchQueryInSession = "3 hours study music",
+            archivedProgressDigest = "Opened YouTube -> Started 3h stream -> Skipped pre-roll ad",
+            autoRecoveryAttemptCount = 2
+        )
+
+        val serialized = com.example.agent.LongTaskCheckpointStore.serializeCheckpoint(original)
+        val restored = com.example.agent.LongTaskCheckpointStore.deserializeCheckpoint(serialized)!!
+
+        assertEquals(original.activeUserCommand, restored.activeUserCommand)
+        assertEquals(47, restored.stepNum)
+        assertEquals(com.example.agent.LongTaskCheckpoint.STATUS_INTERRUPTED, restored.status)
+        assertEquals(original.interruptReason, restored.interruptReason)
+        assertEquals(listOf("Open YouTube", "Search study music", "Skip ads continuously"), restored.milestones)
+        assertEquals(setOf(0, 1), restored.completedMilestones)
+        assertEquals(original.workingMemoryNotes, restored.workingMemoryNotes)
+        assertEquals(original.recentActionHistory, restored.recentActionHistory)
+        assertEquals(original.failedElementsBlacklist, restored.failedElementsBlacklist)
+        assertEquals(original.expectedEndScreen, restored.expectedEndScreen)
+        assertEquals(original.archivedProgressDigest, restored.archivedProgressDigest)
+        assertEquals(2, restored.autoRecoveryAttemptCount)
+
+        // Blank / malformed JSON safely yields null
+        assertEquals(null, com.example.agent.LongTaskCheckpointStore.deserializeCheckpoint(""))
+        assertEquals(null, com.example.agent.LongTaskCheckpointStore.deserializeCheckpoint("{\"stepNum\":2}"))
+    }
+
+    @Test
+    fun bandButtonTapRouter_debouncesDuplicateAccessibilityAndMediaSessionCallbacks() {
+        var triggerCount = 0
+        val router = com.example.band.BandButtonTapRouter(
+            tapWindowMs = 0L,
+            bounceDebounceMs = 160L,
+            onSingleTap = { triggerCount++ }
+        )
+
+        // Same physical button press arriving via Accessibility onKeyEvent and MediaSession within 50ms counts ONCE
+        assertEquals(1, router.registerTap(nowMs = 1000L))
+        assertEquals(0, router.registerTap(nowMs = 1050L))
+        assertEquals(1, triggerCount)
+
+        // Second deliberate click 250ms later triggers cleanly as click #2
+        assertEquals(1, router.registerTap(nowMs = 1250L))
+        assertEquals(2, triggerCount)
+    }
+
+    @Test
+    fun geminiTaskEngine_defaultsToNotNeedingRehydrateBeforeMidTaskReconnect() {
+        val engine = com.example.ai.GeminiTaskLiveWebSocketEngine(
+            apiKeys = listOf("AIzaTestKey123"),
+            selectedKeyIndex = 0
+        )
+        assertFalse(engine.needsContextRehydrate)
+        engine.markContextRehydrated()
+        assertFalse(engine.needsContextRehydrate)
+    }
 }

@@ -1101,20 +1101,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * Enforces strict device verification, intercepts exact named offline commands before AI,
-     * and routes commands to Normal AI by default (which automatically dispatches UI tasks to Task Mode).
+     * and routes commands to Normal AI or Task Mode matching the active UI tab cleanly.
      */
-    fun sendUnifiedCommand(customCommand: String? = null, @Suppress("UNUSED_PARAMETER") fromVoice: Boolean = false) {
+    fun sendUnifiedCommand(
+        customCommand: String? = null,
+        @Suppress("UNUSED_PARAMETER") fromVoice: Boolean = false,
+        preferNormalMode: Boolean? = null
+    ) {
         val textToSend = (customCommand ?: _inputText.value).trim()
         if (textToSend.isBlank()) return
         if (customCommand == null) {
             _inputText.value = ""
         }
+        val targetNormal = when {
+            preferNormalMode != null -> preferNormalMode
+            com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(getApplication(), textToSend) != null -> true
+            else -> AgentRuntimeState.state.value.activeAppMode != TapMindAppMode.TASK_MODE
+        }
+
         if (!bandManager.refreshState().isAppUnlockedForBand) {
-            AgentRuntimeState.update {
-                it.copy(
-                    lastBandHubFeedback = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) first."
-                )
-            }
+            postHardwareLockedChatFeedback(textToSend = textToSend, isNormalMode = targetNormal)
             return
         }
 
@@ -1123,11 +1129,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val live = AgentRuntimeState.state.value
-        if (live.activeAppMode != TapMindAppMode.TASK_MODE) {
+        if (targetNormal) {
             sendNormalAiMessage(textToSend)
         } else {
             sendCommandAndStartBot(textToSend)
+        }
+    }
+
+    private fun postHardwareLockedChatFeedback(textToSend: String, isNormalMode: Boolean) {
+        val lockShort = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) first."
+        val lockChatBody = "🔒 Hardware Lock Active: पहले ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) Bluetooth से कनेक्ट करें — Audio और AI सिर्फ़ verified डिवाइस पर ही चलेगा।"
+        AgentRuntimeState.update {
+            it.copy(lastBandHubFeedback = lockShort)
+        }
+        viewModelScope.launch {
+            if (isNormalMode) {
+                repository.ensureActiveNormalSessionInitialized()
+                repository.addNormalUserMessage(textToSend)
+                repository.addNormalSystemMessage(text = lockChatBody, badge = "UNVERIFIED 🔒")
+            } else {
+                val currentSession = taskSessions.value.firstOrNull { it.id == activeTaskSessionId.value }
+                if (currentSession?.isTaskCompleted == true) {
+                    repository.startNewChatSession("New Task Chat")
+                } else {
+                    repository.ensureActiveSessionInitialized()
+                }
+                repository.addUserMessage(textToSend)
+                repository.addSystemMessage(text = lockChatBody, badge = "UNVERIFIED 🔒")
+            }
         }
     }
 
@@ -1137,16 +1166,27 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (customPrompt == null) {
             _inputText.value = ""
         }
-        if (!bandManager.refreshState().isAppUnlockedForBand) return
+        if (!bandManager.refreshState().isAppUnlockedForBand) {
+            postHardwareLockedChatFeedback(textToSend = textToSend, isNormalMode = true)
+            return
+        }
 
         viewModelScope.launch {
+            repository.ensureActiveNormalSessionInitialized()
             repository.addNormalUserMessage(textToSend)
             TapMindAgentService.sendNormalAiPrompt(getApplication(), textToSend)
         }
     }
 
     fun triggerNormalVoiceTurn() {
-        if (!bandManager.refreshState().isAppUnlockedForBand) return
+        if (!bandManager.refreshState().isAppUnlockedForBand) {
+            AgentRuntimeState.update {
+                it.copy(
+                    lastBandHubFeedback = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) first."
+                )
+            }
+            return
+        }
         TapMindAgentService.triggerNormalVoiceListen(getApplication())
     }
 
@@ -1157,7 +1197,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (customCommand == null) {
             _inputText.value = ""
         }
-        if (!bandManager.refreshState().isAppUnlockedForBand) return
+        if (!bandManager.refreshState().isAppUnlockedForBand) {
+            postHardwareLockedChatFeedback(textToSend = textToSend, isNormalMode = false)
+            return
+        }
 
         if (com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(getApplication(), textToSend) != null) {
             sendNormalAiMessage(textToSend)
@@ -1170,6 +1213,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val currentSession = taskSessions.value.firstOrNull { it.id == activeTaskSessionId.value }
             if (currentSession?.isTaskCompleted == true) {
                 repository.startNewChatSession("New Task Chat")
+            } else {
+                repository.ensureActiveSessionInitialized()
             }
             repository.addUserMessage(textToSend)
             TapMindAgentService.startTask(

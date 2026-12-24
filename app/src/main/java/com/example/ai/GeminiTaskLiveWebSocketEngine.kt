@@ -113,6 +113,34 @@ class GeminiTaskLiveWebSocketEngine(
     override var isConnected: Boolean = false
         private set
 
+    @Volatile
+    private var latestResumableHandle: String? = null
+
+    @Volatile
+    private var serverGoAwayRequested: Boolean = false
+
+    @Volatile
+    private var socketOpenedAtMs: Long = 0L
+
+    @Volatile
+    private var currentSocketTurns: Int = 0
+
+    @Volatile
+    private var useExtendedLiveSetup: Boolean = true
+
+    @Volatile
+    private var lastConnectUsedResumptionHandle: Boolean = false
+
+    @Volatile
+    private var _needsContextRehydrate: Boolean = false
+
+    override val needsContextRehydrate: Boolean
+        get() = _needsContextRehydrate
+
+    override fun markContextRehydrated() {
+        _needsContextRehydrate = false
+    }
+
     // In Demo Max Vision Streaming mode, continuous annotated JPEG frames stream over WebSocket;
     // otherwise vision stays strictly ON-DEMAND via `inspect_screen_vision`.
     override val supportsLiveVideoStream: Boolean
@@ -177,15 +205,21 @@ class GeminiTaskLiveWebSocketEngine(
             for (wsBase in endpoints) {
                 val t0 = System.currentTimeMillis()
                 try {
+                    val attemptedResumeHandle = !latestResumableHandle.isNullOrBlank() && useExtendedLiveSetup
                     openAndSetupSingleSocketLocked(wsBase = wsBase, apiKey = apiKey)
                     val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                     connectLatencyMs = latency
+                    socketOpenedAtMs = System.currentTimeMillis()
+                    currentSocketTurns = 0
+                    serverGoAwayRequested = false
+                    lastConnectUsedResumptionHandle = attemptedResumeHandle
+                    _needsContextRehydrate = !attemptedResumeHandle && totalLiveTurns > 0
                     isConnected = true
                     if (keyIdx != activeKeyIndex) {
                         activeKeyIndex = keyIdx
                         onActiveKeyRotated(keyIdx)
                     }
-                    Log.i(TAG, "Connected $connectedModel WebSocket via Key#${keyIdx + 1} in ${latency}ms")
+                    Log.i(TAG, "Connected $connectedModel WebSocket via Key#${keyIdx + 1} in ${latency}ms (resumed=$attemptedResumeHandle)")
                     return latency
                 } catch (ce: CancellationException) {
                     closeSocketOnlyLocked()
@@ -195,6 +229,62 @@ class GeminiTaskLiveWebSocketEngine(
                     closeSocketOnlyLocked()
                     val msg = err.message.orEmpty()
                     Log.w(TAG, "Gemini 4 Live connect failed (Key#${keyIdx + 1}, ${wsBase.substringAfterLast('/')}): $msg")
+                    // If server rejected stale resumption handle or extended setup fields, retry cleanly once on plain setup
+                    if (!latestResumableHandle.isNullOrBlank() &&
+                        (msg.contains("handle", ignoreCase = true) ||
+                            msg.contains("resump", ignoreCase = true) ||
+                            msg.contains("1007") ||
+                            msg.contains("not found", ignoreCase = true))
+                    ) {
+                        latestResumableHandle = null
+                        runCatching {
+                            openAndSetupSingleSocketLocked(wsBase = wsBase, apiKey = apiKey)
+                            val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                            connectLatencyMs = latency
+                            socketOpenedAtMs = System.currentTimeMillis()
+                            currentSocketTurns = 0
+                            serverGoAwayRequested = false
+                            lastConnectUsedResumptionHandle = false
+                            _needsContextRehydrate = totalLiveTurns > 0
+                            isConnected = true
+                            if (keyIdx != activeKeyIndex) {
+                                activeKeyIndex = keyIdx
+                                onActiveKeyRotated(keyIdx)
+                            }
+                            return latency
+                        }.onFailure { retryErr ->
+                            lastError = retryErr
+                            closeSocketOnlyLocked()
+                        }
+                    }
+                    if (useExtendedLiveSetup &&
+                        (msg.contains("contextWindowCompression", ignoreCase = true) ||
+                            msg.contains("sessionResumption", ignoreCase = true) ||
+                            msg.contains("Unknown name", ignoreCase = true) ||
+                            msg.contains("1007"))
+                    ) {
+                        useExtendedLiveSetup = false
+                        latestResumableHandle = null
+                        runCatching {
+                            openAndSetupSingleSocketLocked(wsBase = wsBase, apiKey = apiKey)
+                            val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                            connectLatencyMs = latency
+                            socketOpenedAtMs = System.currentTimeMillis()
+                            currentSocketTurns = 0
+                            serverGoAwayRequested = false
+                            lastConnectUsedResumptionHandle = false
+                            _needsContextRehydrate = totalLiveTurns > 0
+                            isConnected = true
+                            if (keyIdx != activeKeyIndex) {
+                                activeKeyIndex = keyIdx
+                                onActiveKeyRotated(keyIdx)
+                            }
+                            return latency
+                        }.onFailure { fallbackErr ->
+                            lastError = fallbackErr
+                            closeSocketOnlyLocked()
+                        }
+                    }
                     if (msg.contains("401") || msg.contains("403") || msg.contains("API_KEY_INVALID", ignoreCase = true)) {
                         deadKeyIndices.add(keyIdx)
                         break // No point trying v1alpha with an invalid key
@@ -292,6 +382,25 @@ class GeminiTaskLiveWebSocketEngine(
         if (root["setupComplete"] != null) {
             setupDeferred?.complete(Unit)
             return
+        }
+
+        // 1b. Session Resumption token update (allows seamless multi-hour WebSocket handoff)
+        val resumptionUpdate = root["sessionResumptionUpdate"] as? JsonObject
+        if (resumptionUpdate != null) {
+            val isResumable = (resumptionUpdate["resumable"] as? JsonPrimitive)?.contentOrNull
+                ?.equals("true", ignoreCase = true) == true
+            val newHandle = (resumptionUpdate["newHandle"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            if (isResumable && newHandle.isNotBlank()) {
+                latestResumableHandle = newHandle
+            }
+        }
+
+        // 1c. Server GoAway warning (server will close this socket soon — trigger clean rotation before next turn)
+        val goAwayObj = root["goAway"] as? JsonObject
+        if (goAwayObj != null) {
+            val timeLeft = (goAwayObj["timeLeft"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            serverGoAwayRequested = true
+            Log.i(TAG, "Gemini 4 Live server goAway received (timeLeft=$timeLeft); will rotate cleanly before next turn")
         }
 
         // 2. Server-side error payload
@@ -435,12 +544,29 @@ class GeminiTaskLiveWebSocketEngine(
 
         for (attempt in 1..2) {
             try {
-                // Prevent quadratic token lag across very long multi-task sessions by refreshing cleanly between goals
-                if (isNewTaskGoal && isConnected && totalLiveTurns >= MAX_TURNS_BEFORE_FRESH_SESSION) {
-                    Log.i(TAG, "Refreshing Gemini 4 Live session context cleanly after $totalLiveTurns turns")
+                // Prevent quadratic token bloat & server ~10-15m lifetime drops across 2-4 hour tasks:
+                // 1) Between goals after MAX_TURNS_BEFORE_FRESH_SESSION, OR
+                // 2) Mid-task proactively on server `goAway`, every MID_TASK_ROTATE_TURNS, or after PROACTIVE_SOCKET_REFRESH_MS
+                val socketAgeMs = if (socketOpenedAtMs > 0L) System.currentTimeMillis() - socketOpenedAtMs else 0L
+                val shouldRotateBetweenGoals = isNewTaskGoal && isConnected && totalLiveTurns >= MAX_TURNS_BEFORE_FRESH_SESSION
+                val shouldRotateMidTask = !isNewTaskGoal && isConnected && (
+                    serverGoAwayRequested ||
+                        currentSocketTurns >= MID_TASK_ROTATE_TURNS ||
+                        socketAgeMs >= PROACTIVE_SOCKET_REFRESH_MS
+                    )
+                if (shouldRotateBetweenGoals || shouldRotateMidTask) {
+                    Log.i(
+                        TAG,
+                        "Rotating Gemini 4 Live socket cleanly (betweenGoals=$shouldRotateBetweenGoals, goAway=$serverGoAwayRequested, socketTurns=$currentSocketTurns, ageSec=${socketAgeMs / 1000L})"
+                    )
+                    if (isNewTaskGoal) {
+                        totalLiveTurns = 0
+                        latestResumableHandle = null
+                    }
                     closeSocketOnlyLocked()
-                    totalLiveTurns = 0
                     pendingActionFunctionCalls = emptyList()
+                    serverGoAwayRequested = false
+                    currentSocketTurns = 0
                 }
                 if (!isConnected || webSocket == null) {
                     connectLocked()
@@ -623,6 +749,7 @@ class GeminiTaskLiveWebSocketEngine(
 
                     val rtt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                     totalLiveTurns++
+                    currentSocketTurns++
                     val modelTag = "Gemini 4 Live ⚡ (Key#${activeKeyIndex + 1} • ${rtt}ms)"
 
                     val parsed = LivePipeProtocol.parseToolCallToLiveTurn(
@@ -796,6 +923,24 @@ class GeminiTaskLiveWebSocketEngine(
             .put("systemInstruction", systemInstruction)
             .put("tools", tools)
 
+        if (useExtendedLiveSetup) {
+            setupObj.put(
+                "contextWindowCompression",
+                JSONObject()
+                    .put("triggerTokens", 24000)
+                    .put(
+                        "slidingWindow",
+                        JSONObject().put("targetTokens", 12000)
+                    )
+            )
+            val resumptionObj = JSONObject()
+            val handle = latestResumableHandle?.trim().orEmpty()
+            if (handle.isNotBlank()) {
+                resumptionObj.put("handle", handle)
+            }
+            setupObj.put("sessionResumption", resumptionObj)
+        }
+
         return JSONObject().put("setup", setupObj).toString()
     }
 
@@ -834,15 +979,21 @@ class GeminiTaskLiveWebSocketEngine(
 
     override suspend fun close() = mutex.withLock {
         pendingActionFunctionCalls = emptyList()
+        latestResumableHandle = null
+        serverGoAwayRequested = false
+        currentSocketTurns = 0
+        _needsContextRehydrate = false
         closeSocketOnlyLocked()
     }
 
     companion object {
         private const val TAG = "Gemini4LiveTaskWS"
-        private const val SETUP_TIMEOUT_MS = 6_500L
-        private const val TURN_TIMEOUT_MS = 18_000L
-        private const val AUDIO_DRIFT_CUTOFF_MS = 3_000L
+        private const val SETUP_TIMEOUT_MS = 8_000L
+        private const val TURN_TIMEOUT_MS = 32_000L
+        private const val AUDIO_DRIFT_CUTOFF_MS = 4_500L
         private const val MAX_TURNS_BEFORE_FRESH_SESSION = 16
+        private const val MID_TASK_ROTATE_TURNS = 24
+        private const val PROACTIVE_SOCKET_REFRESH_MS = 11 * 60 * 1000L
         private const val MAX_SCREEN_CHARS = 12_000
         private const val MAX_APPS_CHARS = 8_000
 

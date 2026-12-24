@@ -13,6 +13,20 @@ import androidx.core.content.ContextCompat
 class TapMindBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
+        if (action == ACTION_RESTART_TASK_RECOVERY) {
+            val checkpoint = LongTaskCheckpointStore.load(context.applicationContext)
+            if (checkpoint != null && checkpoint.status != LongTaskCheckpoint.STATUS_PAUSED) {
+                val recoverIntent = Intent(context.applicationContext, TapMindAgentService::class.java).apply {
+                    this.action = TapMindAgentService.ACTION_RESTART_TASK_RECOVERY
+                }
+                runCatching {
+                    ContextCompat.startForegroundService(context.applicationContext, recoverIntent)
+                }.onFailure { err ->
+                    Log.w(TAG, "Task recovery service restart skipped: ${err.message}")
+                }
+            }
+            return
+        }
         if (action == Intent.ACTION_BOOT_COMPLETED ||
             action == Intent.ACTION_MY_PACKAGE_REPLACED ||
             action == ACTION_RESTART_WAKE_SERVICE
@@ -39,5 +53,6 @@ class TapMindBootReceiver : BroadcastReceiver() {
     companion object {
         private const val TAG = "TapMindBootReceiver"
         const val ACTION_RESTART_WAKE_SERVICE = "com.example.tapmind.ACTION_RESTART_WAKE_SERVICE"
+        const val ACTION_RESTART_TASK_RECOVERY = "com.example.tapmind.ACTION_RESTART_TASK_RECOVERY"
     }
 }
