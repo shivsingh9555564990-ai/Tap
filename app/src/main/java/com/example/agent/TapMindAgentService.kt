@@ -97,6 +97,10 @@ class TapMindAgentService : Service() {
     private var pttSessionStartTimestampMs: Long = 0L
     @Volatile
     private var isSkydiveContinuousVoiceArmed: Boolean = false
+    @Volatile
+    private var isForegroundPromoted: Boolean = false
+    @Volatile
+    private var foregroundHasMicType: Boolean = false
     private var longTaskWakeLock: PowerManager.WakeLock? = null
     private var bandMediaSession: MediaSession? = null
     private val bandTapHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -510,6 +514,11 @@ class TapMindAgentService : Service() {
     private val userUnlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_USER_PRESENT) {
+                if (bandManager.refreshState().isAppUnlockedForBand) {
+                    setupBandMediaSession()
+                    claimMediaButtonAudioFocusForBandLock(pulseSilentTrack = true)
+                    syncActivationModeEngine()
+                }
                 val queuedTask = AgentRuntimeState.state.value.pendingUnlockTaskCommand?.trim().orEmpty()
                 if (queuedTask.isNotBlank()) {
                     AgentRuntimeState.update { it.copy(pendingUnlockTaskCommand = null) }
@@ -541,7 +550,7 @@ class TapMindAgentService : Service() {
         registerUserUnlockReceiver()
         setupBandMediaSession()
         if (bandManager.refreshState().isAppUnlockedForBand) {
-            claimMediaButtonAudioFocusForBandLock(pulseSilentTrack = false)
+            claimMediaButtonAudioFocusForBandLock(pulseSilentTrack = true)
         }
         syncActivationModeEngine()
         prewarmTaskSocketAndAppsInBackground(connectSocketOnlyIfTaskMode = true)
@@ -917,7 +926,7 @@ class TapMindAgentService : Service() {
         val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         val isPhoneUnlocked = km?.isKeyguardLocked != true
         val st = AgentRuntimeState.state.value
-        val showHudNow = isPhoneUnlocked || st.isFloatingSkydiveActive
+        val showHudNow = isPhoneUnlocked
         val langTag = if (st.translatorMode == TranslatorDirection.EN_TO_HI) "en-IN" else "hi-IN"
 
         promoteToForeground(
@@ -932,9 +941,9 @@ class TapMindAgentService : Service() {
         AgentRuntimeState.update {
             it.copy(
                 isListeningVoice = true,
-                isFloatingListeningGlow = it.isFloatingSkydiveActive,
+                isFloatingListeningGlow = it.isFloatingSkydiveActive && isPhoneUnlocked,
                 normalLivePartialTranscript = "",
-                liveStatusLine = "🎙️ माइक चालू — बोलते रहें (0ms Offline Text)",
+                liveStatusLine = "🎙️ मैं सुन रहा हूँ — बोलते रहें (0ms Offline Text)",
                 activeActionBadge = "MIC ON 🎙️"
             )
         }
@@ -946,9 +955,10 @@ class TapMindAgentService : Service() {
             )
         }
 
-        // Non-blocking start cue chime (zero TTS blocking before AudioRecord capture!)
-        voiceController.playBandToneNonBlocking(
+        // Pre-cached 0ms Bluetooth-Band-only cue + chime (non-blocking so AudioRecord captures simultaneously)
+        voiceController.playToneAndSpeakNonBlocking(
             tone = BandCueTone.MIC_START_CHIME,
+            devanagariText = "मैं सुन रहा हूँ।",
             flushQueue = true
         )
 
@@ -1126,14 +1136,16 @@ class TapMindAgentService : Service() {
                 stopAlwaysOnLiveLoop()
                 voiceController.stopHeyMindWakeWordListening()
                 if (!isHardKilledByUser && bandManager.refreshState().isAppUnlockedForBand) {
+                    acquireLongTaskWakeLock()
+                    claimMediaButtonAudioFocusForBandLock(pulseSilentTrack = true)
                     promoteToForeground(
                         title = "TapMind • 🎧 Mini boost 4 Ready",
-                        body = "1 क्लिक से माइक ऑन करें (फ़ोन लॉक पर भी तैयार)",
+                        body = "फ़ोन बंद/लॉक पर भी 1 क्लिक से चुपचाप सुनने के लिए तैयार",
                         badge = "BAND READY 🎧",
                         isPaused = false,
                         isRunning = AgentRuntimeState.state.value.isActiveOrPaused,
                         showHud = false,
-                        includeMicrophone = false
+                        includeMicrophone = PermissionUtils.isMicrophonePermissionGranted(applicationContext)
                     )
                 }
             }
@@ -1208,7 +1220,7 @@ class TapMindAgentService : Service() {
     private fun restoreWakeWordStandbyIfEnabled(delayMs: Long = 450L) {
         if (bandManager.refreshState().isAppUnlockedForBand && !isPhoneCallActive()) {
             bandTapHandler.postDelayed({
-                claimMediaButtonAudioFocusForBandLock(pulseSilentTrack = false)
+                claimMediaButtonAudioFocusForBandLock(pulseSilentTrack = true)
             }, delayMs.coerceAtLeast(150L))
         }
         val st = AgentRuntimeState.state.value
@@ -1292,6 +1304,26 @@ class TapMindAgentService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
+        if (!isForegroundPromoted && intent != null) {
+            val wantMic = PermissionUtils.isMicrophonePermissionGranted(applicationContext) &&
+                (action == ACTION_MEDIA_BUTTON_CLICK ||
+                    action == ACTION_VOICE_LISTEN ||
+                    action == ACTION_ASSISTANT_WAKEUP ||
+                    action == ACTION_NORMAL_VOICE_TURN ||
+                    action == ACTION_SYNC_WAKE_WORD ||
+                    action == ACTION_SYNC_ACTIVATION_MODE ||
+                    action == ACTION_TOGGLE_WAKE_WORD ||
+                    action == ACTION_FLOATING_ORB_TAP)
+            promoteToForeground(
+                title = "TapMind • 🎧 Mini boost 4 Ready",
+                body = "बैंड बटन और वॉइस तैयार है",
+                badge = "READY 🎧",
+                isPaused = false,
+                isRunning = AgentRuntimeState.state.value.isActiveOrPaused,
+                showHud = false,
+                includeMicrophone = wantMic
+            )
+        }
         when (action) {
             null,
             ACTION_RESTART_TASK_RECOVERY -> {
@@ -1364,10 +1396,7 @@ class TapMindAgentService : Service() {
                         !AgentRuntimeState.state.value.isRecordingLecture &&
                         !AgentRuntimeState.state.value.isAlarmRinging
                     ) {
-                        runCatching {
-                            notificationManager.cancel(NOTIFICATION_ID)
-                            stopForeground(STOP_FOREGROUND_REMOVE)
-                        }
+                        demoteForegroundSafely()
                     }
                 }
             }
@@ -1479,7 +1508,6 @@ class TapMindAgentService : Service() {
                         includeMicrophone = false
                     )
                     handleSmartBandPhysicalButtonClick()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
                 } else {
                     handleSmartBandPhysicalButtonClick()
                 }
@@ -3042,7 +3070,7 @@ class TapMindAgentService : Service() {
             if (prev.isHeyMindWakeWordEnabled && prev.activationMode == BandActivationMode.WAKE_WORD) {
                 restoreWakeWordStandbyIfEnabled(delayMs = 450L)
             } else {
-                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                demoteForegroundSafely()
             }
         }
         if (wasRinging && addStopChatMessage) {
@@ -4203,13 +4231,8 @@ class TapMindAgentService : Service() {
             it.copy(demoMaxLiveFramesSentCount = 0, activeScreenHighlightLabel = "")
         }
         if (!shouldKeepWakeStandby) {
-            runCatching {
-                notificationManager.cancel(NOTIFICATION_ID)
-                notificationManager.cancelAll()
-            }
-            runCatching {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            }
+            runCatching { notificationManager.cancelAll() }
+            demoteForegroundSafely()
         }
 
         serviceScope.launch(Dispatchers.IO) {
@@ -4233,9 +4256,8 @@ class TapMindAgentService : Service() {
                         // Dismiss task HUD cleanly while keeping FOREGROUND_SERVICE_MICROPHONE standby alive
                         startHeyMindHotwordEngine()
                     } else {
-                        notificationManager.cancel(NOTIFICATION_ID)
-                        notificationManager.cancelAll()
-                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        runCatching { notificationManager.cancelAll() }
+                        demoteForegroundSafely()
                         stopSelf()
                     }
                 }
@@ -8113,10 +8135,7 @@ class TapMindAgentService : Service() {
             serviceFallbackHudOverlay.hide(explicitUserClose = true)
         }
         if (!shouldKeepWake) {
-            runCatching {
-                notificationManager.cancel(NOTIFICATION_ID)
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            }
+            demoteForegroundSafely()
         }
 
         serviceScope.launch(Dispatchers.IO) {
@@ -8132,6 +8151,15 @@ class TapMindAgentService : Service() {
             if (shouldKeepWake) {
                 restoreWakeWordStandbyIfEnabled(delayMs = 450L)
             }
+        }
+    }
+
+    private fun demoteForegroundSafely() {
+        isForegroundPromoted = false
+        foregroundHasMicType = false
+        runCatching {
+            notificationManager.cancel(NOTIFICATION_ID)
+            stopForeground(STOP_FOREGROUND_REMOVE)
         }
     }
 
@@ -8152,7 +8180,9 @@ class TapMindAgentService : Service() {
             isRunning = isRunning
         )
         val liveStateNow = AgentRuntimeState.state.value
-        val effectiveShowHud = showHud || liveStateNow.isFloatingSkydiveActive
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val isPhoneUnlocked = km?.isKeyguardLocked != true
+        val effectiveShowHud = isPhoneUnlocked && (showHud || liveStateNow.isFloatingSkydiveActive)
         val effectiveListeningGlow = liveStateNow.isFloatingListeningGlow
         if (effectiveShowHud) {
             val a11y = TapMindAccessibilityService.instance.value
@@ -8179,10 +8209,11 @@ class TapMindAgentService : Service() {
                 )
             }
         }
-        val micGranted = includeMicrophone && PermissionUtils.isMicrophonePermissionGranted(applicationContext)
+        val micPermGranted = PermissionUtils.isMicrophonePermissionGranted(applicationContext)
+        val wantMicType = micPermGranted && (includeMicrophone || foregroundHasMicType)
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                if (micGranted) {
+                if (wantMicType) {
                     runCatching {
                         startForeground(
                             NOTIFICATION_ID,
@@ -8190,12 +8221,22 @@ class TapMindAgentService : Service() {
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
                                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                         )
-                    }.onFailure {
-                        startForeground(
-                            NOTIFICATION_ID,
-                            notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                        )
+                        isForegroundPromoted = true
+                        foregroundHasMicType = true
+                    }.onFailure { err ->
+                        if (isForegroundPromoted && foregroundHasMicType) {
+                            // Keep existing active MICROPHONE FGS intact on lock screen instead of stripping mic type
+                            Log.d(TAG, "Preserving existing MICROPHONE FGS via notify: ${err.message}")
+                            runCatching { notificationManager.notify(NOTIFICATION_ID, notification) }
+                        } else {
+                            startForeground(
+                                NOTIFICATION_ID,
+                                notification,
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                            )
+                            isForegroundPromoted = true
+                            foregroundHasMicType = false
+                        }
                     }
                 } else {
                     startForeground(
@@ -8203,9 +8244,13 @@ class TapMindAgentService : Service() {
                         notification,
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                     )
+                    isForegroundPromoted = true
+                    foregroundHasMicType = false
                 }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
+                isForegroundPromoted = true
+                foregroundHasMicType = micPermGranted && includeMicrophone
             }
         }.onFailure { e ->
             Log.w(TAG, "Foreground promotion fallback to notify: ${e.message}")
@@ -8668,6 +8713,8 @@ class TapMindAgentService : Service() {
         if (activeInstance === this) {
             activeInstance = null
         }
+        isForegroundPromoted = false
+        foregroundHasMicType = false
         runCatching { unregisterReceiver(userUnlockReceiver) }
         bandManager.unregisterDisconnectKillSwitch(bandDisconnectKillListener)
         bandManager.unregisterAuthorizedConnectListener(bandAuthorizedConnectListener)

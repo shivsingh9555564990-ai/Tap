@@ -43,6 +43,7 @@ class UnifiedOfflineAudioEngine(
 
     private val engineLock = Any()
     private val pttTextLock = Any()
+    private val recognizerNativeLock = Any()
 
     @Volatile
     private var desiredMode: Mode = Mode.STOPPED
@@ -58,6 +59,9 @@ class UnifiedOfflineAudioEngine(
 
     @Volatile
     private var pttStartedAtMs: Long = 0L
+
+    @Volatile
+    private var pttStartedUptimeMs: Long = 0L
 
     @Volatile
     private var pttHadVoiceEnergy: Boolean = false
@@ -176,6 +180,7 @@ class UnifiedOfflineAudioEngine(
             pttHadVoiceEnergy = false
             pttPartialCallback = onLivePartial
             pttStartedAtMs = System.currentTimeMillis()
+            pttStartedUptimeMs = SystemClock.uptimeMillis()
         }
 
         synchronized(engineLock) {
@@ -210,14 +215,17 @@ class UnifiedOfflineAudioEngine(
 
         val tailText: String
         synchronized(engineLock) {
-            val rec = activeDictationRecognizer
-            tailText = if (rec != null) {
-                runCatching { OfflineVoskModelManager.extractVoskText(rec.finalResult) }.getOrDefault("")
-            } else {
-                ""
+            tailText = synchronized(recognizerNativeLock) {
+                val rec = activeDictationRecognizer
+                val extracted = if (rec != null) {
+                    runCatching { OfflineVoskModelManager.extractVoskText(rec.finalResult) }.getOrDefault("")
+                } else {
+                    ""
+                }
+                runCatching { activeDictationRecognizer?.close() }
+                activeDictationRecognizer = null
+                extracted
             }
-            runCatching { activeDictationRecognizer?.close() }
-            activeDictationRecognizer = null
             needResetDictationRecognizer = false
 
             if (wakeLoopEnabled && wakeDetectedCallback != null) {
@@ -265,8 +273,10 @@ class UnifiedOfflineAudioEngine(
             pttHadVoiceEnergy = false
         }
         synchronized(engineLock) {
-            runCatching { activeDictationRecognizer?.close() }
-            activeDictationRecognizer = null
+            synchronized(recognizerNativeLock) {
+                runCatching { activeDictationRecognizer?.close() }
+                activeDictationRecognizer = null
+            }
             needResetDictationRecognizer = false
             if (wakeLoopEnabled && wakeDetectedCallback != null) {
                 needResetWakeRecognizer = true
@@ -411,10 +421,12 @@ class UnifiedOfflineAudioEngine(
             runCatching { audioRecord?.stop() }
             runCatching { audioRecord?.release() }
             synchronized(engineLock) {
-                runCatching { activeDictationRecognizer?.close() }
-                activeDictationRecognizer = null
-                runCatching { activeWakeRecognizer?.close() }
-                activeWakeRecognizer = null
+                synchronized(recognizerNativeLock) {
+                    runCatching { activeDictationRecognizer?.close() }
+                    activeDictationRecognizer = null
+                    runCatching { activeWakeRecognizer?.close() }
+                    activeWakeRecognizer = null
+                }
                 workerThread = null
             }
             if (desiredMode == Mode.STOPPED) {
@@ -429,45 +441,56 @@ class UnifiedOfflineAudioEngine(
     }
 
     private fun processActivePttFrame(pcmBytes: ByteArray, readBytes: Int) {
+        // Prevent the brief Bluetooth A2DP "मैं सुन रहा हूँ।" start cue from leaking back into Phone Mic
+        val pttElapsedMs = SystemClock.uptimeMillis() - pttStartedUptimeMs
+        if (pttElapsedMs < 1300L && isOutputAudioBusy()) {
+            return
+        }
         if (!pttHadVoiceEnergy && hasSpeechEnergy(pcmBytes, readBytes)) {
             pttHadVoiceEnergy = true
         }
 
-        val recognizer = synchronized(engineLock) {
-            if (desiredMode != Mode.ACTIVE_PTT) return
-            if (needResetDictationRecognizer || activeDictationRecognizer == null) {
-                runCatching { activeDictationRecognizer?.close() }
-                activeDictationRecognizer = null
-                val model = pttDictationModel ?: return
-                activeDictationRecognizer = runCatching {
-                    Recognizer(model, SAMPLE_RATE_HZ.toFloat())
-                }.onFailure { err ->
-                    Log.w(TAG, "Failed to create dictation recognizer: ${err.message}")
-                }.getOrNull()
-                needResetDictationRecognizer = false
-            }
-            activeDictationRecognizer
-        } ?: return
+        val frameOutcome: Pair<Boolean, String?> = synchronized(recognizerNativeLock) {
+            val rec = synchronized(engineLock) {
+                if (desiredMode != Mode.ACTIVE_PTT) return
+                if (needResetDictationRecognizer || activeDictationRecognizer == null) {
+                    runCatching { activeDictationRecognizer?.close() }
+                    activeDictationRecognizer = null
+                    val model = pttDictationModel ?: return
+                    activeDictationRecognizer = runCatching {
+                        Recognizer(model, SAMPLE_RATE_HZ.toFloat())
+                    }.onFailure { err ->
+                        Log.w(TAG, "Failed to create dictation recognizer: ${err.message}")
+                    }.getOrNull()
+                    needResetDictationRecognizer = false
+                }
+                activeDictationRecognizer
+            } ?: return
 
-        val isFinalBoundary = runCatching {
-            recognizer.acceptWaveForm(pcmBytes, readBytes)
-        }.getOrDefault(false)
+            val isBoundary = runCatching {
+                rec.acceptWaveForm(pcmBytes, readBytes)
+            }.getOrDefault(false)
+
+            val rawJson = if (isBoundary) {
+                runCatching { rec.result }.getOrNull()
+            } else {
+                runCatching { rec.partialResult }.getOrNull()
+            }
+            isBoundary to rawJson
+        }
 
         if (desiredMode != Mode.ACTIVE_PTT) return
 
+        val (isFinalBoundary, rawJson) = frameOutcome
         val combinedToEmit: String? = synchronized(pttTextLock) {
             if (isFinalBoundary) {
-                val seg = OfflineVoskModelManager.extractVoskText(
-                    runCatching { recognizer.result }.getOrNull()
-                )
+                val seg = OfflineVoskModelManager.extractVoskText(rawJson)
                 if (seg.isNotBlank()) {
                     pttSegments.add(seg)
                 }
                 pttCurrentPartial = ""
             } else {
-                val partial = OfflineVoskModelManager.extractVoskPartial(
-                    runCatching { recognizer.partialResult }.getOrNull()
-                )
+                val partial = OfflineVoskModelManager.extractVoskPartial(rawJson)
                 if (partial != pttCurrentPartial) {
                     pttCurrentPartial = partial
                 }
@@ -490,7 +513,7 @@ class UnifiedOfflineAudioEngine(
         val now = SystemClock.uptimeMillis()
         if (isOutputAudioBusy()) {
             wakeTtsCooldownUntilUptimeMs = now + 220L
-            synchronized(engineLock) {
+            synchronized(recognizerNativeLock) {
                 runCatching { activeWakeRecognizer?.reset() }
             }
             return
@@ -503,33 +526,43 @@ class UnifiedOfflineAudioEngine(
             AgentRuntimeState.update { it.copy(isWakeWordListening = true) }
         }
 
-        val wakeRec = synchronized(engineLock) {
-            if (desiredMode != Mode.WAKE_WORD_PASSIVE) return
-            if (needResetWakeRecognizer || activeWakeRecognizer == null) {
-                runCatching { activeWakeRecognizer?.close() }
-                activeWakeRecognizer = null
-                val model = wakeModel ?: return
-                val grammar = OfflineVoskModelManager.wakeGrammarFor(wakeLang)
-                activeWakeRecognizer = runCatching {
-                    Recognizer(model, SAMPLE_RATE_HZ.toFloat(), grammar)
-                }.onFailure { err ->
-                    Log.w(TAG, "Failed to create wake recognizer: ${err.message}")
-                }.getOrNull()
-                needResetWakeRecognizer = false
-            }
-            activeWakeRecognizer
-        } ?: return
+        val wakeOutcome: Pair<Boolean, String?> = synchronized(recognizerNativeLock) {
+            val wakeRec = synchronized(engineLock) {
+                if (desiredMode != Mode.WAKE_WORD_PASSIVE) return
+                if (needResetWakeRecognizer || activeWakeRecognizer == null) {
+                    runCatching { activeWakeRecognizer?.close() }
+                    activeWakeRecognizer = null
+                    val model = wakeModel ?: return
+                    val grammar = OfflineVoskModelManager.wakeGrammarFor(wakeLang)
+                    activeWakeRecognizer = runCatching {
+                        Recognizer(model, SAMPLE_RATE_HZ.toFloat(), grammar)
+                    }.onFailure { err ->
+                        Log.w(TAG, "Failed to create wake recognizer: ${err.message}")
+                    }.getOrNull()
+                    needResetWakeRecognizer = false
+                }
+                activeWakeRecognizer
+            } ?: return
 
-        val isFinalBoundary = runCatching {
-            wakeRec.acceptWaveForm(pcmBytes, readBytes)
-        }.getOrDefault(false)
+            val isBoundary = runCatching {
+                wakeRec.acceptWaveForm(pcmBytes, readBytes)
+            }.getOrDefault(false)
+
+            val rawJson = if (isBoundary) {
+                runCatching { wakeRec.result }.getOrNull()
+            } else {
+                runCatching { wakeRec.partialResult }.getOrNull()
+            }
+            isBoundary to rawJson
+        }
 
         if (desiredMode != Mode.WAKE_WORD_PASSIVE) return
 
+        val (isFinalBoundary, rawJson) = wakeOutcome
         val candidate = if (isFinalBoundary) {
-            OfflineVoskModelManager.extractVoskText(runCatching { wakeRec.result }.getOrNull())
+            OfflineVoskModelManager.extractVoskText(rawJson)
         } else {
-            OfflineVoskModelManager.extractVoskPartial(runCatching { wakeRec.partialResult }.getOrNull())
+            OfflineVoskModelManager.extractVoskPartial(rawJson)
         }
 
         if (candidate.isBlank() || candidate.equals("[unk]", ignoreCase = true)) return
@@ -544,7 +577,7 @@ class UnifiedOfflineAudioEngine(
             val triggerNow = SystemClock.uptimeMillis()
             if (triggerNow - lastWakeTriggerUptimeMs < 1350L) return
             lastWakeTriggerUptimeMs = triggerNow
-            synchronized(engineLock) {
+            synchronized(recognizerNativeLock) {
                 runCatching { activeWakeRecognizer?.reset() }
             }
             Log.i(TAG, "Offline Vosk Hey Mind triggered (${wakeLang.code})! candidate='$cleanCandidate'")

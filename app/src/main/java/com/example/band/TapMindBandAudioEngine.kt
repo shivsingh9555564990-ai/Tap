@@ -668,6 +668,7 @@ class TapMindBandAudioEngine(
     companion object {
         private const val TAG = "TapMindBandAudio"
         private val STATIC_PREWARM_CUES = setOf(
+            "मैं सुन रहा हूँ।",
             "हाँ, मैं सुन रहा हूँ, बोलिए।",
             "मैंने भेज दिया है, आपका काम चल रहा है।"
         )
