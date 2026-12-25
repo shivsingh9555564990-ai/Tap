@@ -2448,4 +2448,35 @@ class ExampleUnitTest {
         assertEquals("टाइम बताओ", inlineHindiWake.inlineCommand)
         assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("टास्क मोड में जाओ"))
     }
+
+    @Test
+    fun directSystemApi_clampsPercentagesAndResolvesAudioStreams() {
+        assertEquals(0, com.example.agent.TapMindDirectSystemApi.percentToLevel(-10.0, 15))
+        assertEquals(4, com.example.agent.TapMindDirectSystemApi.percentToLevel(25.0, 15))
+        assertEquals(15, com.example.agent.TapMindDirectSystemApi.percentToLevel(140.0, 15))
+        assertEquals(50, com.example.agent.TapMindDirectSystemApi.levelToPercent(7, 14))
+        assertEquals(3, com.example.agent.TapMindDirectSystemApi.percentToBrightnessByte(0.0))
+        assertEquals(255, com.example.agent.TapMindDirectSystemApi.percentToBrightnessByte(120.0))
+        assertEquals(android.media.AudioManager.STREAM_ALARM, com.example.agent.TapMindDirectSystemApi.resolveAudioStream("alarm"))
+        assertEquals(android.media.AudioManager.STREAM_RING, com.example.agent.TapMindDirectSystemApi.resolveAudioStream("ringer"))
+        assertEquals(android.media.AudioManager.STREAM_MUSIC, com.example.agent.TapMindDirectSystemApi.resolveAudioStream("unknown"))
+        assertEquals("notification", com.example.agent.TapMindDirectSystemApi.audioStreamLabel(android.media.AudioManager.STREAM_NOTIFICATION))
+    }
+
+    @Test
+    fun modeSwitchAndPlanningTriggers_workInHindiHinglishAndEnglish() {
+        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToNormalModeCommand("normal mode me jao"))
+        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToNormalModeCommand("switch to chat mode"))
+        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToNormalModeCommand("नॉर्मल मोड में जाओ"))
+        assertFalse(com.example.band.TapMindUtilityEngine.isSwitchToNormalModeCommand("normal mode kya hai?"))
+
+        assertTrue(com.example.band.TapMindUtilityEngine.isPlanningOnlyHoldCommand("pehle suno abhi mat karna"))
+        assertTrue(com.example.band.TapMindUtilityEngine.isPlanningOnlyHoldCommand("पहले सुन लो एक काम है"))
+        assertFalse(com.example.band.TapMindUtilityEngine.isPlanningOnlyHoldCommand("YouTube kholo"))
+
+        assertTrue(com.example.band.TapMindUtilityEngine.isExecuteAccumulatedTaskCommand("ab kar do"))
+        assertTrue(com.example.band.TapMindUtilityEngine.isExecuteAccumulatedTaskCommand("chalo start karo"))
+        assertTrue(com.example.band.TapMindUtilityEngine.isExecuteAccumulatedTaskCommand("अब कर दो"))
+        assertFalse(com.example.band.TapMindUtilityEngine.isExecuteAccumulatedTaskCommand("YouTube pe song play karo aur volume 50% set karo aur dark mode on karo please"))
+    }
 }

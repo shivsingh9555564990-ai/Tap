@@ -68,6 +68,9 @@ class NormalLiveWebSocketEngine(
     @Volatile
     var onSaveMemoryCall: (suspend (key: String, value: String) -> Unit)? = null
 
+    @Volatile
+    var onSystemApiCall: (suspend (params: JSONObject) -> String)? = null
+
     val isConnected: Boolean
         get() = isConnectedFlag
 
@@ -84,7 +87,8 @@ class NormalLiveWebSocketEngine(
         memoryContext: String,
         recentHistory: String,
         isFloatingOverlayTurn: Boolean = false,
-        activeRunningTaskContext: String = ""
+        activeRunningTaskContext: String = "",
+        isTaskModePlanningTurn: Boolean = false
     ): String {
         return buildString {
             appendLine("You are TapMind AI — a fast, natural, real-time Indian voice & chat AI companion on the user's TapMind Smart Band and phone.")
@@ -103,9 +107,22 @@ class NormalLiveWebSocketEngine(
             appendLine("   - `documents`: `list_documents`, `save_text_document` (key, label, content, extension), `pick_document_from_phone` (opens real Android file picker for key/label), `open_document` (query), `release_or_share_document` (exports to Downloads/TapMind + Share Sheet for query), `delete_document` (query).")
             appendLine("   - `band`: `band_status`, `list_paired_bands`, `connect_band` (query), `disconnect_band` (query), `bind_band` (query), `unbind_band`, `set_hardware_lock` (enabled: true/false), `test_band_audio`, `mute_voice`, `unmute_voice`. NOTE: Only say Bluetooth connected/disconnected if `status == \"ok\"`; if OS required Bluetooth Settings, clearly tell the user Bluetooth Settings opened.")
             appendLine("   - `memory_fields`: `list_memories`, `save_memory` (key/label, content), `delete_memory` (query), `list_saved_fields`, `save_user_field` (key, content), `delete_user_field` (query).")
-            appendLine("   - `mode_nav`: `dispatch_to_task_mode` (dispatches a silent UI automation task to Task Mode in the background WITHOUT switching visible app screens! Pass precise execution prompt in `content` and short title in `label`), `update_running_task` (queues a follow-up UI task to start AUTOMATICALLY right after the currently running Task Mode job completes cleanly — zero interrupting or mixing tabs! Pass instruction in `content` and short label in `label`), `switch_to_task_mode` (opens Task Mode UI screen in app), `open_app_tab`, `switch_translator`, `set_activation_mode`, `set_wake_word`, `new_normal_chat`.")
+            appendLine("   - `mode_nav`: `dispatch_to_task_mode` (dispatches a silent UI automation task to Task Mode in the background WITHOUT switching visible app screens! Pass precise execution prompt in `content` and short title in `label`), `update_running_task` (queues a follow-up UI task to start AUTOMATICALLY right after the currently running Task Mode job completes cleanly — zero interrupting or mixing tabs! Pass instruction in `content` and short label in `label`), `switch_to_task_mode` (opens Task Mode UI screen in app), `switch_to_normal_mode` (opens Normal Mode / Chat UI screen in app), `open_app_tab`, `switch_translator`, `set_activation_mode`, `set_wake_word`, `new_normal_chat`.")
             appendLine("   - `screen_highlight`: `inspect_current_screen` (reads currently visible screen UI elements & normalized 0..1000 positions), `highlight_on_screen` (draws a glowing neon box/circle + callout pill over ANY app to point something out to the user! Pass `query`/`target_label` OR normalized `0..1000` `x`, `y`, optional `width`, `height`, `label`, `shape`: `ROUNDED_BOX`/`PULSE_CIRCLE`/`SPOTLIGHT_BOX`, `spotlight`: true/false, `duration_ms`), `clear_screen_highlight`. Whenever the user asks 'screen pe dikhao', 'highlight karo', 'mark karo', or 'kaha par hai button', FIRST inspect with `inspect_current_screen` if needed, then call `highlight_on_screen`!")
             appendLine("   - `utility`: `get_time_date_battery_band`, `set_study_timer` (minutes, label), `cancel_study_timer`, `stop_alarm`.")
+            appendLine("4B. DIRECT ANDROID SYSTEM API (`system_api(domain, operation, value, stream, label, text, duration_ms, show_ui)`): Execute native Android controls SILENTLY in the background in 0ms without opening Settings or switching to Task Mode! Domains & ops:")
+            appendLine("   - `audio`: `get`, `set` (exact `value`: 0..100 %, `stream`: `music`|`ring`|`alarm`|`notification`|`call`), `adjust` (`value`: +/-delta %), `up`, `down`, `mute`, `unmute`, `toggle_mute`, `set_ringer_mode` (`value`: 0=silent, 1=vibrate, 2=normal).")
+            appendLine("   - `torch`: `on`, `off`, `toggle`, `get`.")
+            appendLine("   - `brightness`: `get`, `set` (`value`: 1..100 %), `adjust`, `up`, `down`, `auto_on`, `auto_off`.")
+            appendLine("   - `dnd`: `get`, `on`, `off`, `alarms`, `silent`, `vibrate`, `normal`.")
+            appendLine("   - `vibrate`: `pulse` (`duration_ms`), `cancel`.")
+            appendLine("   - `media`: `play`, `pause`, `play_pause`, `next`, `previous`, `stop`.")
+            appendLine("   - `system_info`: `get` (live battery %, charging, temp, network, storage, RAM, screen, volumes, band).")
+            appendLine("   - `clipboard`: `get`, `set` (`text`).")
+            appendLine("   - `notification`: `post` (`label` title, `text` body).")
+            appendLine("   - `global_action`: `quick_settings`, `notifications`, `dismiss_notifications`, `lock_screen`, `screenshot`, `back`, `home`, `recents`, `split_screen`, `power_dialog`.")
+            appendLine("   - `timer_alarm`: `start_timer` (`duration_ms` or `value` seconds, `label`), `cancel_timer`, `stop_alarm`.")
+            appendLine("   - NOTE: For Wi-Fi/Bluetooth/Mobile Data/Hotspot/Airplane/GPS toggles (which Android blocks direct APIs from switching), call `system_api(domain=\"global_action\", operation=\"quick_settings\")` OR dispatch to Task Mode using Quick Settings — NEVER open Settings app!")
             appendLine("5. LONG-TERM PERSONAL MEMORY TOOL (`save_memory(key, value)`): Whenever the user shares a lasting personal fact (name, exam/class, goal, city, school/college, preferences), call `save_memory(key, value)` or `app_control`.")
             appendLine("6. CREATOR ATTRIBUTION RULE (ONLY WHEN ASKED): Do NOT bring up creator info unless asked. If the user asks in any wording or language who created, built, made, developed, founded, or owns TapMind or you (e.g., \"TapMind kisne banaya?\", \"Who made TapMind?\", \"Tumhara developer/creator kaun hai?\"), reply naturally and adapt your phrasing/style to match the exact question asked, clearly crediting **Shiv Singh** as the creator/developer of TapMind.")
             val dualBrainArchitectureRules = """
@@ -119,7 +136,16 @@ class NormalLiveWebSocketEngine(
                 |  5) ACCURACY & ANTI-SKIP GUARDRAILS: Explicitly remind Gemini 4 Live NOT to stop after merely opening the app or typing into a search bar — execute through the final selection/play/send/apply action, wait for loading if needed, and use `inspect_screen_vision` if icons/UI labels are unclear.
                 |  6) VERIFIED COMPLETION PROOF: State the exact on-screen state that MUST be visibly verified before calling `finish_task` (e.g., message bubble visible as sent, target video actively playing, desired switch toggled ON/OFF, requested answer/result page loaded).
             """.trimMargin()
-            if (isFloatingOverlayTurn) {
+            if (isTaskModePlanningTurn) {
+                appendLine("7. TASK MODE PLANNING CHAT (NO TASK RUNNING YET — 'TUKDO ME TASK SAMJHANA'):")
+                appendLine("   - You are currently talking with the user inside Task Mode while NO automation task is actively running.")
+                appendLine("   - The user can chat freely OR explain a complex task piece by piece across multiple messages before executing it all at once.")
+                appendLine("   - RULES:")
+                appendLine("     a) While the user is still explaining parts, asking questions, clarifying details, or says 'pehle suno / abhi mat karna / ek aur baat / wait': DO NOT call `dispatch_to_task_mode`! Reply warmly in concise Hindi/Hinglish confirming what you understood so far, ask 1 short clarifying question ONLY if a critical detail is missing, and remind gently that when ready they can say 'ab kar do' / 'start karo'.")
+                appendLine("     b) If the user explicitly asks to execute/run the discussed task right now (e.g., 'ab kar do', 'start karo', 'execute', 'shuru karo'), combine ALL pieces from `RECENT TASK MODE PLANNING CONTEXT` + the latest message into a COMPLETE, unambiguous 6-part execution blueprint and call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=<BLUEPRINT>, label=<SHORT TITLE>)`. Once dispatched, Task Mode runs strictly in silent tool-calling mode with zero chatter!")
+                appendLine("     c) If the user asks to switch to Normal Mode, call `app_control(category=\"mode_nav\", action=\"switch_to_normal_mode\")`.")
+                appendLine(dualBrainArchitectureRules)
+            } else if (isFloatingOverlayTurn) {
                 appendLine("7. FLOATING OVERLAY DUAL-BRAIN RULE:")
                 appendLine("   - Whenever the user asks to open or operate ANY phone app/browser/setting (e.g., \"Chrome open karo\", \"YouTube pe video chalao\", \"WhatsApp message bhejo\", \"WiFi band karo\", \"scroll/click karo\"):")
                 appendLine("     a) DO NOT say 'Task Mode kholna padega' or switch UI tabs (`switch_to_task_mode`). Keep the user on their current screen!")
@@ -140,7 +166,12 @@ class NormalLiveWebSocketEngine(
                 appendLine(memoryContext)
             }
             if (recentHistory.isNotBlank()) {
-                appendLine("\nRECENT NORMAL AI CONVERSATION CONTEXT:")
+                val heading = if (isTaskModePlanningTurn) {
+                    "\nRECENT TASK MODE PLANNING CONTEXT (USER EXPLAINED IN PIECES):"
+                } else {
+                    "\nRECENT NORMAL AI CONVERSATION CONTEXT:"
+                }
+                appendLine(heading)
                 appendLine(recentHistory.take(4000))
             }
         }
@@ -212,6 +243,8 @@ class NormalLiveWebSocketEngine(
         translatorDirection: TranslatorDirection = TranslatorDirection.OFF,
         isFloatingOverlayTurn: Boolean = false,
         activeRunningTaskContext: String = "",
+        isTaskModePlanningTurn: Boolean = false,
+        recentHistoryOverride: String? = null,
         onPartialText: (String) -> Unit = {}
     ): NormalAiTurnResult = withContext(Dispatchers.IO) {
         val cleanInput = userMessage.trim()
@@ -262,12 +295,20 @@ class NormalLiveWebSocketEngine(
                 }
             } else {
                 val memoryContext = runCatching { chatRepository.getFormattedPersonalMemories(30) }.getOrDefault("")
-                val recentHistory = runCatching { chatRepository.getRecentNormalConversationForAi(8) }.getOrDefault("")
+                val recentHistory = recentHistoryOverride
+                    ?: runCatching {
+                        if (isTaskModePlanningTurn) {
+                            chatRepository.getRecentSessionConversationForAi(16)
+                        } else {
+                            chatRepository.getRecentNormalConversationForAi(8)
+                        }
+                    }.getOrDefault("")
                 buildSystemPrompt(
                     memoryContext = memoryContext,
                     recentHistory = recentHistory,
                     isFloatingOverlayTurn = isFloatingOverlayTurn,
-                    activeRunningTaskContext = activeRunningTaskContext
+                    activeRunningTaskContext = activeRunningTaskContext,
+                    isTaskModePlanningTurn = isTaskModePlanningTurn
                 )
             }
 
@@ -513,6 +554,16 @@ class NormalLiveWebSocketEngine(
                                             .toString()
                                     }
 
+                                    callName == "system_api" -> {
+                                        val outcome = runCatching {
+                                            onSystemApiCall?.invoke(argsObj)
+                                                ?: JSONObject().put("status", "error").put("message", "System API handler unavailable").toString()
+                                        }.getOrElse { err ->
+                                            JSONObject().put("status", "error").put("message", err.message ?: "Error").toString()
+                                        }
+                                        if (outcome.trimStart().startsWith("{")) outcome else JSONObject().put("status", "ok").put("result", outcome).toString()
+                                    }
+
                                     else -> JSONObject().put("status", "unsupported_tool").toString()
                                 }
 
@@ -667,6 +718,17 @@ class NormalLiveWebSocketEngine(
                     .put("key", memKey)
                     .put("value", memVal)
                     .toString()
+                formatted to null
+            }
+
+            callName == "system_api" -> {
+                val outcome = runCatching {
+                    onSystemApiCall?.invoke(argsObj)
+                        ?: JSONObject().put("status", "error").put("message", "System API handler unavailable").toString()
+                }.getOrElse { err ->
+                    JSONObject().put("status", "error").put("message", err.message ?: "Error").toString()
+                }
+                val formatted = if (outcome.trimStart().startsWith("{")) outcome else JSONObject().put("status", "ok").put("result", outcome).toString()
                 formatted to null
             }
 
@@ -928,7 +990,7 @@ class NormalLiveWebSocketEngine(
             "list_memories", "save_memory", "delete_memory", "list_saved_fields", "save_user_field", "delete_user_field",
             // mode_nav
             "dispatch_to_task_mode", "update_running_task",
-            "switch_to_task_mode", "open_app_tab", "switch_translator", "set_activation_mode", "set_wake_word", "new_normal_chat",
+            "switch_to_task_mode", "switch_to_normal_mode", "open_app_tab", "switch_translator", "set_activation_mode", "set_wake_word", "new_normal_chat",
             // screen_highlight
             "inspect_current_screen", "highlight_on_screen", "clear_screen_highlight",
             // utility
@@ -1099,6 +1161,52 @@ class NormalLiveWebSocketEngine(
                                                 .put("value", JSONObject().put("type", "string"))
                                         )
                                         .put("required", JSONArray(listOf("key", "value")))
+                                )
+                        )
+                )
+                .put(
+                    JSONObject()
+                        .put("type", "function")
+                        .put(
+                            "function",
+                            JSONObject()
+                                .put("name", "system_api")
+                                .put(
+                                    "description",
+                                    "Execute direct native Android System APIs silently in background without opening Settings app: exact volume %/mute/ringer, flashlight torch, brightness %/auto, DND, vibrate, media controls, live system telemetry, clipboard, local reminder notification, global actions (lock/screenshot/quick_settings), and timers."
+                                )
+                                .put(
+                                    "parameters",
+                                    JSONObject()
+                                        .put("type", "object")
+                                        .put(
+                                            "properties",
+                                            JSONObject()
+                                                .put(
+                                                    "domain",
+                                                    JSONObject()
+                                                        .put("type", "string")
+                                                        .put(
+                                                            "enum",
+                                                            JSONArray(
+                                                                listOf(
+                                                                    "audio", "torch", "brightness", "dnd",
+                                                                    "vibrate", "media", "system_info",
+                                                                    "clipboard", "notification", "global_action",
+                                                                    "timer_alarm"
+                                                                )
+                                                            )
+                                                        )
+                                                )
+                                                .put("operation", JSONObject().put("type", "string"))
+                                                .put("value", JSONObject().put("type", "number"))
+                                                .put("stream", JSONObject().put("type", "string"))
+                                                .put("label", JSONObject().put("type", "string"))
+                                                .put("text", JSONObject().put("type", "string"))
+                                                .put("duration_ms", JSONObject().put("type", "integer"))
+                                                .put("show_ui", JSONObject().put("type", "boolean"))
+                                        )
+                                        .put("required", JSONArray(listOf("domain", "operation")))
                                 )
                         )
                 )

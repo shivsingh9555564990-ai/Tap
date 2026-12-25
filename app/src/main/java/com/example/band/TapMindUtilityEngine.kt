@@ -84,6 +84,7 @@ sealed class LocalUtilityMatch {
     data object StartLectureRecording : LocalUtilityMatch()
     data object StopLectureRecording : LocalUtilityMatch()
     data object SwitchToTaskMode : LocalUtilityMatch()
+    data object SwitchToNormalMode : LocalUtilityMatch()
 }
 
 data class SosDispatchResult(
@@ -518,6 +519,119 @@ object TapMindUtilityEngine {
         return hasActionCue
     }
 
+    internal fun isSwitchToNormalModeCommand(rawText: String): Boolean {
+        val normalized = rawText
+            .trim()
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (normalized.isBlank()) return false
+
+        val mentionsNormalMode = normalized.contains("normal mode") ||
+            normalized.contains("normalmode") ||
+            normalized.contains("chat mode") ||
+            normalized.contains("chatmode") ||
+            normalized.contains("नॉर्मल मोड") ||
+            normalized.contains("नॉर्मलमोड") ||
+            normalized.contains("चैट मोड") ||
+            normalized.contains("चैटमोड")
+        if (!mentionsNormalMode) return false
+
+        if (normalized.contains("kya hai") ||
+            normalized.contains("kya hota") ||
+            normalized.contains("what is") ||
+            normalized.contains("explain") ||
+            normalized.contains("difference") ||
+            normalized.contains("क्या है") ||
+            normalized.contains("क्या होता")
+        ) {
+            return false
+        }
+
+        val hasActionCue = normalized == "normal mode" ||
+            normalized == "normalmode" ||
+            normalized == "chat mode" ||
+            normalized == "chatmode" ||
+            normalized == "नॉर्मल मोड" ||
+            normalized == "चैट मोड" ||
+            normalized.contains("switch") ||
+            normalized.contains("jao") ||
+            normalized.contains("chalo") ||
+            normalized.contains("chalu") ||
+            normalized.contains("start") ||
+            normalized.contains("open") ||
+            normalized.contains("enable") ||
+            normalized.contains("activate") ||
+            normalized.contains("kholo") ||
+            normalized.contains("on") ||
+            normalized.contains("lagao") ||
+            normalized.contains("badlo") ||
+            normalized.contains("karo") ||
+            normalized.contains("wapas") ||
+            normalized.contains("back") ||
+            normalized.contains("स्विच") ||
+            normalized.contains("जाओ") ||
+            normalized.contains("चालू") ||
+            normalized.contains("खोलो") ||
+            normalized.contains("करो") ||
+            normalized.contains("चलो") ||
+            normalized.contains("वापस") ||
+            normalized.contains("में जाओ") ||
+            normalized.contains("मे जाओ") ||
+            normalized.contains("में आ") ||
+            normalized.contains("मे आ")
+
+        return hasActionCue
+    }
+
+    internal fun isExecuteAccumulatedTaskCommand(rawText: String): Boolean {
+        val normalized = rawText
+            .trim()
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (normalized.isBlank()) return false
+        if (normalized.length > 90) return false
+        val triggers = listOf(
+            "ab kar do", "ab kardo", "ab karo", "ab start karo", "ab shuru karo",
+            "ab execute karo", "ab chala do", "ab chalao", "ab bana do", "ab bhej do",
+            "chalo start karo", "chalo ab karo", "chalo shuru karo", "chalo kar do",
+            "start now", "run now", "execute now", "execute task", "run task", "start task",
+            "go ahead", "do it now", "execute it", "start execution", "bas ab kar do",
+            "done ab karo", "ok ab kar do", "thik hai ab kar do", "theek hai ab kar do",
+            "ab sab kar do", "ek sath kar do", "ek baar me kar do",
+            "अब कर दो", "अब करो", "अब स्टार्ट करो", "अब शुरू करो", "चलो शुरू करो",
+            "चलो कर दो", "शुरू करो अब", "काम शुरू करो", "टास्क शुरू करो", "अब बना दो"
+        )
+        val exactShort = setOf(
+            "start", "execute", "run", "kar do", "kardo", "shuru karo", "start karo",
+            "शुरू करो", "कर दो", "स्टार्ट करो", "चलो करो"
+        )
+        return normalized in exactShort || triggers.any { normalized.contains(it) }
+    }
+
+    internal fun isPlanningOnlyHoldCommand(rawText: String): Boolean {
+        val normalized = rawText
+            .trim()
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (normalized.isBlank()) return false
+        val cues = listOf(
+            "abhi mat", "pehle suno", "pahle suno", "pehle sun lo", "pahle sun lo",
+            "sun lo", "suno pehle", "baad me karna", "baad me kar dena", "wait karo",
+            "ruk jao", "note kar lo", "yaad rakhna", "ek kaam hai", "ek kam hai",
+            "ek aur cheez", "ek aur baat", "plan karte", "discuss", "don t start",
+            "dont start", "wait before", "listen first", "hold on", "not yet",
+            "अभी मत", "पहले सुनो", "पहले सुन लो", "बाद में करना", "नोट कर लो",
+            "एक काम है", "एक और बात", "अभी शुरू मत"
+        )
+        return cues.any { normalized.contains(it) }
+    }
+
     /**
      * Checks if a spoken/typed command matches an exact named Smart Band offline utility
      * (Offline Time/Date/Battery/Band Status, Timer, SOS, Recording ON/OFF, Translator toggle, or Task Mode).
@@ -537,9 +651,12 @@ object TapMindUtilityEngine {
             lower.contains("what is emergency") ||
             lower.contains("what is sos")
 
-        // 0. Switch to Task Mode (fast-path works offline & online)
+        // 0. Switch between Task Mode and Normal Mode (fast-path works offline & online)
         if (isSwitchToTaskModeCommand(rawText)) {
             return LocalUtilityMatch.SwitchToTaskMode
+        }
+        if (isSwitchToNormalModeCommand(rawText)) {
+            return LocalUtilityMatch.SwitchToNormalMode
         }
 
         // 1. Exact Named Emergency SOS commands

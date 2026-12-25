@@ -3,6 +3,7 @@ package com.example.agent
 import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.AppOpsManager
+import android.app.NotificationManager
 import android.app.role.RoleManager
 import android.content.ComponentName
 import android.content.Context
@@ -27,6 +28,8 @@ object PermissionGateIds {
     const val OVERLAY = "overlay"
     const val BATTERY = "battery"
     const val ASSISTANT = "assistant"
+    const val WRITE_SETTINGS = "write_settings"
+    const val DND_POLICY = "dnd_policy"
 }
 
 data class PermissionStatusReport(
@@ -37,7 +40,9 @@ data class PermissionStatusReport(
     val isBluetoothEnabled: Boolean = true,
     val isLocationEnabled: Boolean = false,
     val isOverlayEnabled: Boolean = false,
-    val isBatteryOptimizationIgnored: Boolean = false
+    val isBatteryOptimizationIgnored: Boolean = false,
+    val isWriteSettingsEnabled: Boolean = false,
+    val isDndPolicyEnabled: Boolean = false
 ) {
     val allCoreGranted: Boolean
         get() = isAccessibilityEnabled && isNotificationEnabled && isMicrophoneEnabled
@@ -65,6 +70,15 @@ data class PermissionStatusReport(
             if (!isOverlayEnabled) add(PermissionGateIds.OVERLAY)
             if (!isBatteryOptimizationIgnored) add(PermissionGateIds.BATTERY)
             if (!isDefaultAssistantEnabled) add(PermissionGateIds.ASSISTANT)
+        }
+
+    val allDirectApiPermissionsGranted: Boolean
+        get() = isWriteSettingsEnabled && isDndPolicyEnabled
+
+    val missingDirectApiPermissionIds: Set<String>
+        get() = buildSet {
+            if (!isWriteSettingsEnabled) add(PermissionGateIds.WRITE_SETTINGS)
+            if (!isDndPolicyEnabled) add(PermissionGateIds.DND_POLICY)
         }
 
     fun isGateSatisfied(skippedPermissionIds: Set<String>): Boolean =
@@ -101,6 +115,8 @@ object PermissionUtils {
         val locationOn = isLocationPermissionGranted(appCtx)
         val overlayOn = isOverlayPermissionGranted(appCtx)
         val batteryUnrestricted = isBatteryOptimizationIgnored(appCtx)
+        val writeSettingsOn = isWriteSettingsGranted(appCtx)
+        val dndPolicyOn = isDndPolicyGranted(appCtx)
         return PermissionStatusReport(
             isAccessibilityEnabled = accessibilityOn,
             isNotificationEnabled = notificationOn,
@@ -109,8 +125,68 @@ object PermissionUtils {
             isBluetoothEnabled = bluetoothOn,
             isLocationEnabled = locationOn,
             isOverlayEnabled = overlayOn,
-            isBatteryOptimizationIgnored = batteryUnrestricted
+            isBatteryOptimizationIgnored = batteryUnrestricted,
+            isWriteSettingsEnabled = writeSettingsOn,
+            isDndPolicyEnabled = dndPolicyOn
         )
+    }
+
+    fun isWriteSettingsGranted(context: Context): Boolean {
+        val appCtx = context.applicationContext ?: context
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching { Settings.System.canWrite(appCtx) }.getOrDefault(false)
+        } else {
+            true
+        }
+    }
+
+    fun isDndPolicyGranted(context: Context): Boolean {
+        val appCtx = context.applicationContext ?: context
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            runCatching { nm?.isNotificationPolicyAccessGranted == true }.getOrDefault(false)
+        } else {
+            true
+        }
+    }
+
+    fun createWriteSettingsIntent(context: Context): Intent {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Intent(
+                Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                Uri.parse("package:${context.packageName}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", context.packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+    }
+
+    fun createDndPolicyIntent(context: Context): Intent {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", context.packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+    }
+
+    fun openWriteSettingsDirect(context: Context) {
+        runCatching { context.startActivity(createWriteSettingsIntent(context)) }
+            .onFailure { openAppDetailsSettings(context) }
+    }
+
+    fun openDndPolicySettingsDirect(context: Context) {
+        runCatching { context.startActivity(createDndPolicyIntent(context)) }
+            .onFailure { openAppDetailsSettings(context) }
     }
 
     fun isBatteryOptimizationIgnored(context: Context): Boolean {

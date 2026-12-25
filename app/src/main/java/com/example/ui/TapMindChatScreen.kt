@@ -59,6 +59,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -344,6 +345,7 @@ fun TapMindChatScreen(
     var pendingStartLectureRecordingAfterMicGrant by remember { mutableStateOf(false) }
     var pendingConnectLiveModeAfterMicGrant by remember { mutableStateOf<TapMindNavTab?>(null) }
     var showPermissionsPanelExpanded by remember { mutableStateOf(false) }
+    var dismissDirectApiPermBanner by remember { mutableStateOf(false) }
 
     val lectureRecordingPermissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -492,6 +494,12 @@ fun TapMindChatScreen(
                 } else {
                     PermissionUtils.openDefaultAssistantSettingsDirect(context)
                 }
+            },
+            onOpenWriteSettings = {
+                PermissionUtils.openWriteSettingsDirect(context)
+            },
+            onOpenDndPolicySettings = {
+                PermissionUtils.openDndPolicySettingsDirect(context)
             },
             onRefreshStatus = {
                 viewModel.refreshPermissions(scheduleFollowUpRecheck = true)
@@ -682,6 +690,82 @@ fun TapMindChatScreen(
                         viewModel.refreshBandState()
                     }
                 )
+            }
+
+            if (!permissionStatus.allDirectApiPermissionsGranted &&
+                !dismissDirectApiPermBanner &&
+                (activeTab == TapMindNavTab.TASK_AGENT || activeTab == TapMindNavTab.NORMAL_AI)
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                        .testTag("direct_api_permission_banner"),
+                    shape = RoundedCornerShape(12.dp),
+                    color = TapMindWarningAmber.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, TapMindWarningAmber.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Direct Controls Permission",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = buildString {
+                                    val missing = mutableListOf<String>()
+                                    if (!permissionStatus.isWriteSettingsEnabled) missing.add("Brightness")
+                                    if (!permissionStatus.isDndPolicyEnabled) missing.add("DND/Silent")
+                                    append(missing.joinToString(" & "))
+                                    append(" bina Settings khole control karne ke liye Allow karein.")
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2
+                            )
+                        }
+                        if (!permissionStatus.isWriteSettingsEnabled) {
+                            OutlinedButton(
+                                onClick = { PermissionUtils.openWriteSettingsDirect(context) },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("banner_allow_write_settings_button"),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("Brightness", style = MaterialTheme.typography.labelSmall)
+                            }
+                        } else if (!permissionStatus.isDndPolicyEnabled) {
+                            OutlinedButton(
+                                onClick = { PermissionUtils.openDndPolicySettingsDirect(context) },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("banner_allow_dnd_button"),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("DND", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        IconButton(
+                            onClick = { dismissDirectApiPermBanner = true },
+                            modifier = Modifier.testTag("banner_dismiss_direct_api_perm_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss permission banner",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
             }
 
             when (activeTab) {

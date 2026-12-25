@@ -37,6 +37,8 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.BrightnessHigh
+import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -92,6 +94,8 @@ fun PermissionSetupGateScreen(
     onOpenOverlaySettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenDefaultAssistant: () -> Unit,
+    onOpenWriteSettings: () -> Unit = {},
+    onOpenDndPolicySettings: () -> Unit = {},
     onRefreshStatus: () -> Unit,
     onSkipPermission: (String) -> Unit = {},
     onContinueWithoutMissing: () -> Unit = {},
@@ -169,6 +173,24 @@ fun PermissionSetupGateScreen(
             isGranted = permissionStatus.isDefaultAssistantEnabled,
             icon = Icons.Default.Assistant,
             onFixClick = onOpenDefaultAssistant
+        ),
+        GatePermissionItem(
+            id = PermissionGateIds.WRITE_SETTINGS,
+            title = "9. Modify System Settings (Direct Brightness)",
+            description = "Bina Settings khole background me exact screen brightness set karne ke liye.",
+            actionLabel = "Allow Settings",
+            isGranted = permissionStatus.isWriteSettingsEnabled,
+            icon = Icons.Default.BrightnessHigh,
+            onFixClick = onOpenWriteSettings
+        ),
+        GatePermissionItem(
+            id = PermissionGateIds.DND_POLICY,
+            title = "10. Do Not Disturb Access (Direct DND)",
+            description = "Bina Settings khole background me DND, Silent aur Vibrate control karne ke liye.",
+            actionLabel = "Allow DND",
+            isGranted = permissionStatus.isDndPolicyEnabled,
+            icon = Icons.Default.DoNotDisturbOn,
+            onFixClick = onOpenDndPolicySettings
         )
     )
 
