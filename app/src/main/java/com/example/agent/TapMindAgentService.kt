@@ -943,26 +943,19 @@ class TapMindAgentService : Service() {
                 isListeningVoice = true,
                 isFloatingListeningGlow = it.isFloatingSkydiveActive && isPhoneUnlocked,
                 normalLivePartialTranscript = "",
-                liveStatusLine = "🎙️ मैं सुन रहा हूँ — बोलते रहें (0ms Offline Text)",
+                liveStatusLine = "🎙️ हाँ, मैं सुन रहा हूँ, बोलिए...",
                 activeActionBadge = "MIC ON 🎙️"
             )
         }
         if (st.isFloatingSkydiveActive && showHudNow) {
             refreshFloatingOrbOverlayState(
                 badgeOverride = "MIC ON 🎙️",
-                statusOverride = "बोलिए... ऑफलाइन टेक्स्ट बन रहा है",
+                statusOverride = "हाँ, मैं सुन रहा हूँ, बोलिए...",
                 listeningGlowOverride = true
             )
         }
 
-        // Pre-cached 0ms Bluetooth-Band-only cue + chime (non-blocking so AudioRecord captures simultaneously)
-        voiceController.playToneAndSpeakNonBlocking(
-            tone = BandCueTone.MIC_START_CHIME,
-            devanagariText = "मैं सुन रहा हूँ।",
-            flushQueue = true
-        )
-
-        // Pre-warm Normal AI connection in parallel while user speaks so 2nd-click dispatch hits at 0ms
+        // Pre-warm Normal AI connection in parallel while cue plays & user speaks
         if (TapMindUtilityEngine.isNetworkOnline(applicationContext)) {
             serviceScope.launch(Dispatchers.IO) {
                 runCatching { normalLiveWsEngine.connect() }
@@ -970,6 +963,12 @@ class TapMindAgentService : Service() {
         }
 
         pushToTalkJob = serviceScope.launch {
+            // Speak pre-cached BT-only cue BEFORE opening Phone Mic so nothing cancels it or echoes into text
+            voiceController.playToneAndSpeakAndWait(
+                tone = BandCueTone.MIC_START_CHIME,
+                devanagariText = "हाँ, मैं सुन रहा हूँ, बोलिए।",
+                flushQueue = true
+            )
             val started = voiceController.startContinuousPushToTalk(
                 languageTag = langTag,
                 onPartialTranscript = { partial ->
@@ -7082,6 +7081,9 @@ class TapMindAgentService : Service() {
                 val targetApp = (decision.appNameOrPackage ?: decision.text ?: "").trim()
                 if (targetApp.isBlank()) {
                     "Failed: No appName provided for OPEN_APP"
+                } else if (AppLauncherHelper.isBlockedSettingsTarget(targetApp)) {
+                    val qs = a11y.performSystemGlobalKeyAction("QUICK_SETTINGS")
+                    "Blocked Settings app ('$targetApp') to keep Accessibility ON. Alternative used: $qs"
                 } else {
                     val currentPkg = a11y.getCurrentForegroundPackage()
                     if (AppLauncherHelper.isTargetAppAlreadyOpen(currentPkg, targetApp)) {
@@ -7277,12 +7279,31 @@ class TapMindAgentService : Service() {
             }
             AgentActionType.SYSTEM_SETTINGS -> {
                 val panel = (decision.text ?: decision.targetLabel ?: "").trim()
-                AppLauncherHelper.openSystemSettingsPanel(applicationContext, panel)
+                val lower = panel.lowercase()
+                when {
+                    lower.contains("sound") || lower.contains("volume") || lower.contains("audio") || lower.contains("mute") ||
+                        lower.contains("torch") || lower.contains("flash") || lower.contains("light") -> {
+                        AppLauncherHelper.openSystemSettingsPanel(applicationContext, panel)
+                    }
+                    else -> {
+                        val qs = a11y.performSystemGlobalKeyAction("QUICK_SETTINGS")
+                        "Settings app is strictly blocked to keep Accessibility ON. Opened Quick Settings instead ($qs) — toggle '$panel' directly from the shade."
+                    }
+                }
             }
             AgentActionType.DEVICE_UTILITY -> {
                 val raw = (decision.text ?: decision.targetLabel ?: "status").trim()
                 val lower = raw.lowercase()
                 when {
+                    lower == "torch_on" || lower == "flashlight_on" -> {
+                        AppLauncherHelper.toggleFlashlight(applicationContext, enable = true)
+                    }
+                    lower == "torch_off" || lower == "flashlight_off" -> {
+                        AppLauncherHelper.toggleFlashlight(applicationContext, enable = false)
+                    }
+                    lower == "torch" || lower == "flashlight" -> {
+                        AppLauncherHelper.toggleFlashlight(applicationContext, enable = null)
+                    }
                     lower == "stop_alarm" -> {
                         withContext(Dispatchers.Main) {
                             stopAlarmRinging(speakConfirmation = false, addStopChatMessage = false)

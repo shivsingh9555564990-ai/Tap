@@ -810,7 +810,6 @@ class TapMindVoiceController(private val context: Context) {
         }
         val hadWakeWordActive = isWakeWordLoopEnabled
         val wasUnifiedWakeRunning = unifiedOfflineEngine.isRunning()
-        stopSpeaking()
         // Strictly keep Bluetooth SCO OFF so A2DP speaker (Mini boost 4) stays clean and Phone Mic works instantaneously
         bandManager.stopBandScoMic()
 

@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -18,6 +20,64 @@ import android.view.KeyEvent
 
 object AppLauncherHelper {
     private const val TAG = "AppLauncherHelper"
+    @Volatile
+    private var lastTorchEnabled: Boolean = false
+
+    private val BLOCKED_SETTINGS_PACKAGES = setOf(
+        "com.android.settings",
+        "com.samsung.android.settings",
+        "com.miui.securitycenter",
+        "com.coloros.safecenter",
+        "com.oplus.safecenter",
+        "com.vivo.permissionmanager",
+        "com.huawei.systemmanager"
+    )
+
+    fun isBlockedSettingsTarget(raw: String?): Boolean {
+        val lower = raw?.trim()?.lowercase().orEmpty()
+        if (lower.isBlank()) return false
+        val nameOnly = lower.substringBefore("(").trim()
+        val pkgInside = if (lower.contains("(") && lower.contains(")")) {
+            lower.substringAfterLast("(").substringBefore(")").trim()
+        } else {
+            lower
+        }
+        return nameOnly == "settings" ||
+            nameOnly == "setting" ||
+            nameOnly == "सेटिंग" ||
+            nameOnly == "सेटिंग्स" ||
+            nameOnly == "accessibility" ||
+            nameOnly == "एक्सेसिबिलिटी" ||
+            pkgInside in BLOCKED_SETTINGS_PACKAGES ||
+            lower in BLOCKED_SETTINGS_PACKAGES ||
+            lower.startsWith("com.android.settings")
+    }
+
+    fun isBlockedSettingsIntent(intentAction: String?): Boolean {
+        val lower = intentAction?.trim()?.lowercase().orEmpty()
+        return lower.startsWith("android.settings.") || lower.contains(".settings.")
+    }
+
+    fun toggleFlashlight(context: Context, enable: Boolean? = null): String {
+        return runCatching {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                ?: return "Failed: CameraManager unavailable"
+            val cameraId = cm.cameraIdList.firstOrNull { id ->
+                val chars = cm.getCameraCharacteristics(id)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                val lensFacing = chars.get(CameraCharacteristics.LENS_FACING)
+                hasFlash && lensFacing == CameraCharacteristics.LENS_FACING_BACK
+            } ?: cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return "Failed: No flashlight hardware found"
+            val targetState = enable ?: !lastTorchEnabled
+            cm.setTorchMode(cameraId, targetState)
+            lastTorchEnabled = targetState
+            if (targetState) "Flashlight turned ON directly (no Settings opened)" else "Flashlight turned OFF directly (no Settings opened)"
+        }.getOrElse { err ->
+            "Failed to toggle flashlight directly: ${err.message}"
+        }
+    }
 
     // Canonical alias map for common English, Hinglish, and Devanagari app names
     private val commonAppPackages = mapOf(
@@ -450,6 +510,14 @@ object AppLauncherHelper {
             resolveExpectedPackage(it) ?: findInstalledPackageByName(context, it) ?: it.trim()
         }
 
+        // STRICT GUARD: Never open Android Settings app from AI (prevents Accessibility auto-off)
+        if (isBlockedSettingsTarget(appNameOrPackage) ||
+            isBlockedSettingsTarget(resolvedPkg) ||
+            isBlockedSettingsIntent(intentAction)
+        ) {
+            return "Blocked: Opening Settings app is disabled to keep Accessibility ON. Use KEY_PRESS('QUICK_SETTINGS'), MEDIA_CONTROL, or DEVICE_UTILITY('torch_on'/'torch_off') instead."
+        }
+
         // 1. Direct explicit ComponentName launch (Package + Exported Activity)
         if (!resolvedPkg.isNullOrBlank() && !activityName.isNullOrBlank()) {
             val fullActivity = if (activityName.startsWith(".")) {
@@ -472,7 +540,7 @@ object AppLauncherHelper {
             }
         }
 
-        // 2. Direct Intent Action (e.g., ACTION_SEARCH, android.settings.WIFI_SETTINGS, ACTION_DELETE, etc.)
+        // 2. Direct Intent Action (e.g., ACTION_SEARCH, ACTION_DELETE, etc.)
         if (!intentAction.isNullOrBlank()) {
             val actionIntent = Intent(intentAction.trim()).apply {
                 if (!resolvedPkg.isNullOrBlank()) {
@@ -601,13 +669,10 @@ object AppLauncherHelper {
             return false
         }
 
-        // Only open Android Settings if explicitly targeting settings
-        if (cleanNameOnly == "settings" || cleanNameOnly == "setting" || cleanNameOnly == "सेटिंग" || cleanNameOnly == "सेटिंग्स" ||
-            lowerRaw == "com.android.settings" || lowerRaw.startsWith("settings (com.android.settings)")
-        ) {
-            if (startActivitySafely(context, Intent(Settings.ACTION_SETTINGS))) {
-                return true
-            }
+        // STRICT GUARD: Never open Android Settings app from AI (prevents Accessibility auto-off)
+        if (isBlockedSettingsTarget(rawQuery)) {
+            Log.w(TAG, "Blocked AI attempt to open Settings app: '$rawQuery'")
+            return false
         }
 
         if (cleanNameOnly == "camera" || cleanNameOnly == "कैमरा") {
@@ -870,33 +935,27 @@ object AppLauncherHelper {
 
     fun openSystemSettingsPanel(context: Context, rawPanel: String): String {
         val clean = rawPanel.trim().lowercase()
-        val action = when {
-            clean.contains("wifi") || clean.contains("wi-fi") -> Settings.ACTION_WIFI_SETTINGS
-            clean.contains("bluetooth") || clean == "bt" -> Settings.ACTION_BLUETOOTH_SETTINGS
-            clean.contains("display") || clean.contains("bright") || clean.contains("dark") -> Settings.ACTION_DISPLAY_SETTINGS
-            clean.contains("sound") || clean.contains("volume") || clean.contains("audio") -> Settings.ACTION_SOUND_SETTINGS
-            clean.contains("battery") || clean.contains("power") -> Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
-            clean.contains("location") || clean.contains("gps") -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
-            clean.contains("app") -> Settings.ACTION_APPLICATION_SETTINGS
-            clean.contains("access") -> Settings.ACTION_ACCESSIBILITY_SETTINGS
-            clean.contains("date") || clean.contains("time") -> Settings.ACTION_DATE_SETTINGS
-            clean.contains("security") || clean.contains("lock") -> Settings.ACTION_SECURITY_SETTINGS
-            clean.contains("airplane") || clean.contains("flight") -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
-            clean.contains("data") || clean.contains("network") || clean.contains("internet") -> Settings.ACTION_WIRELESS_SETTINGS
-            clean.contains("storage") -> Settings.ACTION_INTERNAL_STORAGE_SETTINGS
-            clean.contains("notif") -> Settings.ACTION_APP_NOTIFICATION_SETTINGS
-            clean.contains("locale") || clean.contains("language") -> Settings.ACTION_LOCALE_SETTINGS
-            else -> Settings.ACTION_SETTINGS
-        }
-        val intent = Intent(action).apply {
-            if (action == Settings.ACTION_APP_NOTIFICATION_SETTINGS) {
-                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        return when {
+            clean.contains("sound") || clean.contains("volume") || clean.contains("audio") || clean.contains("mute") -> {
+                val cmd = when {
+                    clean.contains("up") || clean.contains("increase") || clean.contains("raise") -> "VOLUME_UP"
+                    clean.contains("down") || clean.contains("decrease") || clean.contains("lower") -> "VOLUME_DOWN"
+                    clean.contains("mute") -> "MUTE"
+                    else -> "VOLUME_UP"
+                }
+                dispatchMediaControlCommand(context, cmd)
             }
-        }
-        return if (startActivitySafely(context, intent) || startActivitySafely(context, Intent(Settings.ACTION_SETTINGS))) {
-            "Opened Settings panel: $action"
-        } else {
-            "Failed to open Settings panel ($rawPanel)"
+            clean.contains("torch") || clean.contains("flash") || clean.contains("light") -> {
+                val enable = when {
+                    clean.contains("off") || clean.contains("disable") -> false
+                    clean.contains("on") || clean.contains("enable") -> true
+                    else -> null
+                }
+                toggleFlashlight(context, enable)
+            }
+            else -> {
+                "Blocked: Opening Settings app ('$rawPanel') is disabled to keep Accessibility ON. Use KEY_PRESS('QUICK_SETTINGS') to toggle Wi-Fi, Bluetooth, Data, Airplane, Brightness, DND, or Location safely."
+            }
         }
     }
 

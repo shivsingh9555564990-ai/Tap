@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import org.vosk.LibVosk
 import org.vosk.LogLevel
@@ -21,6 +22,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
 /**
@@ -53,10 +55,28 @@ object OfflineVoskModelManager {
     private val downloadClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(25, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.MINUTES)
+            .retryOnConnectionFailure(true)
+            .protocols(listOf(Protocol.HTTP_1_1))
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
+    }
+
+    private fun getDownloadsDir(context: Context): File {
+        return File(File(context.applicationContext.filesDir, MODELS_ROOT_DIR), ".downloads").apply {
+            if (!exists()) mkdirs()
+        }
+    }
+
+    private fun getTempZipFile(context: Context, lang: OfflineVoiceLanguage): File {
+        return File(getDownloadsDir(context), "vosk_${lang.code}.zip.part")
+    }
+
+    private fun getStagingDir(context: Context, lang: OfflineVoiceLanguage): File {
+        return File(File(context.applicationContext.filesDir, MODELS_ROOT_DIR), ".stage_${lang.code}")
     }
 
     fun modelUrlFor(lang: OfflineVoiceLanguage): String = when (lang) {
@@ -143,12 +163,12 @@ object OfflineVoskModelManager {
         return loadedAny
     }
 
-    fun refreshRuntimeModelStatus(context: Context) {
+    fun refreshRuntimeModelStatus(context: Context, allowExitDownloading: Boolean = false) {
         val appCtx = context.applicationContext
         val hiReady = loadedModels.containsKey(OfflineVoiceLanguage.HINDI) || isModelInstalledOnDisk(appCtx, OfflineVoiceLanguage.HINDI)
         val enReady = loadedModels.containsKey(OfflineVoiceLanguage.ENGLISH_IN) || isModelInstalledOnDisk(appCtx, OfflineVoiceLanguage.ENGLISH_IN)
         val cur = AgentRuntimeState.state.value
-        if (cur.offlineSpeechStatus == OfflineSpeechEngineStatus.DOWNLOADING) {
+        if (!allowExitDownloading && cur.offlineSpeechStatus == OfflineSpeechEngineStatus.DOWNLOADING) {
             return
         }
         when {
@@ -205,135 +225,241 @@ object OfflineVoskModelManager {
             }
 
             var anyReady = hasAnyLoadedModel()
-            for (lang in order) {
-                if (loadedModels.containsKey(lang)) {
-                    anyReady = true
-                    continue
-                }
-                if (isModelInstalledOnDisk(appCtx, lang)) {
-                    if (loadInstalledModelsFromDiskSync(appCtx)) {
+            var lastErrorMsg: String? = null
+            try {
+                for (lang in order) {
+                    if (loadedModels.containsKey(lang)) {
                         anyReady = true
+                        continue
                     }
-                    continue
-                }
-                if (!TapMindUtilityEngine.isNetworkOnline(appCtx)) {
-                    if (!anyReady) {
-                        AgentRuntimeState.update {
-                            it.copy(
-                                offlineSpeechStatus = if (forceRetryDownload) {
-                                    OfflineSpeechEngineStatus.ERROR
-                                } else {
-                                    OfflineSpeechEngineStatus.NOT_INSTALLED
-                                },
-                                offlineSpeechStatusText = "इंटरनेट ऑन होने पर Offline Voice model अपने आप डाउनलोड हो जाएगा।"
-                            )
+                    if (isModelInstalledOnDisk(appCtx, lang)) {
+                        if (loadInstalledModelsFromDiskSync(appCtx)) {
+                            anyReady = true
                         }
+                        continue
                     }
-                    continue
-                }
+                    if (!TapMindUtilityEngine.isNetworkOnline(appCtx)) {
+                        if (!anyReady) {
+                            AgentRuntimeState.update {
+                                it.copy(
+                                    offlineSpeechStatus = if (forceRetryDownload) {
+                                        OfflineSpeechEngineStatus.ERROR
+                                    } else {
+                                        OfflineSpeechEngineStatus.NOT_INSTALLED
+                                    },
+                                    offlineSpeechStatusText = "इंटरनेट ऑन होने पर Offline Voice model अपने आप डाउनलोड हो जाएगा।"
+                                )
+                            }
+                        }
+                        continue
+                    }
 
-                val ok = downloadAndInstallModel(appCtx, lang)
-                if (ok) {
-                    loadInstalledModelsFromDiskSync(appCtx)
-                    anyReady = hasAnyLoadedModel()
+                    val (ok, errMsg) = downloadAndInstallModel(appCtx, lang)
+                    if (ok) {
+                        loadInstalledModelsFromDiskSync(appCtx)
+                        anyReady = hasAnyLoadedModel()
+                    } else if (!errMsg.isNullOrBlank()) {
+                        lastErrorMsg = errMsg
+                    }
+                }
+            } finally {
+                if (anyReady || lastErrorMsg == null) {
+                    refreshRuntimeModelStatus(appCtx, allowExitDownloading = true)
+                } else {
+                    AgentRuntimeState.update {
+                        it.copy(
+                            offlineSpeechStatus = OfflineSpeechEngineStatus.ERROR,
+                            offlineSpeechDownloadPct = 0,
+                            offlineSpeechStatusText = "Download रुक गया (${lastErrorMsg.take(55)}) — Retry दबाएँ (वहीं से शुरू होगा)"
+                        )
+                    }
                 }
             }
-            refreshRuntimeModelStatus(appCtx)
             anyReady
         }
     }
 
-    private fun downloadAndInstallModel(context: Context, lang: OfflineVoiceLanguage): Boolean {
-        val targetDir = getModelDir(context, lang)
-        val tmpZip = File(context.cacheDir, "vosk_${lang.code}.zip.tmp")
-        val stagingDir = File(context.cacheDir, "vosk_stage_${lang.code}").apply {
-            if (exists()) deleteRecursively()
-            mkdirs()
-        }
+    private fun parseContentRangeTotal(contentRange: String?): Long {
+        if (contentRange.isNullOrBlank()) return -1L
+        val slash = contentRange.lastIndexOf('/')
+        if (slash < 0 || slash == contentRange.lastIndex) return -1L
+        return contentRange.substring(slash + 1).trim().toLongOrNull() ?: -1L
+    }
 
-        return try {
-            AgentRuntimeState.update {
-                it.copy(
-                    offlineSpeechStatus = OfflineSpeechEngineStatus.DOWNLOADING,
-                    offlineSpeechDownloadPct = 1,
-                    offlineSpeechStatusText = "Downloading Offline ${lang.label} (1-time)..."
-                )
+    private fun isZipArchiveIntact(zipFile: File): Boolean {
+        if (!zipFile.exists() || zipFile.length() < 1024L) return false
+        return runCatching {
+            ZipFile(zipFile).use { zf ->
+                zf.size() > 0
             }
-            val request = Request.Builder().url(modelUrlFor(lang)).build()
-            downloadClient.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("HTTP ${resp.code}")
-                }
-                val body = resp.body ?: throw IllegalStateException("Empty model response")
-                val totalBytes = body.contentLength().coerceAtLeast(1L)
-                var downloaded = 0L
-                var lastPct = -1
+        }.getOrDefault(false)
+    }
 
-                BufferedInputStream(body.byteStream(), 32 * 1024).use { input ->
-                    FileOutputStream(tmpZip).use { out ->
-                        val buf = ByteArray(32 * 1024)
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read <= 0) break
-                            out.write(buf, 0, read)
-                            downloaded += read
-                            if (body.contentLength() > 0L) {
-                                val pct = ((downloaded * 90L) / totalBytes).toInt().coerceIn(1, 90)
-                                if (pct >= lastPct + 3) {
-                                    lastPct = pct
-                                    val mbDone = String.format(java.util.Locale.US, "%.1f", downloaded / (1024f * 1024f))
-                                    val mbTotal = String.format(java.util.Locale.US, "%.1f", totalBytes / (1024f * 1024f))
-                                    AgentRuntimeState.update {
-                                        it.copy(
-                                            offlineSpeechStatus = OfflineSpeechEngineStatus.DOWNLOADING,
-                                            offlineSpeechDownloadPct = pct,
-                                            offlineSpeechStatusText = "Offline ${lang.code.uppercase()} (${mbDone}/${mbTotal} MB)..."
-                                        )
+    private fun downloadAndInstallModel(context: Context, lang: OfflineVoiceLanguage): Pair<Boolean, String?> {
+        val targetDir = getModelDir(context, lang)
+        val tmpZip = getTempZipFile(context, lang)
+        val stagingDir = getStagingDir(context, lang)
+        val maxAttempts = 4
+        var lastError: String? = null
+
+        for (attempt in 1..maxAttempts) {
+            try {
+                // Skip network completely if a previously resumed zip is already intact
+                if (!isZipArchiveIntact(tmpZip)) {
+                    val existingBytes = if (tmpZip.exists()) tmpZip.length() else 0L
+                    val startPct = if (existingBytes > 0L) {
+                        ((existingBytes * 88L) / (44L * 1024L * 1024L)).toInt().coerceIn(1, 86)
+                    } else 1
+
+                    AgentRuntimeState.update {
+                        it.copy(
+                            offlineSpeechStatus = OfflineSpeechEngineStatus.DOWNLOADING,
+                            offlineSpeechDownloadPct = startPct,
+                            offlineSpeechStatusText = if (existingBytes > 0L) {
+                                val mb = String.format(java.util.Locale.US, "%.1f", existingBytes / (1024f * 1024f))
+                                "Resuming ${lang.code.uppercase()} from $mb MB (try $attempt/$maxAttempts)..."
+                            } else {
+                                "Downloading Offline ${lang.label} (try $attempt/$maxAttempts)..."
+                            }
+                        )
+                    }
+
+                    val reqBuilder = Request.Builder()
+                        .url(modelUrlFor(lang))
+                        .header("Accept-Encoding", "identity")
+                        .header("User-Agent", "TapMind-Android/1.0")
+                    if (existingBytes > 0L) {
+                        reqBuilder.header("Range", "bytes=$existingBytes-")
+                    }
+
+                    downloadClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        if (resp.code == 416) {
+                            // Server says requested range already exceeds/matches file size
+                            if (!isZipArchiveIntact(tmpZip)) {
+                                runCatching { tmpZip.delete() }
+                                throw IllegalStateException("Corrupt partial archive (HTTP 416)")
+                            }
+                        } else if (!resp.isSuccessful) {
+                            throw IllegalStateException("HTTP ${resp.code}")
+                        } else {
+                            val body = resp.body ?: throw IllegalStateException("Empty model response")
+                            val isPartial = resp.code == 206
+                            val appendMode = isPartial && existingBytes > 0L
+                            var downloaded = if (appendMode) existingBytes else 0L
+                            val contentLen = body.contentLength()
+                            val totalBytes = when {
+                                isPartial -> parseContentRangeTotal(resp.header("Content-Range"))
+                                    .takeIf { it > 0L }
+                                    ?: if (contentLen > 0L) existingBytes + contentLen else -1L
+                                else -> contentLen
+                            }
+                            var lastUiUpdateMs = 0L
+
+                            BufferedInputStream(body.byteStream(), 32 * 1024).use { input ->
+                                FileOutputStream(tmpZip, appendMode).use { out ->
+                                    val buf = ByteArray(32 * 1024)
+                                    while (true) {
+                                        val read = input.read(buf)
+                                        if (read == -1) break
+                                        if (read == 0) continue
+                                        out.write(buf, 0, read)
+                                        downloaded += read
+                                        val nowMs = System.currentTimeMillis()
+                                        if (nowMs - lastUiUpdateMs >= 250L) {
+                                            lastUiUpdateMs = nowMs
+                                            val mbDone = String.format(java.util.Locale.US, "%.1f", downloaded / (1024f * 1024f))
+                                            val (pct, statusMsg) = if (totalBytes > 0L) {
+                                                val p = ((downloaded * 88L) / totalBytes).toInt().coerceIn(1, 88)
+                                                val mbTotal = String.format(java.util.Locale.US, "%.1f", totalBytes / (1024f * 1024f))
+                                                p to "Offline ${lang.code.uppercase()} ($mbDone / $mbTotal MB)..."
+                                            } else {
+                                                val p = ((downloaded * 88L) / (44L * 1024L * 1024L)).toInt().coerceIn(2, 86)
+                                                p to "Offline ${lang.code.uppercase()} ($mbDone MB)..."
+                                            }
+                                            AgentRuntimeState.update {
+                                                it.copy(
+                                                    offlineSpeechStatus = OfflineSpeechEngineStatus.DOWNLOADING,
+                                                    offlineSpeechDownloadPct = pct,
+                                                    offlineSpeechStatusText = statusMsg
+                                                )
+                                            }
+                                        }
                                     }
+                                    out.flush()
                                 }
+                            }
+
+                            if (totalBytes > 0L && downloaded < totalBytes) {
+                                throw IllegalStateException("Incomplete stream ($downloaded/$totalBytes bytes)")
+                            }
+                            if (!isZipArchiveIntact(tmpZip)) {
+                                runCatching { tmpZip.delete() }
+                                throw IllegalStateException("Archive corrupted — restarting clean")
                             }
                         }
                     }
                 }
-            }
 
-            AgentRuntimeState.update {
-                it.copy(
-                    offlineSpeechStatus = OfflineSpeechEngineStatus.DOWNLOADING,
-                    offlineSpeechDownloadPct = 94,
-                    offlineSpeechStatusText = "Extracting Offline ${lang.label}..."
-                )
-            }
-            unzipToModelDirectory(zipFile = tmpZip, stagingDir = stagingDir, finalTargetDir = targetDir)
-            if (!isValidExtractedModelDir(targetDir)) {
-                throw IllegalStateException("Extracted Vosk model directory incomplete")
-            }
-            true
-        } catch (t: Throwable) {
-            Log.w(TAG, "Offline Vosk download failed (${lang.code}): ${t.message}")
-            runCatching { targetDir.deleteRecursively() }
-            if (!hasAnyLoadedModel()) {
+                // Extract cleanly inside filesDir (same filesystem -> instant atomic renameTo!)
+                if (stagingDir.exists()) stagingDir.deleteRecursively()
+                stagingDir.mkdirs()
+
                 AgentRuntimeState.update {
                     it.copy(
-                        offlineSpeechStatus = OfflineSpeechEngineStatus.ERROR,
-                        offlineSpeechDownloadPct = 0,
-                        offlineSpeechStatusText = "Offline model error: ${t.message?.take(60) ?: "Retry"}"
+                        offlineSpeechStatus = OfflineSpeechEngineStatus.DOWNLOADING,
+                        offlineSpeechDownloadPct = 90,
+                        offlineSpeechStatusText = "Extracting Offline ${lang.label}..."
                     )
                 }
+                unzipToModelDirectory(
+                    zipFile = tmpZip,
+                    stagingDir = stagingDir,
+                    finalTargetDir = targetDir,
+                    onProgressPct = { extractPct ->
+                        AgentRuntimeState.update {
+                            it.copy(
+                                offlineSpeechStatus = OfflineSpeechEngineStatus.DOWNLOADING,
+                                offlineSpeechDownloadPct = extractPct.coerceIn(90, 99),
+                                offlineSpeechStatusText = "Extracting Offline ${lang.label} ($extractPct%)..."
+                            )
+                        }
+                    }
+                )
+                if (!isValidExtractedModelDir(targetDir)) {
+                    throw IllegalStateException("Extracted Vosk model directory incomplete")
+                }
+                runCatching { tmpZip.delete() }
+                runCatching { stagingDir.deleteRecursively() }
+                Log.i(TAG, "Offline Vosk model installed cleanly (${lang.code})")
+                return true to null
+            } catch (t: Throwable) {
+                lastError = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                Log.w(TAG, "Offline Vosk attempt $attempt/$maxAttempts failed (${lang.code}): $lastError")
+                runCatching { stagingDir.deleteRecursively() }
+                if (attempt < maxAttempts && TapMindUtilityEngine.isNetworkOnline(context)) {
+                    runCatching { Thread.sleep(1200L * attempt) }
+                } else if (!TapMindUtilityEngine.isNetworkOnline(context)) {
+                    break
+                }
             }
-            false
-        } finally {
-            runCatching { tmpZip.delete() }
-            runCatching { stagingDir.deleteRecursively() }
         }
+        runCatching { stagingDir.deleteRecursively() }
+        return false to lastError
     }
 
     private fun unzipToModelDirectory(
         zipFile: File,
         stagingDir: File,
-        finalTargetDir: File
+        finalTargetDir: File,
+        onProgressPct: (Int) -> Unit = {}
     ) {
         val stagingCanonical = stagingDir.canonicalPath + File.separator
+        val totalZipEntries = runCatching {
+            ZipFile(zipFile).use { it.size().coerceAtLeast(1) }
+        }.getOrDefault(1)
+        var processedEntries = 0
+        var lastPct = 89
+
         ZipInputStream(BufferedInputStream(zipFile.inputStream(), 32 * 1024)).use { zis ->
             val buf = ByteArray(16 * 1024)
             while (true) {
@@ -355,6 +481,12 @@ object OfflineVoskModelManager {
                     }
                 }
                 zis.closeEntry()
+                processedEntries++
+                val pct = 90 + ((processedEntries * 9) / totalZipEntries).coerceIn(0, 9)
+                if (pct > lastPct) {
+                    lastPct = pct
+                    onProgressPct(pct)
+                }
             }
         }
 
