@@ -2388,4 +2388,64 @@ class ExampleUnitTest {
         engine.markContextRehydrated()
         assertFalse(engine.needsContextRehydrate)
     }
+
+    @Test
+    fun offlineVoskPipeline_extractsJsonPartialsResolvesLanguageAndDetectsSpeechEnergy() {
+        // 1. JSON text & partial extraction
+        assertEquals(
+            "हे माइंड टाइम बताओ",
+            com.example.agent.OfflineVoskModelManager.extractVoskText("""{"text" : "  हे माइंड टाइम बताओ  "}""")
+        )
+        assertEquals(
+            "क्रोम ओपन करो",
+            com.example.agent.OfflineVoskModelManager.extractVoskPartial("""{"partial" : "क्रोम ओपन करो"}""")
+        )
+        assertEquals("", com.example.agent.OfflineVoskModelManager.extractVoskText(""))
+        assertEquals("", com.example.agent.OfflineVoskModelManager.extractVoskPartial("not-json"))
+
+        // 2. Wake grammar includes [unk] rejection token & target wake phrases
+        val enGrammar = com.example.agent.OfflineVoskModelManager.wakeGrammarFor(com.example.agent.OfflineVoiceLanguage.ENGLISH_IN)
+        val hiGrammar = com.example.agent.OfflineVoskModelManager.wakeGrammarFor(com.example.agent.OfflineVoiceLanguage.HINDI)
+        assertTrue(enGrammar.contains("hey mind") && enGrammar.contains("[unk]"))
+        assertTrue(hiGrammar.contains("हे माइंड") && hiGrammar.contains("[unk]"))
+
+        // 3. Translator direction overrides offline dictation language accurately
+        assertEquals(
+            com.example.agent.OfflineVoiceLanguage.HINDI,
+            com.example.agent.UnifiedOfflineAudioEngine.resolveOfflineLanguageForPtt(
+                userSelectedLang = com.example.agent.OfflineVoiceLanguage.HINDI,
+                translatorDirection = com.example.agent.TranslatorDirection.OFF
+            )
+        )
+        assertEquals(
+            com.example.agent.OfflineVoiceLanguage.ENGLISH_IN,
+            com.example.agent.UnifiedOfflineAudioEngine.resolveOfflineLanguageForPtt(
+                userSelectedLang = com.example.agent.OfflineVoiceLanguage.HINDI,
+                translatorDirection = com.example.agent.TranslatorDirection.EN_TO_HI
+            )
+        )
+        assertEquals(
+            com.example.agent.OfflineVoiceLanguage.HINDI,
+            com.example.agent.UnifiedOfflineAudioEngine.resolveOfflineLanguageForPtt(
+                userSelectedLang = com.example.agent.OfflineVoiceLanguage.ENGLISH_IN,
+                translatorDirection = com.example.agent.TranslatorDirection.HI_TO_EN
+            )
+        )
+
+        // 4. Speech energy gate distinguishes silence vs loud PCM-16 little-endian audio frame
+        val silentFrame = ByteArray(1600)
+        assertFalse(com.example.agent.UnifiedOfflineAudioEngine.hasSpeechEnergy(silentFrame, silentFrame.size))
+
+        val speechFrame = ByteArray(1600)
+        // Little-endian PCM-16 sample = 2000 (0x07D0 -> low=0xD0, high=0x07)
+        speechFrame[0] = 0xD0.toByte()
+        speechFrame[1] = 0x07.toByte()
+        assertTrue(com.example.agent.UnifiedOfflineAudioEngine.hasSpeechEnergy(speechFrame, speechFrame.size))
+
+        // 5. Devanagari Vosk wake & utility matching
+        val inlineHindiWake = TapMindVoiceController.detectHeyMindWakeWord("हे माइंड टाइम बताओ")
+        assertTrue(inlineHindiWake.detected)
+        assertEquals("टाइम बताओ", inlineHindiWake.inlineCommand)
+        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand("टास्क मोड में जाओ"))
+    }
 }

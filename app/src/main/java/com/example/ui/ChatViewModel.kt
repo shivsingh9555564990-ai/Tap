@@ -212,6 +212,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
+                com.example.agent.OfflineVoskModelManager.loadInstalledModelsFromDiskSync(getApplication())
+            }
+            runCatching {
                 repository.ensureActiveSessionInitialized()
                 repository.ensureActiveNormalSessionInitialized()
                 val initEpoch = configMutationEpoch.get()
@@ -329,6 +332,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         AgentRuntimeState.setTranslatorMode(getApplication(), direction)
         AgentRuntimeState.update {
             it.copy(lastBandHubFeedback = "🌐 Live Translator: ${direction.label}")
+        }
+    }
+
+    fun selectOfflineVoiceLanguage(language: com.example.agent.OfflineVoiceLanguage) {
+        AgentRuntimeState.setOfflineVoiceLanguage(getApplication(), language)
+        AgentRuntimeState.update {
+            it.copy(lastBandHubFeedback = "🎙️ Offline Voice Language: ${language.label}")
+        }
+    }
+
+    fun downloadOrRefreshOfflineVoiceModels() {
+        com.example.agent.TapMindAgentService.downloadOfflineVoiceModels(getApplication())
+        AgentRuntimeState.update {
+            it.copy(lastBandHubFeedback = "⬇️ Offline Vosk Speech Engine डाउनलोड / वेरिफाई हो रहा है...")
         }
     }
 

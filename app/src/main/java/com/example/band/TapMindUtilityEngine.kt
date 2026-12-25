@@ -509,6 +509,9 @@ object TapMindUtilityEngine {
             normalized.contains("चालू") ||
             normalized.contains("खोलो") ||
             normalized.contains("करो") ||
+            normalized.contains("चलो") ||
+            normalized.contains("में जाओ") ||
+            normalized.contains("मे जाओ") ||
             normalized.contains("में आ") ||
             normalized.contains("मे आ")
 
@@ -549,14 +552,18 @@ object TapMindUtilityEngine {
             lower.contains("help sos") ||
             lower.contains("emergency on") ||
             lower.contains("enable emergency") ||
+            lower.contains("एस ओ एस") ||
+            lower.contains("एसओएस") ||
             lower.contains("इमरजेंसी एसओएस") ||
+            lower.contains("इमरजेंसी एस ओ एस") ||
             lower.contains("एसओएस चालू") ||
             lower.contains("आपातकालीन मदद")
         if (mentionsSos &&
             !isInfoQuestionAboutFeature &&
             !lower.contains("band karo") &&
             !lower.contains("stop") &&
-            !lower.contains("setting")
+            !lower.contains("setting") &&
+            !lower.contains("बंद")
         ) {
             return LocalUtilityMatch.TriggerSos
         }
@@ -588,6 +595,7 @@ object TapMindUtilityEngine {
                 lower.contains("enable") ||
                 lower.contains("चालू") ||
                 lower.contains("शुरू") ||
+                lower.contains("स्टार्ट") ||
                 lower.contains("ऑन") ||
                 lower.contains("करो")
             if (asksStartRecording) {
@@ -626,7 +634,9 @@ object TapMindUtilityEngine {
             lower.contains("current time") ||
             lower.contains("samay kya") ||
             lower.contains("समय क्या") ||
-            lower.contains("समय बताओ") ||
+            lower.contains("समय बता") ||
+            lower.contains("टाइम बता") ||
+            lower.contains("टाइम क्या") ||
             lower.contains("कितना बजा") ||
             lower.contains("कितने बजे") ||
             lower == "time" ||
@@ -648,7 +658,9 @@ object TapMindUtilityEngine {
             lower.contains("aaj kaun sa din") ||
             lower.contains("आज कौन सा दिन") ||
             lower.contains("तारीख क्या") ||
-            lower.contains("तारीख बताओ") ||
+            lower.contains("तारीख बता") ||
+            lower.contains("डेट बता") ||
+            lower.contains("डेट क्या") ||
             lower.contains("आज की तारीख") ||
             lower == "date" ||
             lower == "तारीख"
@@ -659,11 +671,12 @@ object TapMindUtilityEngine {
             !lower.contains("optimization")
 
         val asksBandStatus = ((lower.contains("band") || lower.contains("बैंड") || lower.contains("bluetooth") || lower.contains("ब्लूटूथ")) &&
-            (lower.contains("status") || lower.contains("btao") || lower.contains("batao") || lower.contains("connect") || lower.contains("कनेक्ट") || lower.contains("जुड़ा") || lower.contains("स्टेटस"))) &&
+            (lower.contains("status") || lower.contains("btao") || lower.contains("batao") || lower.contains("connect") || lower.contains("कनेक्ट") || lower.contains("जुड़ा") || lower.contains("स्टेटस") || lower.contains("बता"))) &&
             !lower.contains("setting") &&
             !lower.contains("on karo") &&
             !lower.contains("off karo") &&
-            !lower.contains("band karo")
+            !lower.contains("band karo") &&
+            !lower.contains("बंद")
 
         if (asksTime || asksDate || asksBattery || asksBandStatus) {
             return buildOfflineStatusReport(

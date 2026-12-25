@@ -106,6 +106,17 @@ class TapMindVoiceController(private val context: Context) {
     @Volatile
     private var pttPreferOfflineRecognizer: Boolean = false
 
+    private val unifiedOfflineEngine = UnifiedOfflineAudioEngine(
+        context = context.applicationContext,
+        bandManager = bandManager,
+        isOutputAudioBusy = {
+            bandAudioEngine.isSpeakingNow() || AgentRuntimeState.state.value.isSpeaking
+        }
+    )
+
+    @Volatile
+    private var pttUsingUnifiedOfflineEngine: Boolean = false
+
     private val pttRestartRunnable = Runnable {
         startPushToTalkChunkOnMain()
     }
@@ -258,18 +269,69 @@ class TapMindVoiceController(private val context: Context) {
     }
 
     /**
-     * Starts continuous hands-free "Hey Remind" / "Hey TapMind" / "Hey Mind" wake-word listening on Android's Main Thread.
+     * Preloads any already-downloaded offline Vosk models from disk synchronously (no network).
+     */
+    fun preloadOfflineSpeechModelsSync(): Boolean {
+        return OfflineVoskModelManager.loadInstalledModelsFromDiskSync(context)
+    }
+
+    /**
+     * Called after background Vosk model download completes so wake-word listening
+     * seamlessly upgrades from SpeechRecognizer fallback to continuous silent AudioRecord.
+     */
+    fun refreshWakeEngineAfterOfflineModelDownload() {
+        val cb = wakeWordCallback ?: return
+        if (isWakeWordLoopEnabled &&
+            !isWakeWordPausedForActiveVoice &&
+            !isPushToTalkActive &&
+            PermissionUtils.isMicrophonePermissionGranted(context)
+        ) {
+            startHeyMindWakeWordListening(cb)
+        }
+    }
+
+    /**
+     * Starts continuous hands-free "Hey Mind" wake-word listening.
+     * Prefers in-process UnifiedOfflineAudioEngine (continuous 16kHz AudioRecord + Vosk,
+     * zero SpeechRecognizer 5s restarts, works on lock screen), falling back to Android
+     * SpeechRecognizer only until the offline model finishes its 1-time download.
      */
     fun startHeyMindWakeWordListening(onWakeWordDetected: (inlineCommand: String) -> Unit) {
         wakeWordCallback = onWakeWordDetected
         if (!PermissionUtils.isMicrophonePermissionGranted(context)) {
             Log.w(TAG, "Cannot start wake word: RECORD_AUDIO permission not granted")
             isWakeWordLoopEnabled = false
+            unifiedOfflineEngine.stopWakeWordLoopOnly()
             AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
             return
         }
+        // Strictly keep Bluetooth SCO OFF for Phone Mic + A2DP crystal-clear Band output
+        bandManager.stopBandScoMic()
+
+        if (unifiedOfflineEngine.startWakeWordLoop { inlineCmd ->
+                mainHandler.post {
+                    if (!isWakeWordLoopEnabled || isWakeWordPausedForActiveVoice) return@post
+                    val now = android.os.SystemClock.uptimeMillis()
+                    if (now - lastWakeTriggerUptimeMs < 1200L) return@post
+                    lastWakeTriggerUptimeMs = now
+                    onWakeWordDetected(inlineCmd)
+                }
+            }
+        ) {
+            isWakeWordLoopEnabled = true
+            isWakeWordPausedForActiveVoice = false
+            consecutiveWakeErrors = 0
+            mainHandler.removeCallbacks(wakeRestartRunnable)
+            mainHandler.post {
+                destroyWakeWordRecognizerOnMain()
+                bandManager.stopBandScoMic()
+            }
+            Log.i(TAG, "Hey Mind started on UnifiedOfflineAudioEngine (Vosk, 0-flicker continuous)")
+            return
+        }
+
         if (!isAnySpeechRecognitionAvailable()) {
-            Log.w(TAG, "Cannot start wake word: SpeechRecognizer & OnDeviceRecognizer both unavailable")
+            Log.w(TAG, "Cannot start wake word: Vosk not yet ready & SpeechRecognizer unavailable")
             isWakeWordLoopEnabled = false
             AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
             return
@@ -286,6 +348,7 @@ class TapMindVoiceController(private val context: Context) {
     fun stopHeyMindWakeWordListening() {
         isWakeWordLoopEnabled = false
         isWakeWordPausedForActiveVoice = false
+        unifiedOfflineEngine.stopWakeWordLoopOnly()
         mainHandler.removeCallbacks(wakeRestartRunnable)
         mainHandler.post {
             destroyWakeWordRecognizerOnMain()
@@ -295,18 +358,21 @@ class TapMindVoiceController(private val context: Context) {
     }
 
     /**
-     * Synchronously cancels and destroys all active SpeechRecognizers on Main thread and waits for
-     * Android's Audio HAL to release the hardware microphone lock before MediaRecorder or live loops start.
+     * Synchronously cancels and destroys active SpeechRecognizers (or pauses unified AudioRecord)
+     * and waits briefly for Android's Audio HAL to release the hardware mic when switching to external recorders.
      */
     suspend fun stopHeyMindWakeWordAndReleaseMic(
         hardwareSettleDelayMs: Long = 380L,
         temporaryPauseOnly: Boolean = false
     ) {
+        val wasUnifiedRunning = unifiedOfflineEngine.isRunning()
         if (temporaryPauseOnly) {
             isWakeWordPausedForActiveVoice = true
+            unifiedOfflineEngine.pauseWakeWordTemporarily()
         } else {
             isWakeWordLoopEnabled = false
             isWakeWordPausedForActiveVoice = false
+            unifiedOfflineEngine.stopWakeWordLoopOnly()
         }
         withContext(Dispatchers.Main) {
             mainHandler.removeCallbacks(wakeRestartRunnable)
@@ -320,7 +386,7 @@ class TapMindVoiceController(private val context: Context) {
             AgentRuntimeState.update { it.copy(isWakeWordListening = false, isListeningVoice = false) }
         }
         if (hardwareSettleDelayMs > 0L) {
-            delay(hardwareSettleDelayMs)
+            delay(if (wasUnifiedRunning && temporaryPauseOnly) hardwareSettleDelayMs.coerceAtMost(180L) else hardwareSettleDelayMs)
         }
     }
 
@@ -337,6 +403,7 @@ class TapMindVoiceController(private val context: Context) {
     private fun pauseWakeWordForActiveVoiceOnMain() {
         if (!isWakeWordLoopEnabled) return
         isWakeWordPausedForActiveVoice = true
+        unifiedOfflineEngine.pauseWakeWordTemporarily()
         mainHandler.removeCallbacks(wakeRestartRunnable)
         destroyWakeWordRecognizerOnMain()
         AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
@@ -346,6 +413,11 @@ class TapMindVoiceController(private val context: Context) {
         if (!isWakeWordLoopEnabled) return
         isWakeWordPausedForActiveVoice = false
         consecutiveWakeErrors = 0
+        if (unifiedOfflineEngine.resumeWakeWordIfEnabled()) {
+            mainHandler.removeCallbacks(wakeRestartRunnable)
+            destroyWakeWordRecognizerOnMain()
+            return
+        }
         scheduleWakeWordRestartOnMain(delayMs)
     }
 
@@ -376,10 +448,15 @@ class TapMindVoiceController(private val context: Context) {
             return
         }
 
-        // Route mic to Bluetooth Smart Band (M3) only when an authorized Band is actually connected
-        if (bandManager.state.value.isAuthorizedBandConnected) {
-            bandManager.startBandScoMic()
+        // If Vosk downloaded while fallback was running, upgrade immediately!
+        val cb = wakeWordCallback
+        if (cb != null && OfflineVoskModelManager.hasAnyLoadedModel()) {
+            startHeyMindWakeWordListening(cb)
+            return
         }
+
+        // Keep Bluetooth SCO OFF so A2DP stays loud and fallback ASR uses clean phone mic
+        bandManager.stopBandScoMic()
 
         destroyWakeWordRecognizerOnMain()
         val (recognizer, usingOnDevice) = createBestWakeRecognizer()
@@ -600,10 +677,8 @@ class TapMindVoiceController(private val context: Context) {
         }
 
         stopSpeaking()
-        if (bandManager.state.value.isAuthorizedBandConnected) {
-            bandManager.startBandScoMic()
-        }
-        delay(240L)
+        bandManager.stopBandScoMic()
+        delay(180L)
 
         try {
             for (attempt in 0..1) {
@@ -719,9 +794,11 @@ class TapMindVoiceController(private val context: Context) {
     }
 
     /**
-     * Continuous Push-to-Talk Mode (1st button press -> Phone Mic ON and stays open continuously
-     * across any pauses without auto-sending; 2nd button press -> stopAndFlushPushToTalkCapture()
-     * turns Phone Mic 100% OFF and returns the full recorded audio/transcript).
+     * Continuous Push-to-Talk Mode (Option A Light-Speed Sync):
+     * 1st click (or "Hey Mind"): 0ms switch / hot-swap onto UnifiedOfflineAudioEngine (Vosk)
+     * streaming live offline text word-by-word without cloud upload delay; 2nd click: <20ms
+     * synchronous flush + immediate dispatch.
+     * Falls back cleanly to MediaRecorder / SpeechRecognizer if offline model isn't extracted yet.
      */
     suspend fun startContinuousPushToTalk(
         languageTag: String = "hi-IN",
@@ -732,19 +809,23 @@ class TapMindVoiceController(private val context: Context) {
             return@withContext false
         }
         val hadWakeWordActive = isWakeWordLoopEnabled
-        if (hadWakeWordActive) {
-            pauseWakeWordForActiveVoiceOnMain()
-        }
+        val wasUnifiedWakeRunning = unifiedOfflineEngine.isRunning()
         stopSpeaking()
         // Strictly keep Bluetooth SCO OFF so A2DP speaker (Mini boost 4) stays clean and Phone Mic works instantaneously
         bandManager.stopBandScoMic()
-        if (hadWakeWordActive) {
-            delay(35L)
-        }
 
         mainHandler.removeCallbacks(pttRestartRunnable)
         mainHandler.removeCallbacks(pttTickerRunnable)
         releasePttMediaRecorderOnMain(deleteFile = true)
+
+        // Try Option A: In-process Unified Offline Vosk Engine (0ms AudioRecord hot-swap when already open!)
+        preloadOfflineSpeechModelsSync()
+        val stNow = AgentRuntimeState.state.value
+        val offlineLang = UnifiedOfflineAudioEngine.resolveOfflineLanguageForPtt(
+            userSelectedLang = stNow.offlineSpeechActiveLang,
+            translatorDirection = stNow.translatorMode
+        )
+
         synchronized(pttLock) {
             pttSegments.clear()
             pttCurrentPartial = ""
@@ -754,7 +835,46 @@ class TapMindVoiceController(private val context: Context) {
             pttFlushDeferred = null
             pttHadVoiceEnergy = false
             pttUsingMediaRecorder = false
+            pttUsingUnifiedOfflineEngine = false
             isPushToTalkActive = true
+        }
+
+        // Destroy any fallback SpeechRecognizer before opening Vosk or MediaRecorder
+        mainHandler.removeCallbacks(wakeRestartRunnable)
+        destroyWakeWordRecognizerOnMain()
+        runCatching {
+            activeSpeechRecognizer?.cancel()
+            activeSpeechRecognizer?.destroy()
+            activeSpeechRecognizer = null
+        }
+
+        if (unifiedOfflineEngine.beginPushToTalk(offlineLang) { combined ->
+                if (isPushToTalkActive && !pttStopping) {
+                    pttPartialCallback?.invoke(combined)
+                }
+            }
+        ) {
+            synchronized(pttLock) {
+                pttUsingUnifiedOfflineEngine = true
+                if (hadWakeWordActive) {
+                    isWakeWordPausedForActiveVoice = false
+                }
+            }
+            AgentRuntimeState.update {
+                it.copy(
+                    isListeningVoice = true,
+                    liveStatusLine = "🎙️ माइक चालू है (${offlineLang.code.uppercase()}) — बोलते रहें, फिर बटन दबाकर भेजें",
+                    activeActionBadge = "OFFLINE MIC 🎙️"
+                )
+            }
+            Log.i(TAG, "Push-to-Talk started on UnifiedOfflineAudioEngine (${offlineLang.code}, hotSwap=$wasUnifiedWakeRunning)")
+            return@withContext true
+        }
+
+        // Vosk model not downloaded yet -> pause unified wake if any & use MediaRecorder / SpeechRecognizer fallback
+        if (hadWakeWordActive) {
+            pauseWakeWordForActiveVoiceOnMain()
+            delay(60L)
         }
 
         val hasInternet = com.example.band.TapMindUtilityEngine.isNetworkOnline(context)
@@ -778,7 +898,7 @@ class TapMindVoiceController(private val context: Context) {
                 isPushToTalkActive = false
                 pttPartialCallback = null
             }
-            Log.w(TAG, "Neither MediaRecorder nor SpeechRecognizer available for Push-to-Talk")
+            Log.w(TAG, "Neither Vosk, MediaRecorder, nor SpeechRecognizer available for Push-to-Talk")
             return@withContext false
         }
 
@@ -1045,6 +1165,29 @@ class TapMindVoiceController(private val context: Context) {
         mainHandler.removeCallbacks(pttRestartRunnable)
         mainHandler.removeCallbacks(pttTickerRunnable)
 
+        if (pttUsingUnifiedOfflineEngine) {
+            val offlineResult = unifiedOfflineEngine.finishPushToTalkNow()
+            synchronized(pttLock) {
+                pttSegments.clear()
+                pttCurrentPartial = ""
+                pttPartialCallback = null
+                pttFlushDeferred = null
+                pttUsingUnifiedOfflineEngine = false
+                pttUsingMediaRecorder = false
+                pttHadVoiceEnergy = false
+                isPushToTalkActive = false
+                pttStopping = false
+            }
+            bandManager.stopBandScoMic()
+            AgentRuntimeState.update { it.copy(isListeningVoice = false) }
+            return@withContext PushToTalkCaptureResult(
+                transcript = offlineResult.transcript,
+                audioFile = null,
+                durationSeconds = offlineResult.durationSeconds,
+                hadVoiceActivity = offlineResult.hadVoiceActivity
+            )
+        }
+
         if (pttUsingMediaRecorder) {
             val elapsedSec = ((System.currentTimeMillis() - pttStartedAtMs) / 1000L).toInt().coerceAtLeast(1)
             val hadEnergy = pttHadVoiceEnergy
@@ -1108,6 +1251,7 @@ class TapMindVoiceController(private val context: Context) {
     fun cancelPushToTalkImmediately() {
         mainHandler.removeCallbacks(pttRestartRunnable)
         mainHandler.removeCallbacks(pttTickerRunnable)
+        val wasUnified = pttUsingUnifiedOfflineEngine
         synchronized(pttLock) {
             pttSegments.clear()
             pttCurrentPartial = ""
@@ -1116,8 +1260,12 @@ class TapMindVoiceController(private val context: Context) {
             pttFlushDeferred = null
             isPushToTalkActive = false
             pttStopping = false
+            pttUsingUnifiedOfflineEngine = false
             pttUsingMediaRecorder = false
             pttHadVoiceEnergy = false
+        }
+        if (wasUnified) {
+            unifiedOfflineEngine.cancelPushToTalkImmediately()
         }
         mainHandler.post {
             releasePttMediaRecorderOnMain(deleteFile = true)
@@ -1134,6 +1282,7 @@ class TapMindVoiceController(private val context: Context) {
     fun shutdown() {
         cancelPushToTalkImmediately()
         stopHeyMindWakeWordListening()
+        unifiedOfflineEngine.shutdownAll()
         runCatching {
             activeSpeechRecognizer?.cancel()
             activeSpeechRecognizer?.destroy()

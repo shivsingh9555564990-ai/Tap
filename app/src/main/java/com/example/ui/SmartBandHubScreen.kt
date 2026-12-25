@@ -76,8 +76,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.LinearProgressIndicator
 import com.example.agent.AgentLiveState
 import com.example.agent.BandActivationMode
+import com.example.agent.OfflineSpeechEngineStatus
+import com.example.agent.OfflineVoiceLanguage
 import com.example.agent.PermissionStatusReport
 import com.example.agent.SavedDocumentRecord
 import com.example.agent.TranslatorDirection
@@ -115,6 +119,8 @@ fun SmartBandHubScreen(
     onToggleHardwareLock: (Boolean) -> Unit,
     onSelectActivationMode: (BandActivationMode) -> Unit,
     onSelectTranslatorMode: (TranslatorDirection) -> Unit,
+    onSelectOfflineLanguage: (OfflineVoiceLanguage) -> Unit = {},
+    onDownloadOfflineVoiceModels: () -> Unit = {},
     onStartStudyTimer: (minutes: Int, label: String) -> Unit,
     onCancelStudyTimer: () -> Unit,
     onStopAlarm: () -> Unit,
@@ -492,6 +498,107 @@ fun SmartBandHubScreen(
                                     .testTag("activation_mode_${mode.name.lowercase()}")
                             )
                         }
+                    }
+                }
+            }
+        }
+
+        // 2b. Unified Offline Speech Engine (Option A: Instant 0ms Vosk Dictation + Lock-Screen Hey Mind)
+        item {
+            val statusColor = when (liveState.offlineSpeechStatus) {
+                OfflineSpeechEngineStatus.READY -> TapMindSuccessGreen
+                OfflineSpeechEngineStatus.DOWNLOADING -> TapMindWarningAmber
+                OfflineSpeechEngineStatus.ERROR -> TapMindErrorRose
+                OfflineSpeechEngineStatus.NOT_INSTALLED -> TapMindCyan
+            }
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, statusColor.copy(alpha = 0.45f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Offline Light-Speed Voice Engine",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(
+                            color = statusColor.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = liveState.offlineSpeechStatus.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = statusColor,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = liveState.offlineSpeechStatusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("offline_voice_status_text")
+                    )
+
+                    if (liveState.offlineSpeechStatus == OfflineSpeechEngineStatus.DOWNLOADING) {
+                        LinearProgressIndicator(
+                            progress = { (liveState.offlineSpeechDownloadPct.coerceIn(0, 100) / 100f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = TapMindWarningAmber
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OfflineVoiceLanguage.entries.forEach { lang ->
+                            FilterChip(
+                                selected = liveState.offlineSpeechActiveLang == lang,
+                                onClick = { onSelectOfflineLanguage(lang) },
+                                label = {
+                                    Text(
+                                        text = lang.label,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("offline_lang_${lang.code}")
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onDownloadOfflineVoiceModels,
+                        enabled = liveState.offlineSpeechStatus != OfflineSpeechEngineStatus.DOWNLOADING,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("download_offline_voice_button")
+                    ) {
+                        Text(
+                            text = when (liveState.offlineSpeechStatus) {
+                                OfflineSpeechEngineStatus.READY -> "Verify / Sync Offline Models"
+                                OfflineSpeechEngineStatus.DOWNLOADING -> "Downloading (${liveState.offlineSpeechDownloadPct}%)..."
+                                else -> "Download 1-Time Offline Models (~38 MB)"
+                            },
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }

@@ -56,6 +56,18 @@ enum class LectureMicSource(val label: String) {
     PHONE_MIC("Phone Mic")
 }
 
+enum class OfflineVoiceLanguage(val code: String, val label: String) {
+    HINDI("hi", "हिन्दी (Devanagari)"),
+    ENGLISH_IN("en-in", "English / Hinglish")
+}
+
+enum class OfflineSpeechEngineStatus {
+    NOT_INSTALLED,
+    DOWNLOADING,
+    READY,
+    ERROR
+}
+
 data class SavedDocumentRecord(
     val key: String,
     val labelHindi: String,
@@ -147,7 +159,11 @@ data class AgentLiveState(
     val isDemoMaxStreamingEnabled: Boolean = false,
     val isScreenHighlighterEnabled: Boolean = true,
     val demoMaxLiveFramesSentCount: Int = 0,
-    val activeScreenHighlightLabel: String = ""
+    val activeScreenHighlightLabel: String = "",
+    val offlineSpeechStatus: OfflineSpeechEngineStatus = OfflineSpeechEngineStatus.NOT_INSTALLED,
+    val offlineSpeechDownloadPct: Int = 0,
+    val offlineSpeechActiveLang: OfflineVoiceLanguage = OfflineVoiceLanguage.HINDI,
+    val offlineSpeechStatusText: String = "Offline voice engine initializing..."
 ) {
     val isActiveOrPaused: Boolean
         get() = status == AgentRunStatus.PLANNING ||
@@ -170,6 +186,7 @@ object AgentRuntimeState {
     private const val KEY_FLOATING_TTS_MODE = "tapmind_floating_tts_mode_enabled"
     private const val KEY_DEMO_MAX_STREAMING = "tapmind_demo_max_vision_streaming"
     private const val KEY_SCREEN_HIGHLIGHTER_ENABLED = "tapmind_screen_highlighter_enabled"
+    private const val KEY_OFFLINE_VOICE_LANG = "tapmind_offline_voice_lang"
 
     private val vaultJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -368,6 +385,9 @@ object AgentRuntimeState {
             val savedFloatingTts = prefs.getBoolean(KEY_FLOATING_TTS_MODE, false)
             val savedDemoMaxStreaming = prefs.getBoolean(KEY_DEMO_MAX_STREAMING, false)
             val savedScreenHighlighter = prefs.getBoolean(KEY_SCREEN_HIGHLIGHTER_ENABLED, true)
+            val savedOfflineLang = runCatching {
+                OfflineVoiceLanguage.valueOf(prefs.getString(KEY_OFFLINE_VOICE_LANG, OfflineVoiceLanguage.HINDI.name).orEmpty())
+            }.getOrDefault(OfflineVoiceLanguage.HINDI)
 
             val map = linkedMapOf<String, String>()
             runCatching {
@@ -468,7 +488,8 @@ object AgentRuntimeState {
                 lectureMicSource = savedLectureMic,
                 isFloatingTtsModeEnabled = savedFloatingTts,
                 isDemoMaxStreamingEnabled = savedDemoMaxStreaming,
-                isScreenHighlighterEnabled = savedScreenHighlighter
+                isScreenHighlighterEnabled = savedScreenHighlighter,
+                offlineSpeechActiveLang = savedOfflineLang
             )
             vaultLoaded = true
         }
@@ -579,6 +600,18 @@ object AgentRuntimeState {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_SCREEN_HIGHLIGHTER_ENABLED, enabled)
+                .apply()
+        }
+    }
+
+    fun setOfflineVoiceLanguage(context: Context, language: OfflineVoiceLanguage) {
+        ensureVaultLoaded(context)
+        _state.value = _state.value.copy(offlineSpeechActiveLang = language)
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_OFFLINE_VOICE_LANG, language.name)
                 .apply()
         }
     }

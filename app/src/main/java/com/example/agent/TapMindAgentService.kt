@@ -533,6 +533,7 @@ class TapMindAgentService : Service() {
         installGlobalCrashCheckpointHandler()
         AiProviderConfigStore.init(applicationContext)
         AgentRuntimeState.ensureVaultLoaded(applicationContext)
+        voiceController.preloadOfflineSpeechModelsSync()
         bandManager.startMonitoring()
         bandManager.registerDisconnectKillSwitch(bandDisconnectKillListener)
         bandManager.registerAuthorizedConnectListener(bandAuthorizedConnectListener)
@@ -544,6 +545,32 @@ class TapMindAgentService : Service() {
         }
         syncActivationModeEngine()
         prewarmTaskSocketAndAppsInBackground(connectSocketOnlyIfTaskMode = true)
+        provisionOfflineVoiceModelsInBackground(forceRetryDownload = false)
+    }
+
+    private fun provisionOfflineVoiceModelsInBackground(forceRetryDownload: Boolean) {
+        serviceScope.launch(Dispatchers.IO) {
+            val ready = OfflineVoskModelManager.ensureModelsProvisioned(
+                context = applicationContext,
+                forceRetryDownload = forceRetryDownload
+            )
+            if (ready) {
+                withContext(Dispatchers.Main) {
+                    val stNow = AgentRuntimeState.state.value
+                    if (!isHardKilledByUser &&
+                        stNow.activationMode == BandActivationMode.WAKE_WORD &&
+                        stNow.isHeyMindWakeWordEnabled &&
+                        !stNow.isListeningVoice &&
+                        !stNow.isRecordingLecture
+                    ) {
+                        voiceController.refreshWakeEngineAfterOfflineModelDownload()
+                    }
+                }
+            }
+            if (TapMindUtilityEngine.isNetworkOnline(applicationContext)) {
+                runCatching { normalLiveWsEngine.connect() }
+            }
+        }
     }
 
     private fun installGlobalCrashCheckpointHandler() {
@@ -894,9 +921,9 @@ class TapMindAgentService : Service() {
         val langTag = if (st.translatorMode == TranslatorDirection.EN_TO_HI) "en-IN" else "hi-IN"
 
         promoteToForeground(
-            title = "TapMind • 🎙️ Continuous Mic",
-            body = "हाँ, मैं सुन रहा हूँ... बोलते रहें, फिर बटन दबाकर भेजें",
-            badge = "MIC READY 🎙️",
+            title = "TapMind • 🎙️ Live Offline Mic",
+            body = "बोलते रहें — तुरंत ऑफलाइन टेक्स्ट बन रहा है, फिर बटन दबाकर भेजें",
+            badge = "MIC ON 🎙️",
             isPaused = false,
             isRunning = true,
             showHud = showHudNow,
@@ -904,36 +931,35 @@ class TapMindAgentService : Service() {
         )
         AgentRuntimeState.update {
             it.copy(
-                isListeningVoice = false,
+                isListeningVoice = true,
                 isFloatingListeningGlow = it.isFloatingSkydiveActive,
                 normalLivePartialTranscript = "",
-                liveStatusLine = "🔊 हाँ, मैं सुन रहा हूँ, बोलिए...",
-                activeActionBadge = "MIC READY 🎙️"
+                liveStatusLine = "🎙️ माइक चालू — बोलते रहें (0ms Offline Text)",
+                activeActionBadge = "MIC ON 🎙️"
             )
         }
         if (st.isFloatingSkydiveActive && showHudNow) {
             refreshFloatingOrbOverlayState(
-                badgeOverride = "MIC READY 🎙️",
-                statusOverride = "सुन रहा हूँ... बोलिए",
+                badgeOverride = "MIC ON 🎙️",
+                statusOverride = "बोलिए... ऑफलाइन टेक्स्ट बन रहा है",
                 listeningGlowOverride = true
             )
         }
 
+        // Non-blocking start cue chime (zero TTS blocking before AudioRecord capture!)
+        voiceController.playBandToneNonBlocking(
+            tone = BandCueTone.MIC_START_CHIME,
+            flushQueue = true
+        )
+
+        // Pre-warm Normal AI connection in parallel while user speaks so 2nd-click dispatch hits at 0ms
+        if (TapMindUtilityEngine.isNetworkOnline(applicationContext)) {
+            serviceScope.launch(Dispatchers.IO) {
+                runCatching { normalLiveWsEngine.connect() }
+            }
+        }
+
         pushToTalkJob = serviceScope.launch {
-            voiceController.playToneAndSpeakAndWait(
-                tone = BandCueTone.MIC_START_CHIME,
-                devanagariText = "हाँ, मैं सुन रहा हूँ, बोलिए।",
-                flushQueue = true
-            )
-            promoteToForeground(
-                title = "TapMind • 🎙️ Phone Mic ON",
-                body = "माइक चालू है — बोलते रहें, फिर बटन दबाकर भेजें",
-                badge = "MIC ON 🎙️",
-                isPaused = false,
-                isRunning = true,
-                showHud = showHudNow,
-                includeMicrophone = true
-            )
             val started = voiceController.startContinuousPushToTalk(
                 languageTag = langTag,
                 onPartialTranscript = { partial ->
@@ -993,7 +1019,7 @@ class TapMindAgentService : Service() {
             var clean = capture.transcript.trim()
             var spokeDispatchAck = false
             if (audioFile != null) {
-                // Speak immediately at 0ms in parallel with fast audio transcription (zero dead wait!)
+                // Cloud-audio fallback (only when 1-time Vosk model isn't extracted yet)
                 voiceController.playToneAndSpeakNonBlocking(
                     tone = BandCueTone.SENT_CLICK_TONE,
                     devanagariText = "मैंने भेज दिया है, आपका काम चल रहा है।",
@@ -1067,12 +1093,14 @@ class TapMindAgentService : Service() {
                 return@launch
             }
 
-            // Always enter Normal Mode AI by default; Normal AI announces "मैंने भेज दिया है, आपका काम चल रहा है।" and auto-dispatches UI tasks to Task Mode.
+            // Light-speed 0ms sync: post user's message directly into chat BEFORE Normal AI call & let AI ack strictly on valid dispatch
             AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.NORMAL_MODE)
             if (isFloatingNow) {
                 handleFloatingSkydiveUserTurn(clean, fromVoice = true, skipDispatchVoiceAck = spokeDispatchAck)
             } else {
-                chatRepository.addNormalUserMessage("🎙️ $clean")
+                withContext(Dispatchers.IO) {
+                    chatRepository.addNormalUserMessage("🎙️ $clean")
+                }
                 handleNormalModeMessage(
                     userText = clean,
                     fromVoice = true,
@@ -1123,9 +1151,10 @@ class TapMindAgentService : Service() {
             return
         }
         isHardKilledByUser = false
+        acquireLongTaskWakeLock()
         promoteToForeground(
             title = "TapMind • 🎙️ \"Hey Mind\" Ready",
-            body = "बंद ऐप में भी \"Hey Mind\" बोलें — सीधे माइक खुलेगा",
+            body = "फ़ोन लॉक पर भी चुपचाप सुन रहा है — \"Hey Mind\" बोलें",
             badge = "HEY MIND 🎙️",
             isPaused = false,
             isRunning = AgentRuntimeState.state.value.isActiveOrPaused,
@@ -1539,6 +1568,9 @@ class TapMindAgentService : Service() {
             }
             ACTION_PREWARM_TASK_WS -> {
                 prewarmTaskSocketAndAppsInBackground(connectSocketOnlyIfTaskMode = false)
+            }
+            ACTION_DOWNLOAD_OFFLINE_VOICE -> {
+                provisionOfflineVoiceModelsInBackground(forceRetryDownload = true)
             }
             ACTION_ENTER_FLOATING_SKYDIVE -> {
                 if (!bandManager.refreshState().isAppUnlockedForBand) return START_STICKY
@@ -8723,6 +8755,7 @@ class TapMindAgentService : Service() {
         const val ACTION_SYNC_WAKE_WORD = "com.example.tapmind.ACTION_SYNC_WAKE_WORD"
         const val ACTION_PROVIDER_CONFIG_UPDATED = "com.example.tapmind.ACTION_PROVIDER_CONFIG_UPDATED"
         const val ACTION_PREWARM_TASK_WS = "com.example.tapmind.ACTION_PREWARM_TASK_WS"
+        const val ACTION_DOWNLOAD_OFFLINE_VOICE = "com.example.tapmind.ACTION_DOWNLOAD_OFFLINE_VOICE"
         const val ACTION_STOP_AND_DISCONNECT = "com.example.tapmind.ACTION_STOP_AND_DISCONNECT"
         const val ACTION_STOP_ALARM = "com.example.tapmind.ACTION_STOP_ALARM"
         const val ACTION_ALARM_TRIGGERED = "com.example.tapmind.ACTION_ALARM_TRIGGERED"
@@ -8931,6 +8964,19 @@ class TapMindAgentService : Service() {
                 action = ACTION_PREWARM_TASK_WS
             }
             runCatching { context.startService(intent) }
+        }
+
+        fun downloadOfflineVoiceModels(context: Context) {
+            val live = activeInstance
+            if (live != null) {
+                live.provisionOfflineVoiceModelsInBackground(forceRetryDownload = true)
+                return
+            }
+            val intent = Intent(context, TapMindAgentService::class.java).apply {
+                action = ACTION_DOWNLOAD_OFFLINE_VOICE
+            }
+            runCatching { ContextCompat.startForegroundService(context, intent) }
+                .onFailure { runCatching { context.startService(intent) } }
         }
 
         fun startLectureRecording(context: Context, micSource: LectureMicSource) {

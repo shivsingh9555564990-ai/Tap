@@ -725,6 +725,8 @@ fun TapMindChatScreen(
                         onToggleHardwareLock = { viewModel.setHardwareLockEnabled(it) },
                         onSelectActivationMode = { viewModel.selectActivationMode(it) },
                         onSelectTranslatorMode = { viewModel.selectTranslatorMode(it) },
+                        onSelectOfflineLanguage = { viewModel.selectOfflineVoiceLanguage(it) },
+                        onDownloadOfflineVoiceModels = { viewModel.downloadOrRefreshOfflineVoiceModels() },
                         onStartStudyTimer = { mins, lbl -> viewModel.startStudyTimer(mins, lbl) },
                         onCancelStudyTimer = { viewModel.cancelStudyTimer() },
                         onStopAlarm = { viewModel.stopRingingAlarm() },
@@ -940,12 +942,14 @@ fun TapMindChatScreen(
                     }
 
                     // 3. Strictly Isolated Chat Area (Task Agent History vs Normal AI History)
+                    val showLivePartialCard = liveState.normalLivePartialTranscript.isNotBlank() &&
+                        (isNormalTab || liveState.isListeningVoice)
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
                     ) {
-                        if (displayedMessages.isEmpty() && liveState.normalLivePartialTranscript.isBlank()) {
+                        if (displayedMessages.isEmpty() && !showLivePartialCard) {
                             EmptyChatWelcomeState(
                                 onQuickPromptClick = { quickCommand ->
                                     viewModel.sendUnifiedCommand(
@@ -978,22 +982,29 @@ fun TapMindChatScreen(
                                         }
                                     )
                                 }
-                                if (isNormalTab && liveState.normalLivePartialTranscript.isNotBlank()) {
+                                if (showLivePartialCard) {
+                                    val isOfflineSpeechLive = liveState.isListeningVoice && !liveState.isNormalAiResponding
                                     item(key = "live_streaming_preview") {
                                         Surface(
                                             shape = RoundedCornerShape(16.dp),
-                                            color = TapMindCyan.copy(alpha = 0.12f),
-                                            border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.45f)),
-                                            modifier = Modifier.fillMaxWidth()
+                                            color = (if (isOfflineSpeechLive) TapMindSuccessGreen else TapMindCyan).copy(alpha = 0.12f),
+                                            border = BorderStroke(1.dp, (if (isOfflineSpeechLive) TapMindSuccessGreen else TapMindCyan).copy(alpha = 0.5f)),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("live_offline_partial_preview_card")
                                         ) {
                                             Column(
                                                 modifier = Modifier.padding(12.dp),
                                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                                             ) {
                                                 Text(
-                                                    text = "⚡ ${com.example.ai.AiProviderConfigStore.detectProviderLabel(providerConfig)} (${liveState.normalLiveWsModel.ifBlank { providerConfig.selectedModel }})",
+                                                    text = if (isOfflineSpeechLive) {
+                                                        "🎙️ Live Offline Text (${liveState.offlineSpeechActiveLang.code.uppercase()}) — 2nd Click = Instant Send"
+                                                    } else {
+                                                        "⚡ ${com.example.ai.AiProviderConfigStore.detectProviderLabel(providerConfig)} (${liveState.normalLiveWsModel.ifBlank { providerConfig.selectedModel }})"
+                                                    },
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = TapMindCyan,
+                                                    color = if (isOfflineSpeechLive) TapMindSuccessGreen else TapMindCyan,
                                                     fontWeight = FontWeight.Bold
                                                 )
                                                 Text(
