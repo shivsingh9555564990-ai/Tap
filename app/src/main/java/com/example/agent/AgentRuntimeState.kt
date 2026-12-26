@@ -39,6 +39,31 @@ enum class TapMindAppMode(val title: String, val subtitle: String) {
     NORMAL_MODE("Normal AI", "Voice-First Groq AI ⚡")
 }
 
+enum class TaskSubMode(val title: String, val shortHint: String) {
+    PLAN_MODE("Plan Mode", "Baat karke step-by-step plan banayein (No phone action)"),
+    EXECUTE_MODE("Execute Mode", "Silent 100% Autonomous Tool-Only Execution")
+}
+
+enum class TaskPlanStatus {
+    PENDING,
+    RUNNING,
+    COMPLETED,
+    FAILED
+}
+
+data class TaskSubStepItem(
+    val title: String,
+    val isCompleted: Boolean = false
+)
+
+data class TaskPlanHeadingItem(
+    val id: Int,
+    val heading: String,
+    val detailedPrompt: String,
+    val subTasks: List<TaskSubStepItem> = emptyList(),
+    val status: TaskPlanStatus = TaskPlanStatus.PENDING
+)
+
 enum class BandActivationMode(val title: String, val shortHint: String) {
     WAKE_WORD("Wake Word", "\"Hey Mind\""),
     BAND_BUTTON("1-Click Button", "Mini boost 4 Push-to-Talk"),
@@ -163,7 +188,13 @@ data class AgentLiveState(
     val offlineSpeechStatus: OfflineSpeechEngineStatus = OfflineSpeechEngineStatus.NOT_INSTALLED,
     val offlineSpeechDownloadPct: Int = 0,
     val offlineSpeechActiveLang: OfflineVoiceLanguage = OfflineVoiceLanguage.HINDI,
-    val offlineSpeechStatusText: String = "Offline voice engine initializing..."
+    val offlineSpeechStatusText: String = "Offline voice engine initializing...",
+    val taskSubMode: TaskSubMode = TaskSubMode.PLAN_MODE,
+    val taskPlanOverview: String = "",
+    val taskPlanItems: List<TaskPlanHeadingItem> = emptyList(),
+    val activePlanItemIndex: Int = -1,
+    val queuedPlanBatchesCount: Int = 0,
+    val isTaskModeTestingBypassEnabled: Boolean = false
 ) {
     val isActiveOrPaused: Boolean
         get() = status == AgentRunStatus.PLANNING ||
@@ -187,6 +218,8 @@ object AgentRuntimeState {
     private const val KEY_DEMO_MAX_STREAMING = "tapmind_demo_max_vision_streaming"
     private const val KEY_SCREEN_HIGHLIGHTER_ENABLED = "tapmind_screen_highlighter_enabled"
     private const val KEY_OFFLINE_VOICE_LANG = "tapmind_offline_voice_lang"
+    private const val KEY_TASK_SUB_MODE = "tapmind_task_sub_mode"
+    private const val KEY_TASK_MODE_TESTING_BYPASS = "tapmind_task_mode_testing_bypass"
 
     private val vaultJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -388,6 +421,10 @@ object AgentRuntimeState {
             val savedOfflineLang = runCatching {
                 OfflineVoiceLanguage.valueOf(prefs.getString(KEY_OFFLINE_VOICE_LANG, OfflineVoiceLanguage.HINDI.name).orEmpty())
             }.getOrDefault(OfflineVoiceLanguage.HINDI)
+            val savedTaskSubMode = runCatching {
+                TaskSubMode.valueOf(prefs.getString(KEY_TASK_SUB_MODE, TaskSubMode.PLAN_MODE.name).orEmpty())
+            }.getOrDefault(TaskSubMode.PLAN_MODE)
+            val savedTaskTestingBypass = prefs.getBoolean(KEY_TASK_MODE_TESTING_BYPASS, false)
 
             val map = linkedMapOf<String, String>()
             runCatching {
@@ -489,7 +526,9 @@ object AgentRuntimeState {
                 isFloatingTtsModeEnabled = savedFloatingTts,
                 isDemoMaxStreamingEnabled = savedDemoMaxStreaming,
                 isScreenHighlighterEnabled = savedScreenHighlighter,
-                offlineSpeechActiveLang = savedOfflineLang
+                offlineSpeechActiveLang = savedOfflineLang,
+                taskSubMode = savedTaskSubMode,
+                isTaskModeTestingBypassEnabled = savedTaskTestingBypass
             )
             vaultLoaded = true
         }
@@ -506,6 +545,111 @@ object AgentRuntimeState {
                 .putString(KEY_APP_MODE, normalizedMode.name)
                 .apply()
         }
+    }
+
+    fun setTaskSubMode(context: Context, subMode: TaskSubMode) {
+        ensureVaultLoaded(context)
+        _state.value = _state.value.copy(taskSubMode = subMode)
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_TASK_SUB_MODE, subMode.name)
+                .apply()
+        }
+    }
+
+    fun setTaskModeTestingBypass(context: Context, enabled: Boolean) {
+        ensureVaultLoaded(context)
+        _state.value = _state.value.copy(isTaskModeTestingBypassEnabled = enabled)
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_TASK_MODE_TESTING_BYPASS, enabled)
+                .apply()
+        }
+    }
+
+    fun setTaskPlanItems(overview: String, items: List<TaskPlanHeadingItem>) {
+        val normalized = items.mapIndexed { idx, item ->
+            item.copy(id = idx + 1)
+        }
+        _state.value = _state.value.copy(
+            taskPlanOverview = overview.trim(),
+            taskPlanItems = normalized,
+            activePlanItemIndex = if (normalized.isNotEmpty()) 0 else -1
+        )
+    }
+
+    fun markTaskPlanItemRunning(index: Int) {
+        val current = _state.value.taskPlanItems
+        if (index !in current.indices) return
+        val updated = current.mapIndexed { idx, item ->
+            when {
+                idx < index && item.status == TaskPlanStatus.RUNNING -> item.copy(status = TaskPlanStatus.COMPLETED)
+                idx == index -> item.copy(status = TaskPlanStatus.RUNNING)
+                else -> item
+            }
+        }
+        _state.value = _state.value.copy(
+            taskPlanItems = updated,
+            activePlanItemIndex = index
+        )
+    }
+
+    fun markTaskPlanItemCompleted(index: Int) {
+        val current = _state.value.taskPlanItems
+        if (index !in current.indices) return
+        val updated = current.mapIndexed { idx, item ->
+            if (idx == index) {
+                item.copy(
+                    status = TaskPlanStatus.COMPLETED,
+                    subTasks = item.subTasks.map { it.copy(isCompleted = true) }
+                )
+            } else {
+                item
+            }
+        }
+        _state.value = _state.value.copy(taskPlanItems = updated)
+    }
+
+    fun markTaskPlanItemFailed(index: Int) {
+        val current = _state.value.taskPlanItems
+        if (index !in current.indices) return
+        val updated = current.mapIndexed { idx, item ->
+            if (idx == index) item.copy(status = TaskPlanStatus.FAILED) else item
+        }
+        _state.value = _state.value.copy(taskPlanItems = updated)
+    }
+
+    fun updateTaskPlanItemSubSteps(index: Int, completedSubStepsCount: Int) {
+        val current = _state.value.taskPlanItems
+        if (index !in current.indices) return
+        val updated = current.mapIndexed { idx, item ->
+            if (idx == index && item.subTasks.isNotEmpty()) {
+                item.copy(
+                    subTasks = item.subTasks.mapIndexed { sIdx, sub ->
+                        if (sIdx < completedSubStepsCount) sub.copy(isCompleted = true) else sub
+                    }
+                )
+            } else {
+                item
+            }
+        }
+        _state.value = _state.value.copy(taskPlanItems = updated)
+    }
+
+    fun clearTaskPlanItems() {
+        _state.value = _state.value.copy(
+            taskPlanOverview = "",
+            taskPlanItems = emptyList(),
+            activePlanItemIndex = -1
+        )
+    }
+
+    fun setQueuedPlanBatchesCount(count: Int) {
+        _state.value = _state.value.copy(queuedPlanBatchesCount = count.coerceAtLeast(0))
     }
 
     fun setAutoIntentRoutingEnabled(context: Context, @Suppress("UNUSED_PARAMETER") enabled: Boolean) {
@@ -976,6 +1120,32 @@ object AgentRuntimeState {
                 }
             }
         }.trim()
+    }
+
+    private val planExecuteSyncNotes = mutableListOf<String>()
+
+    fun appendPlanExecuteSyncNote(note: String) {
+        val clean = note.trim()
+        if (clean.isBlank()) return
+        synchronized(planExecuteSyncNotes) {
+            planExecuteSyncNotes.add(clean)
+            while (planExecuteSyncNotes.size > 24) {
+                planExecuteSyncNotes.removeAt(0)
+            }
+        }
+    }
+
+    fun getPlanExecuteSyncNotesFormatted(maxNotes: Int = 8): String {
+        val snapshot = synchronized(planExecuteSyncNotes) {
+            planExecuteSyncNotes.takeLast(maxNotes.coerceAtLeast(1))
+        }
+        return if (snapshot.isEmpty()) "" else snapshot.joinToString("\n") { "- $it" }
+    }
+
+    fun clearPlanExecuteSyncNotes() {
+        synchronized(planExecuteSyncNotes) {
+            planExecuteSyncNotes.clear()
+        }
     }
 
     fun update(transform: (AgentLiveState) -> AgentLiveState) {

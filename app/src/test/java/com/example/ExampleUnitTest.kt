@@ -92,9 +92,9 @@ class ExampleUnitTest {
         assertEquals("AQ.test_gemini_key_1", restored?.geminiTaskProfile?.primaryApiKey())
         assertEquals("gemini-4-live", restored?.geminiTaskProfile?.selectedModel)
 
-        // Silent Tool-Only Gemini 4 Live engine declares 13 task tools (no chat_reply!) + parallel skills + mark_on_screen
+        // Silent Tool-Only + Plan/Execute Gemini 4 Live engine declares 18 task tools (no chat_reply!)
         val geminiTools = com.example.ai.GeminiTaskLiveWebSocketEngine.GEMINI_TASK_TOOL_NAMES
-        assertEquals(13, geminiTools.size)
+        assertEquals(18, geminiTools.size)
         assertFalse(geminiTools.contains("chat_reply"))
         assertTrue(geminiTools.contains("execute_actions"))
         assertTrue(geminiTools.contains("finish_task"))
@@ -102,6 +102,11 @@ class ExampleUnitTest {
         assertTrue(geminiTools.contains("inspect_screen_vision"))
         assertTrue(geminiTools.contains("web_search_live"))
         assertTrue(geminiTools.contains("mark_on_screen"))
+        assertTrue(geminiTools.contains("plan_chat_reply"))
+        assertTrue(geminiTools.contains("save_task_plan"))
+        assertTrue(geminiTools.contains("switch_to_execute_mode"))
+        assertTrue(geminiTools.contains("switch_to_normal_mode"))
+        assertTrue(geminiTools.contains("switch_to_plan_mode"))
         assertTrue(com.example.ai.GeminiTaskLiveWebSocketEngine.SILENT_TOOL_ONLY_HEADER.contains("ZERO SPEECH"))
     }
 
@@ -343,7 +348,8 @@ class ExampleUnitTest {
                 AiProviderMode.GROQ_API,
                 AiProviderMode.GEMINI_API,
                 AiProviderMode.CUSTOM_BASE_URL,
-                AiProviderMode.GEMINI_TASK_LIVE
+                AiProviderMode.GEMINI_TASK_LIVE,
+                AiProviderMode.GEMINI_PLAN_MODE
             ),
             AiProviderMode.entries
         )
@@ -1508,7 +1514,7 @@ class ExampleUnitTest {
         )
         assertTrue(
             com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT.contains(
-                "FREE CONVERSATION & GENERAL QUESTIONS INSIDE TASK MODE"
+                "Flash Pure-TEXT Conversation & Planning"
             )
         )
     }
@@ -2450,33 +2456,361 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun directSystemApi_clampsPercentagesAndResolvesAudioStreams() {
-        assertEquals(0, com.example.agent.TapMindDirectSystemApi.percentToLevel(-10.0, 15))
-        assertEquals(4, com.example.agent.TapMindDirectSystemApi.percentToLevel(25.0, 15))
-        assertEquals(15, com.example.agent.TapMindDirectSystemApi.percentToLevel(140.0, 15))
-        assertEquals(50, com.example.agent.TapMindDirectSystemApi.levelToPercent(7, 14))
-        assertEquals(3, com.example.agent.TapMindDirectSystemApi.percentToBrightnessByte(0.0))
+    fun directSystemApiAndSettingsBlock_clampValuesAndRejectSettingsPackages() {
+        assertEquals(3, com.example.agent.TapMindDirectSystemApi.percentToBrightnessByte(-10.0))
         assertEquals(255, com.example.agent.TapMindDirectSystemApi.percentToBrightnessByte(120.0))
-        assertEquals(android.media.AudioManager.STREAM_ALARM, com.example.agent.TapMindDirectSystemApi.resolveAudioStream("alarm"))
-        assertEquals(android.media.AudioManager.STREAM_RING, com.example.agent.TapMindDirectSystemApi.resolveAudioStream("ringer"))
-        assertEquals(android.media.AudioManager.STREAM_MUSIC, com.example.agent.TapMindDirectSystemApi.resolveAudioStream("unknown"))
-        assertEquals("notification", com.example.agent.TapMindDirectSystemApi.audioStreamLabel(android.media.AudioManager.STREAM_NOTIFICATION))
+        assertEquals(128, com.example.agent.TapMindDirectSystemApi.percentToBrightnessByte(50.0))
+
+        assertEquals(0, com.example.agent.TapMindDirectSystemApi.percentToAudioIndex(-5.0, 0, 15))
+        assertEquals(15, com.example.agent.TapMindDirectSystemApi.percentToAudioIndex(100.0, 0, 15))
+        assertEquals(8, com.example.agent.TapMindDirectSystemApi.percentToAudioIndex(50.0, 0, 15))
+
+        assertTrue(com.example.agent.AppLauncherHelper.isBlockedSettingsTarget("com.android.settings"))
+        assertTrue(com.example.agent.AppLauncherHelper.isBlockedSettingsTarget("com.miui.securitycenter"))
+        assertTrue(com.example.agent.AppLauncherHelper.isBlockedSettingsTarget("Settings"))
+        assertFalse(com.example.agent.AppLauncherHelper.isBlockedSettingsTarget("com.whatsapp"))
+        assertTrue(com.example.agent.AppLauncherHelper.isBlockedSettingsIntent("android.settings.WIFI_SETTINGS"))
+        assertFalse(com.example.agent.AppLauncherHelper.isBlockedSettingsIntent("android.intent.action.VIEW"))
     }
 
     @Test
-    fun modeSwitchAndPlanningTriggers_workInHindiHinglishAndEnglish() {
-        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToNormalModeCommand("normal mode me jao"))
-        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToNormalModeCommand("switch to chat mode"))
-        assertTrue(com.example.band.TapMindUtilityEngine.isSwitchToNormalModeCommand("नॉर्मल मोड में जाओ"))
-        assertFalse(com.example.band.TapMindUtilityEngine.isSwitchToNormalModeCommand("normal mode kya hai?"))
+    fun livePipeProtocol_parsesPlanReplySavePlanAndSwitchToExecute() {
+        val replyDecision = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "plan_chat_reply",
+            args = mapOf(
+                "replyHindi" to kotlinx.serialization.json.JsonPrimitive("बताइए किन स्टेप्स में प्लान बनाऊँ?")
+            ),
+            roundTripMs = 95L,
+            stepNumber = 0,
+            modelTag = "gemini-4-live",
+            batchPrefix = "PLAN"
+        )
+        assertTrue(replyDecision.isConversationalChatOnly)
+        assertEquals("बताइए किन स्टेप्स में प्लान बनाऊँ?", replyDecision.chatReplyHindi)
 
-        assertTrue(com.example.band.TapMindUtilityEngine.isPlanningOnlyHoldCommand("pehle suno abhi mat karna"))
-        assertTrue(com.example.band.TapMindUtilityEngine.isPlanningOnlyHoldCommand("पहले सुन लो एक काम है"))
-        assertFalse(com.example.band.TapMindUtilityEngine.isPlanningOnlyHoldCommand("YouTube kholo"))
+        val savePlanArgs = mapOf(
+            "overviewHindi" to kotlinx.serialization.json.JsonPrimitive("2 मुख्य टास्क तैयार हैं"),
+            "replyHindi" to kotlinx.serialization.json.JsonPrimitive("प्लान सेव हो गया है"),
+            "readyToExecuteNow" to kotlinx.serialization.json.JsonPrimitive(false),
+            "tasks" to kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.buildJsonObject {
+                    put("heading", kotlinx.serialization.json.JsonPrimitive("Camera khol kar 2 photo click karo"))
+                    put("detailedPrompt", kotlinx.serialization.json.JsonPrimitive("Open camera app, wait for preview, tap shutter twice."))
+                    put("subTasks", kotlinx.serialization.json.buildJsonArray {
+                        add(kotlinx.serialization.json.JsonPrimitive("Camera app kholo"))
+                        add(kotlinx.serialization.json.JsonPrimitive("2 baar shutter dabao"))
+                    })
+                })
+                add(kotlinx.serialization.json.buildJsonObject {
+                    put("heading", kotlinx.serialization.json.JsonPrimitive("Papa ko message bhejo"))
+                    put("detailedPrompt", kotlinx.serialization.json.JsonPrimitive("Open Messages, find Papa, send photo update."))
+                })
+            }
+        )
+        val saveDecision = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "save_task_plan",
+            args = savePlanArgs,
+            roundTripMs = 120L,
+            stepNumber = 0,
+            modelTag = "gemini-4-live",
+            batchPrefix = "PLAN"
+        )
+        assertTrue(saveDecision.isPlanSaved)
+        assertFalse(saveDecision.readyToExecuteNow)
+        assertEquals(2, saveDecision.plannedTasks.size)
+        assertEquals(2, saveDecision.plannedTasks[0].subTasks.size)
+        assertEquals("Camera khol kar 2 photo click karo", saveDecision.plannedTasks[0].heading)
 
-        assertTrue(com.example.band.TapMindUtilityEngine.isExecuteAccumulatedTaskCommand("ab kar do"))
-        assertTrue(com.example.band.TapMindUtilityEngine.isExecuteAccumulatedTaskCommand("chalo start karo"))
-        assertTrue(com.example.band.TapMindUtilityEngine.isExecuteAccumulatedTaskCommand("अब कर दो"))
-        assertFalse(com.example.band.TapMindUtilityEngine.isExecuteAccumulatedTaskCommand("YouTube pe song play karo aur volume 50% set karo aur dark mode on karo please"))
+        val switchDecision = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "switch_to_execute_mode",
+            args = mapOf("replyHindi" to kotlinx.serialization.json.JsonPrimitive("अभी शुरू कर रहा हूँ")),
+            roundTripMs = 50L,
+            stepNumber = 0,
+            modelTag = "gemini-4-live",
+            batchPrefix = "EXEC"
+        )
+        assertTrue(switchDecision.switchToExecuteModeRequested)
+        assertTrue(switchDecision.readyToExecuteNow)
+    }
+
+    @Test
+    fun runtimePlanChecklist_transitionsHeadingsAndSubTasksSequentially() {
+        val items = listOf(
+            com.example.agent.TaskPlanHeadingItem(
+                id = 1,
+                heading = "Task 1",
+                detailedPrompt = "Do task 1",
+                subTasks = listOf(
+                    com.example.agent.TaskSubStepItem("Sub 1A"),
+                    com.example.agent.TaskSubStepItem("Sub 1B")
+                )
+            ),
+            com.example.agent.TaskPlanHeadingItem(
+                id = 2,
+                heading = "Task 2",
+                detailedPrompt = "Do task 2"
+            )
+        )
+        com.example.agent.AgentRuntimeState.setTaskPlanItems("2 Tasks Overview", items)
+        com.example.agent.AgentRuntimeState.markTaskPlanItemRunning(0)
+        com.example.agent.AgentRuntimeState.updateTaskPlanItemSubSteps(0, 1)
+        var live = com.example.agent.AgentRuntimeState.state.value
+        assertEquals(com.example.agent.TaskPlanStatus.RUNNING, live.taskPlanItems[0].status)
+        assertTrue(live.taskPlanItems[0].subTasks[0].isCompleted)
+        assertFalse(live.taskPlanItems[0].subTasks[1].isCompleted)
+
+        com.example.agent.AgentRuntimeState.markTaskPlanItemCompleted(0)
+        com.example.agent.AgentRuntimeState.markTaskPlanItemRunning(1)
+        live = com.example.agent.AgentRuntimeState.state.value
+        assertEquals(com.example.agent.TaskPlanStatus.COMPLETED, live.taskPlanItems[0].status)
+        assertTrue(live.taskPlanItems[0].subTasks[1].isCompleted)
+        assertEquals(com.example.agent.TaskPlanStatus.RUNNING, live.taskPlanItems[1].status)
+
+        com.example.agent.AgentRuntimeState.clearTaskPlanItems()
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.taskPlanItems.isEmpty())
+    }
+
+    @Test
+    fun geminiTaskEngine_extractsNonThoughtTextAndEnforcesZeroServerAudioHeader() {
+        val header = com.example.ai.GeminiTaskLiveWebSocketEngine.SILENT_TOOL_ONLY_HEADER
+        assertTrue(header.contains("ZERO SERVER AUDIO"))
+        assertTrue(header.contains("ZERO SPEECH"))
+
+        val serverContent = kotlinx.serialization.json.buildJsonObject {
+            put(
+                "modelTurn",
+                kotlinx.serialization.json.buildJsonObject {
+                    put(
+                        "parts",
+                        kotlinx.serialization.json.buildJsonArray {
+                            add(
+                                kotlinx.serialization.json.buildJsonObject {
+                                    put("thought", kotlinx.serialization.json.JsonPrimitive(true))
+                                    put("text", kotlinx.serialization.json.JsonPrimitive("Internal reasoning..."))
+                                }
+                            )
+                            add(
+                                kotlinx.serialization.json.buildJsonObject {
+                                    put("text", kotlinx.serialization.json.JsonPrimitive("नमस्ते "))
+                                }
+                            )
+                            add(
+                                kotlinx.serialization.json.buildJsonObject {
+                                    put("text", kotlinx.serialization.json.JsonPrimitive("बताइए?"))
+                                }
+                            )
+                        }
+                    )
+                }
+            )
+        }
+        assertEquals(
+            "नमस्ते बताइए?",
+            com.example.ai.GeminiTaskLiveWebSocketEngine.extractModelTurnTextFromServerContent(serverContent)
+        )
+
+        // Audio detector counts incoming audio/pcm inlineData bytes vs 0L for text parts
+        val textOnlyParts = kotlinx.serialization.json.buildJsonArray {
+            add(kotlinx.serialization.json.buildJsonObject {
+                put("text", kotlinx.serialization.json.JsonPrimitive("Hello"))
+            })
+        }
+        val audioParts = kotlinx.serialization.json.buildJsonArray {
+            add(kotlinx.serialization.json.buildJsonObject {
+                put("inlineData", kotlinx.serialization.json.buildJsonObject {
+                    put("mimeType", kotlinx.serialization.json.JsonPrimitive("audio/pcm;rate=24000"))
+                    put("data", kotlinx.serialization.json.JsonPrimitive("AAAA"))
+                })
+            })
+        }
+        assertEquals(0L, com.example.ai.GeminiTaskLiveWebSocketEngine.inspectServerAudioBytes(textOnlyParts))
+        assertTrue(com.example.ai.GeminiTaskLiveWebSocketEngine.inspectServerAudioBytes(audioParts) > 0L)
+    }
+
+    @Test
+    fun planMode_neverAutoSwitchesWithoutExplicitUserPermission() {
+        // 1. Even if model passes readyToExecuteNow=true in save_task_plan, parser refuses auto-switch & asks user
+        val greedySaveArgs = mapOf(
+            "overviewHindi" to kotlinx.serialization.json.JsonPrimitive("1 task"),
+            "replyHindi" to kotlinx.serialization.json.JsonPrimitive("प्लान तैयार है।"),
+            "readyToExecuteNow" to kotlinx.serialization.json.JsonPrimitive(true),
+            "tasks" to kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.buildJsonObject {
+                    put("heading", kotlinx.serialization.json.JsonPrimitive("Camera khol kar photo lo"))
+                    put("detailedPrompt", kotlinx.serialization.json.JsonPrimitive("Open camera and take photo"))
+                })
+            }
+        )
+        val savedDecision = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "save_task_plan",
+            args = greedySaveArgs,
+            roundTripMs = 80L,
+            stepNumber = 0,
+            modelTag = "Gemini TEXT",
+            batchPrefix = "PLAN"
+        )
+        assertTrue(savedDecision.isPlanSaved)
+        assertFalse(savedDecision.readyToExecuteNow)
+        assertFalse(savedDecision.switchToExecuteModeRequested)
+        assertTrue(savedDecision.chatReplyHindi.contains("Execute Mode"))
+
+        // 2. Explicit user permission gate rejects task descriptions, edits, negations, and accepts explicit switch consent
+        assertFalse(
+            com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute(
+                rawText = "Camera khol kar 2 photo click karo",
+                hasSavedPlan = true
+            )
+        )
+        assertFalse(
+            com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute(
+                rawText = "haan aur Papa ko message bhi jod do",
+                hasSavedPlan = true
+            )
+        )
+        assertFalse(
+            com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute(
+                rawText = "abhi nahi",
+                hasSavedPlan = true
+            )
+        )
+        assertFalse(
+            com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute(
+                rawText = "execute mode me mat jao",
+                hasSavedPlan = true
+            )
+        )
+        assertFalse(
+            com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute(
+                rawText = "haan",
+                hasSavedPlan = false
+            )
+        )
+        assertTrue(
+            com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute(
+                rawText = "haan switch ho jao",
+                hasSavedPlan = true
+            )
+        )
+        assertTrue(
+            com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute(
+                rawText = "haan",
+                hasSavedPlan = true
+            )
+        )
+        assertTrue(
+            com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute(
+                rawText = "Execute mode me switch karo",
+                hasSavedPlan = false
+            )
+        )
+    }
+
+    @Test
+    fun tapMindErrorMemoryStore_detectsPingPongLoopsAndPromptsEnforceRules() {
+        val trail = mutableListOf<String>()
+        com.example.agent.TapMindErrorMemoryStore.recordTransition(trail, "com.app.one")
+        com.example.agent.TapMindErrorMemoryStore.recordTransition(trail, "com.app.two")
+        assertFalse(
+            com.example.agent.TapMindErrorMemoryStore.detectAppPingPongLoop(trail, "com.app.two").detected
+        )
+
+        com.example.agent.TapMindErrorMemoryStore.recordTransition(trail, "com.app.one")
+        val loopReport = com.example.agent.TapMindErrorMemoryStore.detectAppPingPongLoop(trail, "com.app.one")
+        assertTrue(loopReport.detected)
+        assertTrue(loopReport.bouncedPackages.contains("com.app.one"))
+
+        // Serialization round-trip preserves failure records without Android framework calls
+        val entries = listOf(
+            com.example.agent.LearnedFailureEntry(
+                packageName = "com.app.one",
+                note = "Unresponsive button on screen",
+                occurrences = 2,
+                lastSeenAtMs = 123456789L
+            )
+        )
+        val raw = com.example.agent.TapMindErrorMemoryStore.serializeEntries(entries)
+        val decoded = com.example.agent.TapMindErrorMemoryStore.deserializeEntries(raw)
+        assertEquals(1, decoded.size)
+        assertEquals("com.app.one", decoded[0].packageName)
+        assertEquals(2, decoded[0].occurrences)
+
+        val prompt = com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT
+        assertTrue(prompt.contains("ZERO RESPONSE LENGTH LIMIT"))
+        assertTrue(prompt.contains("LIVE GOOGLE SEARCH"))
+        assertTrue(prompt.contains("ANTI-LOOP, PERSISTENT ERROR MEMORY & ALTERNATE SOURCES"))
+        assertTrue(prompt.contains("CRITICAL-ONLY HUMAN-ASSIST WAIT MODE"))
+        assertTrue(prompt.contains("NEVER move to the next milestone or the next planned task"))
+    }
+
+    @Test
+    fun planModeFlashRanking_endpointIsolationAndModeSwitchToolCallsWork() {
+        val ranked = AiProviderConfig.rankPlanFlashModels(
+            listOf(
+                "gemini-2.5-pro",
+                "gemini-2.5-flash-lite",
+                "gemini-2.0-flash",
+                "gemini-3.5-flash",
+                "gemini-2.5-flash",
+                "gemini-3-flash"
+            )
+        )
+        assertEquals(
+            listOf(
+                "gemini-3.5-flash",
+                "gemini-3-flash",
+                "gemini-2.5-flash",
+                "gemini-2.0-flash",
+                "gemini-2.5-pro",
+                "gemini-2.5-flash-lite"
+            ),
+            ranked
+        )
+
+        val cfg = AiProviderConfig(
+            mode = AiProviderMode.GROQ_API,
+            geminiPlanProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("AIzaPlanPrimary1234567890"),
+                selectedModel = "gemini-3.5-flash",
+                cachedFetchedModels = ranked
+            ),
+            geminiTaskProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("AIzaExecuteKey1234567890")
+            )
+        )
+        val planEp = AiProviderConfigStore.resolvePlanGeminiEndpoint(cfg)
+        assertEquals(AiProviderMode.GEMINI_PLAN_MODE, planEp.mode)
+        assertEquals("AIzaPlanPrimary1234567890", planEp.apiKey)
+        assertEquals("gemini-3.5-flash", planEp.selectedModel)
+
+        val execEp = AiProviderConfigStore.resolveTaskGeminiEndpoint(cfg)
+        assertEquals(AiProviderMode.GEMINI_TASK_LIVE, execEp.mode)
+        assertEquals("gemini-4-live", execEp.selectedModel)
+        assertEquals("AIzaExecuteKey1234567890", execEp.apiKey)
+
+        val roundTrip = AiProviderConfigStore.deserializeConfig(
+            AiProviderConfigStore.serializeConfig(cfg)
+        )
+        assertEquals("AIzaPlanPrimary1234567890", roundTrip?.geminiPlanProfile?.primaryApiKey())
+        assertEquals("gemini-3.5-flash", roundTrip?.geminiPlanProfile?.selectedModel)
+
+        val toNormal = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "switch_to_normal_mode",
+            args = mapOf("replyHindi" to kotlinx.serialization.json.JsonPrimitive("Normal mode khol raha hoon.")),
+            roundTripMs = 55L,
+            stepNumber = 0,
+            modelTag = "PlanFlash",
+            batchPrefix = "PLAN"
+        )
+        assertTrue(toNormal.switchToNormalModeRequested)
+
+        val toPlan = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "switch_to_plan_mode",
+            args = mapOf("replyHindi" to kotlinx.serialization.json.JsonPrimitive("Plan mode me wapas aa gaya.")),
+            roundTripMs = 60L,
+            stepNumber = 2,
+            modelTag = "gemini-4-live",
+            batchPrefix = "EXEC"
+        )
+        assertTrue(toPlan.switchToPlanModeRequested)
     }
 }

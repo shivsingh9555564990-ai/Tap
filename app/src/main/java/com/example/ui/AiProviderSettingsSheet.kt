@@ -94,6 +94,8 @@ fun AiProviderSettingsSheet(
     onSaveAndRunDirect: (AiProviderConfig) -> Unit,
     onReloadPreloadedKey: () -> String?,
     onReloadPreloadedGeminiKey: () -> String?,
+    onReloadPreloadedPlanGeminiKey: () -> String? = { null },
+    onReloadPreloadedGeminiNormalKey: () -> String? = { null },
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -118,6 +120,21 @@ fun AiProviderSettingsSheet(
     var geminiSelectedKeyIdx by remember {
         mutableIntStateOf(currentConfig.geminiTaskProfile.selectedKeyIndex.coerceAtLeast(0))
     }
+
+    // Dedicated Plan Mode Gemini Flash (Pure TEXT • 0B Audio) Key Vault state
+    val geminiPlanKeys = remember {
+        mutableStateListOf<String>().apply {
+            val saved = currentConfig.geminiPlanProfile.apiKeys
+            if (saved.isEmpty()) add("") else addAll(saved)
+        }
+    }
+    var geminiPlanSelectedKeyIdx by remember {
+        mutableIntStateOf(currentConfig.geminiPlanProfile.selectedKeyIndex.coerceAtLeast(0))
+    }
+    var geminiPlanSelectedModelId by remember {
+        mutableStateOf(currentConfig.geminiPlanProfile.selectedModel)
+    }
+    var userPickedPlanModel by remember { mutableStateOf(false) }
 
     // Dedicated Normal AI & Notes PDF Groq Key Vault state
     val groqKeys = remember {
@@ -172,7 +189,8 @@ fun AiProviderSettingsSheet(
         AiProviderMode.GEMINI_API -> geminiNormalSelectedModelId
         AiProviderMode.CUSTOM_BASE_URL -> customSelectedModelId
         AiProviderMode.GROQ_API,
-        AiProviderMode.GEMINI_TASK_LIVE -> groqSelectedModelId
+        AiProviderMode.GEMINI_TASK_LIVE,
+        AiProviderMode.GEMINI_PLAN_MODE -> groqSelectedModelId
     }
     fun updateSelectedModelId(newId: String) {
         val clean = newId.trim()
@@ -186,7 +204,8 @@ fun AiProviderSettingsSheet(
                 userPickedCustomModel = true
             }
             AiProviderMode.GROQ_API,
-            AiProviderMode.GEMINI_TASK_LIVE -> {
+            AiProviderMode.GEMINI_TASK_LIVE,
+            AiProviderMode.GEMINI_PLAN_MODE -> {
                 groqSelectedModelId = clean
                 userPickedGroqModel = true
             }
@@ -250,11 +269,29 @@ fun AiProviderSettingsSheet(
         }.distinct()
     }
 
+    val availableGeminiPlanModels = remember(
+        fetchedModelsByProvider,
+        currentConfig.geminiPlanProfile.cachedFetchedModels,
+        geminiPlanSelectedModelId
+    ) {
+        val live = fetchedModelsByProvider[AiProviderMode.GEMINI_PLAN_MODE].orEmpty()
+        val cached = currentConfig.geminiPlanProfile.cachedFetchedModels
+        val ranked = AiProviderConfig.rankPlanFlashModels(live.ifEmpty { cached })
+        val cleanSel = geminiPlanSelectedModelId.trim()
+        buildList {
+            if (cleanSel.isNotBlank() && ranked.none { it.equals(cleanSel, ignoreCase = true) }) {
+                add(cleanSel)
+            }
+            addAll(ranked)
+        }.distinct()
+    }
+
     val availableModels = when (selectedNormalProviderMode) {
         AiProviderMode.GEMINI_API -> availableGeminiNormalModels
         AiProviderMode.CUSTOM_BASE_URL -> availableCustomModels
         AiProviderMode.GROQ_API,
-        AiProviderMode.GEMINI_TASK_LIVE -> availableGroqModels
+        AiProviderMode.GEMINI_TASK_LIVE,
+        AiProviderMode.GEMINI_PLAN_MODE -> availableGroqModels
     }
 
     val filteredModels = remember(availableModels, modelSearchQuery) {
@@ -267,6 +304,8 @@ fun AiProviderSettingsSheet(
         val safeGroqIdx = if (rawGroqKeys.isEmpty()) 0 else groqSelectedKeyIdx.coerceIn(0, rawGroqKeys.lastIndex)
         val rawGemNormKeys = geminiNormalKeys.toList()
         val safeGemNormIdx = if (rawGemNormKeys.isEmpty()) 0 else geminiNormalSelectedKeyIdx.coerceIn(0, rawGemNormKeys.lastIndex)
+        val rawGeminiPlanKeys = geminiPlanKeys.toList()
+        val safeGeminiPlanIdx = if (rawGeminiPlanKeys.isEmpty()) 0 else geminiPlanSelectedKeyIdx.coerceIn(0, rawGeminiPlanKeys.lastIndex)
         val rawGeminiKeys = geminiTaskKeys.toList()
         val safeGeminiIdx = if (rawGeminiKeys.isEmpty()) 0 else geminiSelectedKeyIdx.coerceIn(0, rawGeminiKeys.lastIndex)
         val pendingCustomTyped = if (showCustomModelBox) customModelInput.trim() else ""
@@ -284,6 +323,8 @@ fun AiProviderSettingsSheet(
         }).ifBlank {
             availableGeminiNormalModels.firstOrNull().orEmpty()
         }
+        val chosenGeminiPlan = geminiPlanSelectedModelId.trim()
+            .ifBlank { availableGeminiPlanModels.firstOrNull().orEmpty() }
         val chosenCustom = (if (isCustomUrlSelected && pendingCustomTyped.isNotBlank()) {
             pendingCustomTyped
         } else {
@@ -300,6 +341,11 @@ fun AiProviderSettingsSheet(
             listOf(chosenGeminiNormal) + availableGeminiNormalModels
         } else {
             availableGeminiNormalModels
+        }
+        val mergedGemPlanList = if (chosenGeminiPlan.isNotBlank() && availableGeminiPlanModels.none { it.equals(chosenGeminiPlan, ignoreCase = true) }) {
+            listOf(chosenGeminiPlan) + availableGeminiPlanModels
+        } else {
+            availableGeminiPlanModels
         }
         val mergedCustomList = if (chosenCustom.isNotBlank() && availableCustomModels.none { it == chosenCustom }) {
             listOf(chosenCustom) + availableCustomModels
@@ -338,6 +384,13 @@ fun AiProviderSettingsSheet(
                 selectedKeyIndex = safeGeminiIdx,
                 selectedModel = AiProviderConfig.GEMINI_TASK_LIVE_MODEL,
                 cachedFetchedModels = listOf(AiProviderConfig.GEMINI_TASK_LIVE_MODEL)
+            ),
+            geminiPlanProfile = ProviderProfileConfig(
+                apiKeys = rawGeminiPlanKeys,
+                selectedKeyIndex = safeGeminiPlanIdx,
+                selectedModel = chosenGeminiPlan,
+                cachedFetchedModels = mergedGemPlanList,
+                baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL
             )
         )
     }
@@ -355,6 +408,12 @@ fun AiProviderSettingsSheet(
     LaunchedEffect(availableGeminiNormalModels) {
         if (!userPickedGeminiNormalModel && geminiNormalSelectedModelId.isBlank() && availableGeminiNormalModels.isNotEmpty()) {
             geminiNormalSelectedModelId = availableGeminiNormalModels.first()
+        }
+    }
+
+    LaunchedEffect(availableGeminiPlanModels) {
+        if (!userPickedPlanModel && geminiPlanSelectedModelId.isBlank() && availableGeminiPlanModels.isNotEmpty()) {
+            geminiPlanSelectedModelId = availableGeminiPlanModels.first()
         }
     }
 
@@ -461,13 +520,13 @@ fun AiProviderSettingsSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Task Mode: Gemini 4 Live (WS) ($validGeminiKeyCount)",
+                                text = "Execute Mode: Gemini 4 Live (WS) ($validGeminiKeyCount)",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Model: gemini-4-live (Hardcoded • Silent Tool-Only • Parallel Skills)",
+                                text = "Model: gemini-4-live (Silent Tool-Only • Shared Memory with Plan Mode)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TapMindSuccessGreen,
                                 maxLines = 1,
@@ -670,6 +729,24 @@ fun AiProviderSettingsSheet(
                     }
                 }
             }
+
+            // Dedicated Plan Mode Route Box (Gemini Flash Pure TEXT • 0B Server Audio • Shared Memory)
+            PlanModeProviderCard(
+                apiKeys = geminiPlanKeys,
+                selectedKeyIdx = geminiPlanSelectedKeyIdx,
+                onSelectKeyIdx = { geminiPlanSelectedKeyIdx = it },
+                selectedModelId = geminiPlanSelectedModelId,
+                onSelectModelId = {
+                    geminiPlanSelectedModelId = it
+                    userPickedPlanModel = true
+                },
+                availableFlashModels = availableGeminiPlanModels,
+                isFetchingModels = isFetchingModels,
+                showKeysPlaintext = showKeysPlaintext,
+                onToggleShowKeys = { showKeysPlaintext = !showKeysPlaintext },
+                onFetchPlanModels = { onFetchModels(buildDraftConfig(), AiProviderMode.GEMINI_PLAN_MODE) },
+                onReloadPreloadedPlanKey = onReloadPreloadedPlanGeminiKey
+            )
 
             // Floating Orb TTS Mode Toggle Card
             Surface(
@@ -1251,41 +1328,88 @@ fun AiProviderSettingsSheet(
                             }
                         }
 
-                        OutlinedButton(
-                            onClick = {
-                                lastAutoFetchedGeminiKey = activeGeminiNormalKeyNow
-                                onFetchModels(buildDraftConfig(), AiProviderMode.GEMINI_API)
-                            },
-                            enabled = !isFetchingModels && validGeminiNormalKeyCount > 0,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, TapMindSuccessGreen.copy(alpha = 0.75f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("fetch_gemini_normal_models_button")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            if (isFetchingModels) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = TapMindSuccessGreen
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Fetching Live Gemini Models...", color = TapMindSuccessGreen)
-                            } else {
+                            OutlinedButton(
+                                onClick = {
+                                    val restoredKey = onReloadPreloadedGeminiNormalKey()
+                                    if (!restoredKey.isNullOrBlank()) {
+                                        val others = geminiNormalKeys
+                                            .map { it.trim() }
+                                            .filter { it.isNotBlank() && it != restoredKey }
+                                        geminiNormalKeys.clear()
+                                        geminiNormalKeys.add(restoredKey)
+                                        geminiNormalKeys.addAll(others)
+                                        geminiNormalSelectedKeyIdx = 0
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.75f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("reload_preloaded_gemini_normal_key_button")
+                            ) {
                                 Icon(
-                                    imageVector = Icons.Default.Refresh,
+                                    imageVector = Icons.Default.Key,
                                     contentDescription = null,
-                                    tint = TapMindSuccessGreen,
+                                    tint = TapMindCyan,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = stringResource(R.string.fetch_models_action),
-                                    color = TapMindSuccessGreen,
+                                    text = stringResource(R.string.reload_preloaded_gemini_key),
+                                    color = TapMindCyan,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    lastAutoFetchedGeminiKey = activeGeminiNormalKeyNow
+                                    onFetchModels(buildDraftConfig(), AiProviderMode.GEMINI_API)
+                                },
+                                enabled = !isFetchingModels && validGeminiNormalKeyCount > 0,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, TapMindSuccessGreen.copy(alpha = 0.75f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("fetch_gemini_normal_models_button")
+                            ) {
+                                if (isFetchingModels) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = TapMindSuccessGreen
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Fetching...",
+                                        color = TapMindSuccessGreen,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        tint = TapMindSuccessGreen,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = stringResource(R.string.fetch_models_action),
+                                        color = TapMindSuccessGreen,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }

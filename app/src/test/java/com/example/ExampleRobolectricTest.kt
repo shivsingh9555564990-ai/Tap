@@ -279,4 +279,228 @@ class ExampleRobolectricTest {
             com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "Recording band karo")
         )
     }
+
+    @Test
+    fun `utility engine matches bidirectional Normal Plan Execute mode commands`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assertEquals(
+            com.example.band.LocalUtilityMatch.SwitchToNormalMode,
+            com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "Normal mode mein jao")
+        )
+        assertEquals(
+            com.example.band.LocalUtilityMatch.SwitchToPlanMode,
+            com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "Plan mode kholo")
+        )
+        assertEquals(
+            com.example.band.LocalUtilityMatch.SwitchToPlanMode,
+            com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "Wapas plan mode mein aao")
+        )
+        assertEquals(
+            com.example.band.LocalUtilityMatch.SwitchToExecuteMode,
+            com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "Execute mode start karo")
+        )
+        assertEquals(
+            com.example.band.LocalUtilityMatch.SwitchToExecuteMode,
+            com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(context, "Wapas execute mode mein jao")
+        )
+    }
+
+    @Test
+    fun `task mode testing bypass and submode persist cleanly across runtime state`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.agent.AgentRuntimeState.setTaskModeTestingBypass(context, true)
+        com.example.agent.AgentRuntimeState.setTaskSubMode(context, com.example.agent.TaskSubMode.EXECUTE_MODE)
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
+        assertEquals(
+            com.example.agent.TaskSubMode.EXECUTE_MODE,
+            com.example.agent.AgentRuntimeState.state.value.taskSubMode
+        )
+
+        com.example.agent.AgentRuntimeState.setTaskModeTestingBypass(context, false)
+        com.example.agent.AgentRuntimeState.setTaskSubMode(context, com.example.agent.TaskSubMode.PLAN_MODE)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
+        assertEquals(
+            com.example.agent.TaskSubMode.PLAN_MODE,
+            com.example.agent.AgentRuntimeState.state.value.taskSubMode
+        )
+    }
+
+    @Test
+    fun `compact JSON accessibility snapshot emits exact fields without empty bloat`() {
+        val nodeInfo1 = android.view.accessibility.AccessibilityNodeInfo.obtain()
+        val nodeInfo2 = android.view.accessibility.AccessibilityNodeInfo.obtain()
+        val elements = listOf(
+            com.example.agent.UiElementNode(
+                id = 1,
+                label = "Message",
+                className = "android.widget.EditText",
+                viewIdName = "com.whatsapp:id/entry",
+                bounds = android.graphics.Rect(100, 2100, 880, 2240),
+                isClickable = true,
+                isLongClickable = false,
+                isEditable = true,
+                isScrollable = false,
+                isFocused = true,
+                nodeRef = nodeInfo1,
+                rawText = "Message",
+                hintText = "Type a message",
+                regionZone = "bottom",
+                rowContext = "Chat composer"
+            ),
+            com.example.agent.UiElementNode(
+                id = 2,
+                label = "Send",
+                className = "android.widget.ImageButton",
+                viewIdName = "com.whatsapp:id/send",
+                bounds = android.graphics.Rect(910, 2100, 1050, 2240),
+                isClickable = true,
+                isLongClickable = false,
+                isEditable = false,
+                isScrollable = false,
+                isFocused = false,
+                nodeRef = nodeInfo2,
+                contentDesc = "Send",
+                regionZone = "bottom"
+            )
+        )
+        val snapshot = com.example.agent.ScreenUiSnapshot(
+            packageName = "com.whatsapp",
+            elements = elements,
+            isSensitiveScreen = false,
+            screenWidthPx = 1080,
+            screenHeightPx = 2400,
+            activityShortName = ".Conversation",
+            isKeyboardVisible = true,
+            hasDialogOverlay = false,
+            isScreenLoading = false
+        )
+        assertFalse(snapshot.needsVisionScreenshot())
+
+        val formatted = snapshot.toFormattedPrompt(
+            previousElementLabels = setOf("Message"),
+            lastActionWarning = "Tap succeeded",
+            lastToast = "Draft saved"
+        )
+        val parsed = kotlinx.serialization.json.Json.parseToJsonElement(formatted) as kotlinx.serialization.json.JsonObject
+        assertEquals("com.whatsapp", (parsed["app"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("1080x2400", (parsed["screen"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals(".Conversation", (parsed["activity"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("Draft saved", (parsed["last_toast"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("Tap succeeded", (parsed["warning"] as kotlinx.serialization.json.JsonPrimitive).content)
+
+        val jsonElements = parsed["elements"] as kotlinx.serialization.json.JsonArray
+        assertEquals(2, jsonElements.size)
+
+        val el1 = jsonElements[0] as kotlinx.serialization.json.JsonObject
+        assertEquals("EditText", (el1["type"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("entry", (el1["res_id"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("bottom", (el1["zone"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("Chat composer", (el1["ctx"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertFalse(el1.containsKey("new"))
+
+        val el2 = jsonElements[1] as kotlinx.serialization.json.JsonObject
+        assertEquals("ImageButton", (el2["type"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("Send", (el2["desc"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("send", (el2["res_id"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("true", (el2["new"] as kotlinx.serialization.json.JsonPrimitive).content)
+
+        nodeInfo1.recycle()
+        nodeInfo2.recycle()
+    }
+
+    @Test
+    fun `gemini task live engine defaults to TEXT only modality without server audio`() {
+        val engine = com.example.ai.GeminiTaskLiveWebSocketEngine(
+            apiKeys = listOf("AIzaTestKey123"),
+            selectedKeyIndex = 0
+        )
+        val setupJson = engine.buildSetupPayloadJson()
+        assertTrue(setupJson.contains("\"responseModalities\":[\"TEXT\"]"))
+        assertFalse(setupJson.contains("\"responseModalities\":[\"AUDIO\"]"))
+        assertFalse(setupJson.contains("\"outputAudioTranscription\""))
+
+        // Plan Mode tool declarations include both Plan controls AND live Google Search / app skills
+        val planDecls = com.example.ai.GeminiTaskLiveWebSocketEngine.buildPlanModeFunctionDeclarations()
+        val planToolNames = (0 until planDecls.length()).map {
+            planDecls.getJSONObject(it).getString("name")
+        }.toSet()
+        assertTrue(planToolNames.contains("plan_chat_reply"))
+        assertTrue(planToolNames.contains("save_task_plan"))
+        assertTrue(planToolNames.contains("switch_to_execute_mode"))
+        assertTrue(planToolNames.contains("switch_to_normal_mode"))
+        assertTrue(planToolNames.contains("web_search_live"))
+        assertTrue(planToolNames.contains("check_installed_apps"))
+        assertTrue(planToolNames.contains("inspect_app"))
+    }
+
+    @Test
+    fun `error memory store persists learned failures in shared preferences`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.agent.TapMindErrorMemoryStore.clearAll(context)
+        com.example.agent.TapMindErrorMemoryStore.recordFailure(
+            context = context,
+            packageName = "com.example.brokenapp",
+            failureNote = "Button #4 unresponsive after 2 taps"
+        )
+        com.example.agent.TapMindErrorMemoryStore.recordFailure(
+            context = context,
+            packageName = "com.example.brokenapp",
+            failureNote = "Button #4 unresponsive after 2 taps"
+        )
+        val loaded = com.example.agent.TapMindErrorMemoryStore.loadRecentFailures(context)
+        assertEquals(1, loaded.size)
+        assertEquals(2, loaded[0].occurrences)
+        val formatted = com.example.agent.TapMindErrorMemoryStore.formatMemorySummaryForAi(context)
+        assertTrue(formatted.contains("PERSISTENT_ERROR_MEMORY"))
+        assertTrue(formatted.contains("com.example.brokenapp (x2)"))
+        com.example.agent.TapMindErrorMemoryStore.clearAll(context)
+    }
+
+    @Test
+    fun `planMode Flash vault caches ranked Flash models independently from Execute Mode`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.ai.AiProviderConfigStore.init(context)
+
+        val seeded = com.example.ai.AiProviderConfig(
+            mode = com.example.ai.AiProviderMode.GROQ_API,
+            geminiPlanProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("AIzaPlanVaultTestKey123456"),
+                selectedModel = "",
+                cachedFetchedModels = emptyList()
+            ),
+            geminiTaskProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("AIzaExecVaultTestKey123456")
+            )
+        )
+        com.example.ai.AiProviderConfigStore.updateAndSave(context, seeded, synchronousCommit = true)
+
+        com.example.ai.AiProviderConfigStore.updateFetchedModelsCacheSafely(
+            context = context,
+            targetMode = com.example.ai.AiProviderMode.GEMINI_PLAN_MODE,
+            fetchedModels = listOf("gemini-2.5-pro", "gemini-2.0-flash", "gemini-3.5-flash"),
+            preferredSelectedModelIfBlank = ""
+        )
+        val after = com.example.ai.AiProviderConfigStore.current()
+        assertEquals("gemini-3.5-flash", after.geminiPlanProfile.selectedModel)
+        assertEquals("gemini-3.5-flash", after.geminiPlanProfile.cachedFetchedModels.first())
+        assertEquals("gemini-4-live", com.example.ai.AiProviderConfigStore.resolveTaskGeminiEndpoint().selectedModel)
+        assertEquals("gemini-3.5-flash", com.example.ai.AiProviderConfigStore.resolvePlanGeminiEndpoint().selectedModel)
+    }
+
+    @Test
+    fun `shared Plan and Execute sync notes accumulate and format cleanly`() {
+        com.example.agent.AgentRuntimeState.clearPlanExecuteSyncNotes()
+        com.example.ai.GeminiTaskLiveWebSocketEngine.clearSharedPlanRestHistory()
+
+        com.example.agent.AgentRuntimeState.appendPlanExecuteSyncNote("Plan Mode saved 2 tasks for YouTube.")
+        com.example.agent.AgentRuntimeState.appendPlanExecuteSyncNote("Execute Mode completed Task #1 cleanly.")
+        com.example.ai.GeminiTaskLiveWebSocketEngine.recordSharedSyncNoteInPlanHistory("Execute Mode finished Task #1")
+
+        val formatted = com.example.agent.AgentRuntimeState.getPlanExecuteSyncNotesFormatted(maxNotes = 5)
+        assertTrue(formatted.contains("Plan Mode saved 2 tasks for YouTube."))
+        assertTrue(formatted.contains("Execute Mode completed Task #1 cleanly."))
+
+        com.example.agent.AgentRuntimeState.clearPlanExecuteSyncNotes()
+        com.example.ai.GeminiTaskLiveWebSocketEngine.clearSharedPlanRestHistory()
+    }
 }

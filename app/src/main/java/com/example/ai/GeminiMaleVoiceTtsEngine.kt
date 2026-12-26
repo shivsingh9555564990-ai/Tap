@@ -413,6 +413,75 @@ class GeminiMaleVoiceTtsEngine private constructor(
         return playedAnyChunk
     }
 
+    /**
+     * Speaks a critical Human-Assist Wait Mode instruction via local offline Android TextToSpeech
+     * strictly on Phone Speaker (or connected authorized Band if active) with zero server audio!
+     * Falls back cleanly to default Hindi/system Android TTS if no strict male voice tag is present.
+     */
+    suspend fun speakCriticalAssistPromptAndWait(rawText: String): Boolean {
+        val cleaned = cleanTextForNaturalSpeech(rawText)
+        if (cleaned.isBlank()) return false
+
+        stopSpeaking()
+        val myEpoch = playbackEpoch.incrementAndGet()
+
+        var ticks = 0
+        while (!isTtsReady && ticks < 30 && playbackEpoch.get() == myEpoch) {
+            delay(80L)
+            ticks++
+        }
+        val engine = tts
+        if (!isTtsReady || engine == null || playbackEpoch.get() != myEpoch) {
+            return false
+        }
+
+        val preferredBtDevice = bandManager.findAuthorizedBluetoothOutputDevice()
+        if (preferredBtDevice != null) {
+            bandManager.stopBandScoMic()
+        }
+
+        val chunks = chunkTextForSeamlessSpeech(cleaned)
+        var playedAnyChunk = false
+        try {
+            for (chunk in chunks) {
+                currentCoroutineContext().ensureActive()
+                if (playbackEpoch.get() != myEpoch) break
+
+                val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: preferredBtDevice
+                val ok = if (liveBt != null) {
+                    speakChunkViaBandAudioTrack(
+                        engine = engine,
+                        messageId = -2L,
+                        chunkText = chunk,
+                        btDevice = liveBt,
+                        hardwareLocked = false,
+                        myEpoch = myEpoch
+                    )
+                } else {
+                    speakChunkViaPhoneAndroidTts(
+                        engine = engine,
+                        messageId = -2L,
+                        chunkText = chunk,
+                        myEpoch = myEpoch,
+                        allowDefaultFallbackVoice = true
+                    )
+                }
+                if (ok) {
+                    playedAnyChunk = true
+                } else if (playbackEpoch.get() != myEpoch) {
+                    break
+                }
+            }
+        } finally {
+            releaseTrackSafely(activeTrack)
+            activeTrack = null
+            if (playbackEpoch.get() == myEpoch) {
+                _state.value = MaleVoicePlaybackState()
+            }
+        }
+        return playedAnyChunk
+    }
+
     fun stopSpeaking() {
         playbackEpoch.incrementAndGet()
         playbackJob?.cancel()
@@ -429,7 +498,8 @@ class GeminiMaleVoiceTtsEngine private constructor(
         engine: TextToSpeech,
         messageId: Long,
         chunkText: String,
-        myEpoch: Int
+        myEpoch: Int,
+        allowDefaultFallbackVoice: Boolean = false
     ): Boolean {
         if (playbackEpoch.get() != myEpoch) return false
         var maleVoices = resolveStrictHindiMaleCandidates(engine)
@@ -437,14 +507,29 @@ class GeminiMaleVoiceTtsEngine private constructor(
             delay(200L)
             maleVoices = resolveStrictHindiMaleCandidates(engine)
         }
-        if (maleVoices.isEmpty()) {
+        if (maleVoices.isEmpty() && !allowDefaultFallbackVoice) {
             Log.w(TAG, "Blocked playback because NO strict Hindi Male voice is installed on device.")
             return false
         }
 
-        for (maleVoice in maleVoices) {
+        val candidatesToTry: List<Voice?> = maleVoices.ifEmpty {
+            listOf(null)
+        }
+
+        for (candidateVoice in candidatesToTry) {
             if (playbackEpoch.get() != myEpoch) return false
-            if (!applyMaleVoice(engine, maleVoice)) continue
+            if (candidateVoice != null) {
+                if (!applyMaleVoice(engine, candidateVoice)) continue
+            } else {
+                runCatching {
+                    val hiLang = Locale("hi", "IN")
+                    if (engine.isLanguageAvailable(hiLang) >= TextToSpeech.LANG_AVAILABLE) {
+                        engine.language = hiLang
+                    }
+                    engine.setPitch(0.92f)
+                    engine.setSpeechRate(1.02f)
+                }
+            }
 
             val uttId = "phone_tts_${UUID.randomUUID()}"
             val deferred = CompletableDeferred<Boolean>()
@@ -476,8 +561,10 @@ class GeminiMaleVoiceTtsEngine private constructor(
             val ok = withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
             utteranceWaiters.remove(uttId)
             if (ok && playbackEpoch.get() == myEpoch) {
-                selectedHindiMaleVoice = maleVoice
-                selectedEnglishMaleVoice = maleVoice
+                if (candidateVoice != null) {
+                    selectedHindiMaleVoice = candidateVoice
+                    selectedEnglishMaleVoice = candidateVoice
+                }
                 return true
             }
             if (playbackEpoch.get() != myEpoch) return false

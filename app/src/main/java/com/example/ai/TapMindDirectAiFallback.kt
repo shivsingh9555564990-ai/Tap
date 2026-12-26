@@ -289,7 +289,8 @@ object TapMindDirectAiFallback {
         if (cached.isNotEmpty()) {
             val chosenCached = when (endpoint.mode) {
                 AiProviderMode.CUSTOM_BASE_URL,
-                AiProviderMode.GEMINI_API -> endpoint.selectedModel.ifBlank { cached.first() }
+                AiProviderMode.GEMINI_API,
+                AiProviderMode.GEMINI_PLAN_MODE -> endpoint.selectedModel.ifBlank { cached.first() }
                 AiProviderMode.GROQ_API,
                 AiProviderMode.GEMINI_TASK_LIVE -> pickDefaultGroqModel(cached, endpoint.selectedModel)
             }
@@ -327,7 +328,8 @@ object TapMindDirectAiFallback {
         val chosenLive = (
             when (endpoint.mode) {
                 AiProviderMode.CUSTOM_BASE_URL,
-                AiProviderMode.GEMINI_API -> endpoint.selectedModel.ifBlank { fetched.models.firstOrNull().orEmpty() }
+                AiProviderMode.GEMINI_API,
+                AiProviderMode.GEMINI_PLAN_MODE -> endpoint.selectedModel.ifBlank { fetched.models.firstOrNull().orEmpty() }
                 AiProviderMode.GROQ_API,
                 AiProviderMode.GEMINI_TASK_LIVE -> pickDefaultGroqModel(fetched.models, endpoint.selectedModel)
             }

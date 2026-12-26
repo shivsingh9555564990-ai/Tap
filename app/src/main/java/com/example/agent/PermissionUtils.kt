@@ -3,7 +3,6 @@ package com.example.agent
 import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.AppOpsManager
-import android.app.NotificationManager
 import android.app.role.RoleManager
 import android.content.ComponentName
 import android.content.Context
@@ -60,6 +59,9 @@ data class PermissionStatusReport(
             isBatteryOptimizationIgnored &&
             isDefaultAssistantEnabled
 
+    val allDirectApiPermissionsGranted: Boolean
+        get() = isWriteSettingsEnabled && isDndPolicyEnabled
+
     val missingPermissionIds: Set<String>
         get() = buildSet {
             if (!isMicrophoneEnabled) add(PermissionGateIds.MICROPHONE)
@@ -71,9 +73,6 @@ data class PermissionStatusReport(
             if (!isBatteryOptimizationIgnored) add(PermissionGateIds.BATTERY)
             if (!isDefaultAssistantEnabled) add(PermissionGateIds.ASSISTANT)
         }
-
-    val allDirectApiPermissionsGranted: Boolean
-        get() = isWriteSettingsEnabled && isDndPolicyEnabled
 
     val missingDirectApiPermissionIds: Set<String>
         get() = buildSet {
@@ -116,7 +115,7 @@ object PermissionUtils {
         val overlayOn = isOverlayPermissionGranted(appCtx)
         val batteryUnrestricted = isBatteryOptimizationIgnored(appCtx)
         val writeSettingsOn = isWriteSettingsGranted(appCtx)
-        val dndPolicyOn = isDndPolicyGranted(appCtx)
+        val dndPolicyOn = isDndPolicyAccessGranted(appCtx)
         return PermissionStatusReport(
             isAccessibilityEnabled = accessibilityOn,
             isNotificationEnabled = notificationOn,
@@ -140,17 +139,17 @@ object PermissionUtils {
         }
     }
 
-    fun isDndPolicyGranted(context: Context): Boolean {
+    fun isDndPolicyAccessGranted(context: Context): Boolean {
         val appCtx = context.applicationContext ?: context
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
             runCatching { nm?.isNotificationPolicyAccessGranted == true }.getOrDefault(false)
         } else {
             true
         }
     }
 
-    fun createWriteSettingsIntent(context: Context): Intent {
+    fun buildWriteSettingsIntent(context: Context): Intent {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             Intent(
                 Settings.ACTION_MANAGE_WRITE_SETTINGS,
@@ -159,34 +158,42 @@ object PermissionUtils {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         } else {
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.fromParts("package", context.packageName, null)
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
     }
 
-    fun createDndPolicyIntent(context: Context): Intent {
+    fun buildDndPolicySettingsIntent(context: Context): Intent {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         } else {
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.fromParts("package", context.packageName, null)
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
     }
 
     fun openWriteSettingsDirect(context: Context) {
-        runCatching { context.startActivity(createWriteSettingsIntent(context)) }
-            .onFailure { openAppDetailsSettings(context) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val intent = buildWriteSettingsIntent(context)
+            runCatching { context.startActivity(intent) }
+                .onFailure { openAppDetailsSettings(context) }
+        } else {
+            openAppDetailsSettings(context)
+        }
     }
 
     fun openDndPolicySettingsDirect(context: Context) {
-        runCatching { context.startActivity(createDndPolicyIntent(context)) }
-            .onFailure { openAppDetailsSettings(context) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val intent = buildDndPolicySettingsIntent(context)
+            runCatching { context.startActivity(intent) }
+                .onFailure { openAppDetailsSettings(context) }
+        } else {
+            openAppDetailsSettings(context)
+        }
     }
 
     fun isBatteryOptimizationIgnored(context: Context): Boolean {
@@ -220,6 +227,9 @@ object PermissionUtils {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             if (runCatching { Settings.canDrawOverlays(appCtx) }.getOrDefault(false)) {
                 return true
+            }
+            if (Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
+                return false
             }
             // Android 8–15 quirk: Settings.canDrawOverlays() can lag immediately after granting in Settings while AppOps is already MODE_ALLOWED
             runCatching {

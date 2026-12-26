@@ -21,6 +21,7 @@ import android.view.Display
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.example.band.TapMindBluetoothBandManager
 import com.example.ai.AgentActionType
 import kotlinx.coroutines.CompletableDeferred
@@ -31,6 +32,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.util.concurrent.CopyOnWriteArrayList
 
 data class UiElementNode(
@@ -52,10 +56,33 @@ data class UiElementNode(
     val isCheckable: Boolean = false,
     val isChecked: Boolean = false,
     val isSelected: Boolean = false,
-    val nodeRef: AccessibilityNodeInfo
+    val nodeRef: AccessibilityNodeInfo,
+    val rawText: String = "",
+    val contentDesc: String = "",
+    val hintText: String = "",
+    val isEnabled: Boolean = true,
+    val isPassword: Boolean = false,
+    val roleDescription: String = "",
+    val rangeText: String = "",
+    val scrollActions: List<String> = emptyList(),
+    val regionZone: String = "",
+    val rowContext: String = ""
 ) {
     val centerX: Int get() = bounds.centerX()
     val centerY: Int get() = bounds.centerY()
+
+    fun shortClassType(): String {
+        val rawShort = className.substringAfterLast('.').ifBlank { "View" }
+        return when (rawShort) {
+            "AppCompatButton", "MaterialButton" -> "Button"
+            "AppCompatImageButton" -> "ImageButton"
+            "AppCompatEditText" -> "EditText"
+            "AppCompatTextView" -> "TextView"
+            "AppCompatCheckBox" -> "CheckBox"
+            "SwitchCompat", "SwitchMaterial" -> "Switch"
+            else -> rawShort
+        }
+    }
 
     fun semanticCategory(): String {
         val shortClass = className.substringAfterLast('.').lowercase()
@@ -125,27 +152,33 @@ data class ScreenUiSnapshot(
     val sensitiveReason: String? = null,
     val isOwnTapMindAppScreen: Boolean = false,
     val totalScrollSlices: Int = 1,
-    val fullPageHeightPx: Int = 0
+    val fullPageHeightPx: Int = 0,
+    val screenWidthPx: Int = 1080,
+    val screenHeightPx: Int = 2400,
+    val activityShortName: String = "",
+    val isKeyboardVisible: Boolean = false,
+    val hasDialogOverlay: Boolean = false,
+    val isScreenLoading: Boolean = false
 ) {
     /**
-     * Full Live Vision Trigger:
-     * - Returns `false` only on TapMind's own home UI screen.
-     * - Returns `true` on all external app screens so AI always sees both the complete live
-     *   Accessibility tree AND the annotated screen image (icons, toggle states, ads, thumbnails, visual layout).
+     * Zero-Vision-First Trigger:
+     * Screenshots are disabled by default so the agent runs purely from the compact JSON UI tree.
+     * Falls back to vision ONLY when the screen has 0 elements, last step failed, or stuck >= 2 turns.
      */
     fun needsVisionScreenshot(
         lastStepFailed: Boolean = false,
         identicalScreenCount: Int = 0,
-        stepNum: Int = 1
+        @Suppress("UNUSED_PARAMETER") stepNum: Int = 1
     ): Boolean {
         if (isOwnTapMindAppScreen) return false
-        return true
+        return elements.isEmpty() || lastStepFailed || identicalScreenCount >= 2
     }
 
-    fun toFormattedPrompt(previousElementLabels: Set<String> = emptySet()): String {
-        if (elements.isEmpty()) {
-            return "(Empty/loading screen. Use OPEN_APP, OPEN_URL, WAIT, or SCROLL.)"
-        }
+    fun toFormattedPrompt(
+        previousElementLabels: Set<String> = emptySet(),
+        lastActionWarning: String = "",
+        lastToast: String = ""
+    ): String {
         val visualOrdered = elements.sortedWith(
             compareBy<UiElementNode> { if (it.isBehindPopupLayer) 1 else 0 }
                 .thenBy { it.scrollSliceIndex }
@@ -156,55 +189,152 @@ data class ScreenUiSnapshot(
         val cleaned = mutableListOf<UiElementNode>()
         for (el in visualOrdered) {
             val cleanLbl = el.label.replace("\n", " ").trim()
-            if (cleanLbl.isBlank() && !el.isEditable && !el.isActionKeywordButton && !el.isClickable) continue
+            if (cleanLbl.isBlank() && !el.isEditable && !el.isActionKeywordButton && !el.isClickable && !el.isScrollable) {
+                continue
+            }
             val dedupKey = "${el.isBehindPopupLayer}:${el.scrollSliceIndex}:${cleanLbl.lowercase()}:${el.centerX / 20}:${el.centerY / 20}:${el.isEditable}"
             if (seenKeys.add(dedupKey)) {
                 cleaned.add(el)
             }
         }
         val finalElements = if (cleaned.isNotEmpty()) cleaned else visualOrdered
-        val inputs = finalElements.filter { !it.isBehindPopupLayer && it.semanticCategory() == "INPUT" }
-        val interactiveFg = finalElements.filter {
-            !it.isBehindPopupLayer &&
-                it.semanticCategory() != "INPUT" &&
-                (it.isClickable || it.isLongClickable || it.isActionKeywordButton)
-        }
-        val textFg = finalElements.filter {
-            !it.isBehindPopupLayer &&
-                it.semanticCategory() == "TEXT" &&
-                !it.isClickable && !it.isLongClickable && !it.isActionKeywordButton
-        }
-        val behindPopupElements = finalElements.filter { it.isBehindPopupLayer }
 
-        return buildString {
-            if (inputs.isNotEmpty()) {
-                append("INPUTS:\n")
-                inputs.forEach { el ->
-                    val isNew = previousElementLabels.isNotEmpty() && el.label.lowercase().trim() !in previousElementLabels
-                    append(el.toPromptLine(isNewOnScreen = isNew)).append('\n')
-                }
+        val effectiveWarning = lastActionWarning.ifBlank {
+            if (finalElements.isEmpty()) {
+                "Empty/loading screen. Use OPEN_APP, OPEN_URL, WAIT, or inspect_screen_vision."
+            } else {
+                ""
             }
-            if (interactiveFg.isNotEmpty()) {
-                append("INTERACTIVE:\n")
-                interactiveFg.forEach { el ->
-                    val isNew = previousElementLabels.isNotEmpty() && el.label.lowercase().trim() !in previousElementLabels
-                    append(el.toPromptLine(isNewOnScreen = isNew)).append('\n')
-                }
+        }
+
+        val rootJson = buildJsonObject {
+            put("app", packageName)
+            put("screen", "${screenWidthPx}x${screenHeightPx}")
+            if (activityShortName.isNotBlank()) put("activity", activityShortName)
+            if (isKeyboardVisible) put("keyboard", true)
+            if (isScreenLoading) put("loading", true)
+            if (hasDialogOverlay) put("has_dialog", true)
+            if (lastToast.isNotBlank()) put("last_toast", lastToast.take(160))
+            if (effectiveWarning.isNotBlank()) put("warning", effectiveWarning.take(180))
+
+            val prevLower = if (previousElementLabels.isEmpty()) {
+                emptySet()
+            } else {
+                previousElementLabels.map { it.lowercase() }.toSet()
             }
-            if (textFg.isNotEmpty()) {
-                append("TEXT:\n")
-                textFg.forEach { el ->
-                    val isNew = previousElementLabels.isNotEmpty() && el.label.lowercase().trim() !in previousElementLabels
-                    append(el.toPromptLine(isNewOnScreen = isNew)).append('\n')
+            put("elements", buildJsonArray {
+                for (el in finalElements) {
+                    val shortType = el.shortClassType()
+                    val cleanText = el.rawText.ifBlank { el.label }
+                        .replace("\n", " ")
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                        .take(100)
+                    val cleanDesc = el.contentDesc
+                        .replace("\n", " ")
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                        .take(100)
+                    val cleanHint = el.hintText
+                        .replace("\n", " ")
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                        .take(60)
+                    val cleanLabelLower = el.label.replace("\n", " ").trim().lowercase()
+                    val sigKey = "${el.viewIdName.lowercase()}|$cleanLabelLower|${shortType.lowercase()}"
+                    val isNew = prevLower.isNotEmpty() &&
+                        sigKey !in prevLower &&
+                        cleanLabelLower !in prevLower
+
+                    val actions = buildList {
+                        if (el.isClickable || el.isCheckable || el.isActionKeywordButton) add("click")
+                        if (el.isLongClickable) add("long_click")
+                        if (el.isEditable) add("type")
+                        if (el.scrollActions.isNotEmpty()) {
+                            addAll(el.scrollActions)
+                        } else if (el.isScrollable) {
+                            add("scroll")
+                        }
+                    }
+
+                    val hasState = el.isCheckable ||
+                        el.isSelected ||
+                        !el.isEnabled ||
+                        el.isFocused ||
+                        el.isPassword ||
+                        el.rangeText.isNotBlank()
+
+                    add(buildJsonObject {
+                        put("id", el.id)
+                        val typeWithRole = if (el.roleDescription.isNotBlank() &&
+                            !el.roleDescription.equals(shortType, ignoreCase = true)
+                        ) {
+                            "$shortType (${el.roleDescription})"
+                        } else {
+                            shortType
+                        }
+                        put("type", typeWithRole)
+                        if (cleanText.isNotBlank() &&
+                            !cleanText.startsWith("Icon/Button (", ignoreCase = true) &&
+                            !cleanText.equals(cleanDesc, ignoreCase = false)
+                        ) {
+                            put("text", cleanText)
+                        }
+                        if (cleanDesc.isNotBlank()) {
+                            put("desc", cleanDesc)
+                        }
+                        if (cleanHint.isNotBlank()) {
+                            put("hint", cleanHint)
+                        }
+                        val shortResId = el.viewIdName.substringAfterLast(":id/").trim()
+                        if (shortResId.isNotBlank()) {
+                            put("res_id", shortResId)
+                        }
+                        if (actions.isNotEmpty()) {
+                            put("actions", buildJsonArray { actions.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+                        }
+                        if (hasState) {
+                            put("state", buildJsonObject {
+                                if (el.isCheckable) put("checked", el.isChecked)
+                                if (el.isSelected) put("selected", true)
+                                if (!el.isEnabled) put("disabled", true)
+                                if (el.isFocused) put("focused", true)
+                                if (el.isPassword) put("pwd", true)
+                                if (el.rangeText.isNotBlank()) put("range", el.rangeText)
+                            })
+                        }
+                        put("bounds", buildJsonArray {
+                            add(kotlinx.serialization.json.JsonPrimitive(el.bounds.left))
+                            add(kotlinx.serialization.json.JsonPrimitive(el.bounds.top))
+                            add(kotlinx.serialization.json.JsonPrimitive(el.bounds.right))
+                            add(kotlinx.serialization.json.JsonPrimitive(el.bounds.bottom))
+                        })
+                        put("center", buildJsonArray {
+                            add(kotlinx.serialization.json.JsonPrimitive(el.centerX))
+                            add(kotlinx.serialization.json.JsonPrimitive(el.centerY))
+                        })
+                        if (el.regionZone.isNotBlank()) {
+                            put("zone", el.regionZone)
+                        }
+                        if (el.rowContext.isNotBlank()) {
+                            put("ctx", el.rowContext.take(64))
+                        }
+                        if (el.isBehindPopupLayer) {
+                            put("layer", "bg")
+                        } else if (hasDialogOverlay) {
+                            put("layer", "dialog")
+                        }
+                        if (el.scrollSliceIndex != 0) {
+                            put("scroll_slice", el.scrollSliceIndex)
+                        }
+                        if (isNew) {
+                            put("new", true)
+                        }
+                    })
                 }
-            }
-            if (behindPopupElements.isNotEmpty()) {
-                append("BEHIND_POPUP:\n")
-                behindPopupElements.forEach { el ->
-                    append(el.toPromptLine(isNewOnScreen = false)).append('\n')
-                }
-            }
-        }.trim()
+            })
+        }
+        return rootJson.toString()
     }
 }
 
@@ -259,6 +389,42 @@ class TapMindAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastWakeKeepAliveCheckMs: Long = 0L
 
+    @Volatile
+    private var currentActivityShortName: String = ""
+
+    @Volatile
+    private var lastToastText: String = ""
+
+    @Volatile
+    private var lastToastAtMs: Long = 0L
+
+    private val userAssistSeqCounter = java.util.concurrent.atomic.AtomicLong(0L)
+
+    @Volatile
+    var isHumanAssistWaitActive: Boolean = false
+
+    @Volatile
+    var lastUserAssistEventSummary: String = ""
+        private set
+
+    fun captureUserAssistInteractionSeq(): Long = userAssistSeqCounter.get()
+
+    private fun recordHumanAssistInteractionIfWaiting(pkg: String, event: AccessibilityEvent, kind: String) {
+        if (!isHumanAssistWaitActive) return
+        val label = (event.text?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotBlank() } }
+            ?.joinToString(" ")?.take(40)
+            ?: event.contentDescription?.toString()?.trim()?.take(40))
+            .orEmpty()
+        val appShort = pkg.substringAfterLast('.').takeIf { it.isNotBlank() } ?: "screen"
+        lastUserAssistEventSummary = if (label.isNotBlank()) {
+            "$kind '$label' ($appShort)"
+        } else {
+            "$kind ($appShort)"
+        }
+        lastUserInteractionTimestamp = System.currentTimeMillis()
+        userAssistSeqCounter.incrementAndGet()
+    }
+
     private fun markUiEventArrived() {
         lastUiEventTimestampMs = android.os.SystemClock.uptimeMillis()
         uiEventCounter.incrementAndGet()
@@ -298,20 +464,43 @@ class TapMindAccessibilityService : AccessibilityService() {
                     markUiEventArrived()
                 }
                 lastUserInteractionTimestamp = System.currentTimeMillis()
+                recordHumanAssistInteractionIfWaiting(pkg, event, "Scrolled")
             }
-            AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> {
+            AccessibilityEvent.TYPE_TOUCH_INTERACTION_START,
+            AccessibilityEvent.TYPE_TOUCH_INTERACTION_END -> {
                 lastUserInteractionTimestamp = System.currentTimeMillis()
+                recordHumanAssistInteractionIfWaiting(pkg, event, "Touched")
             }
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 if (pkg != packageName) {
+                    val clsShort = event.className?.toString()?.substringAfterLast('.')?.trim().orEmpty()
+                    if (clsShort.isNotBlank() &&
+                        !clsShort.endsWith("FrameLayout") &&
+                        !clsShort.endsWith("LinearLayout") &&
+                        !clsShort.endsWith("RelativeLayout") &&
+                        !clsShort.endsWith("ViewGroup")
+                    ) {
+                        currentActivityShortName = clsShort
+                    }
                     markUiEventArrived()
+                    recordHumanAssistInteractionIfWaiting(pkg, event, "Switched window")
                 }
                 maybeEnsureBackgroundWakeWordAlive()
             }
-            AccessibilityEvent.TYPE_VIEW_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                if (pkg != packageName) {
+                    markUiEventArrived()
+                }
+                recordHumanAssistInteractionIfWaiting(pkg, event, "Clicked")
+            }
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                if (pkg != packageName) {
+                    markUiEventArrived()
+                }
+                recordHumanAssistInteractionIfWaiting(pkg, event, "Typed")
+            }
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_SELECTED,
-            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 if (pkg != packageName) {
                     markUiEventArrived()
@@ -319,10 +508,26 @@ class TapMindAccessibilityService : AccessibilityService() {
             }
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
                 if (pkg != packageName) {
+                    val cls = event.className?.toString().orEmpty()
+                    val inlineText = event.text?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotBlank() } }
+                        ?.joinToString(" | ").orEmpty()
+                    if ((cls.contains("Toast", ignoreCase = true) || event.parcelableData == null) && inlineText.isNotBlank()) {
+                        lastToastText = inlineText.take(180)
+                        lastToastAtMs = System.currentTimeMillis()
+                    }
                     captureIncomingNotificationEvent(pkg, event)
                 }
             }
         }
+    }
+
+    fun getRecentToastSummary(maxAgeMs: Long = 6000L): String {
+        val now = System.currentTimeMillis()
+        if (lastToastText.isNotBlank() && (now - lastToastAtMs) in 0L..maxAgeMs) {
+            return lastToastText
+        }
+        val freshNotif = recentNotifications.firstOrNull { (now - it.timestampMs) in 0L..maxAgeMs }
+        return freshNotif?.content?.take(140).orEmpty()
     }
 
     private fun captureIncomingNotificationEvent(pkg: String, event: AccessibilityEvent) {
@@ -1122,18 +1327,25 @@ class TapMindAccessibilityService : AccessibilityService() {
     fun captureScreenSnapshot(): ScreenUiSnapshot {
         val activeRoot = rootInActiveWindow
         val activeRootPkg = activeRoot?.packageName?.toString().orEmpty()
+        val screenMetrics = resources.displayMetrics
+        val screenWidth = screenMetrics.widthPixels.coerceAtLeast(1)
+        val screenHeight = screenMetrics.heightPixels.coerceAtLeast(1)
 
+        var keyboardVisible = false
         val allRoots = buildList {
             if (activeRoot != null && activeRootPkg != packageName) {
                 add(activeRoot)
             }
             runCatching {
-                windows
+                val activeWindows = windows
+                keyboardVisible = activeWindows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
+                activeWindows
                     ?.filter { win ->
-                        win.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+                        win.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                            win.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD
                     }
                     ?.sortedWith(
-                        compareByDescending<android.view.accessibility.AccessibilityWindowInfo> { it.isFocused || it.isActive }
+                        compareByDescending<AccessibilityWindowInfo> { it.isFocused || it.isActive }
                             .thenByDescending { it.layer }
                     )
                     ?.forEach { win ->
@@ -1153,38 +1365,99 @@ class TapMindAccessibilityService : AccessibilityService() {
                 packageName = if (isCurrentlyInsideTapMind) "tapmind_chat_screen (use OPEN_APP or OPEN_URL first)" else lastKnownPackage.ifBlank { "unknown" },
                 elements = emptyList(),
                 isSensitiveScreen = false,
-                isOwnTapMindAppScreen = isCurrentlyInsideTapMind
+                isOwnTapMindAppScreen = isCurrentlyInsideTapMind,
+                screenWidthPx = screenWidth,
+                screenHeightPx = screenHeight,
+                activityShortName = currentActivityShortName,
+                isKeyboardVisible = keyboardVisible
             )
         }
 
         val primaryRoot = allRoots.first()
         runCatching { primaryRoot.refresh() }
         val activePkg = primaryRoot.packageName?.toString().orEmpty().ifBlank { lastKnownPackage }
+        val hasDialogOverlay = allRoots.size > 1
         val collected = mutableListOf<UiElementNode>()
         var nextId = 1
         var sensitiveDetected = false
         var sensitiveReason: String? = null
+        var loadingDetected = false
 
-        val screenMetrics = resources.displayMetrics
-        val screenWidth = screenMetrics.widthPixels
-        val screenHeight = screenMetrics.heightPixels
+        fun computeRegionZone(rect: Rect): String {
+            val cx = rect.centerX()
+            val cy = rect.centerY()
+            val topBand = (screenHeight * 0.12f).toInt()
+            val bottomBand = (screenHeight * 0.87f).toInt()
+            val isSmallFab = rect.width() in 80..260 && rect.height() in 80..260 &&
+                cy >= (screenHeight * 0.72f).toInt() && cx >= (screenWidth * 0.68f).toInt()
+            if (isSmallFab) return "fab"
+            return when {
+                cy < topBand -> "top_bar"
+                cy > bottomBand -> "bottom_bar"
+                cx < screenWidth / 3 && cy < screenHeight / 2 -> "top_left"
+                cx > (screenWidth * 2) / 3 && cy < screenHeight / 2 -> "top_right"
+                cx < screenWidth / 3 -> "mid_left"
+                cx > (screenWidth * 2) / 3 -> "mid_right"
+                else -> "center"
+            }
+        }
+
+        fun extractScrollDirections(node: AccessibilityNodeInfo): List<String> {
+            if (!node.isScrollable && node.actionList.none {
+                    it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ||
+                        it.id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                }
+            ) {
+                return emptyList()
+            }
+            val ids = node.actionList.map { it.id }.toSet()
+            val canFwd = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD in ids
+            val canBwd = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD in ids
+            val canDown = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id in ids
+            val canUp = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id in ids
+            val canLeft = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id in ids
+            val canRight = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id in ids
+            val out = mutableListOf<String>()
+            when {
+                canDown && canUp -> out.add("scroll_v_both")
+                canDown -> out.add("scroll_v_down")
+                canUp -> out.add("scroll_v_up")
+                canFwd && canBwd -> out.add("scroll_both")
+                canFwd -> out.add("scroll_down")
+                canBwd -> out.add("scroll_up")
+            }
+            if (canLeft || canRight) {
+                out.add("scroll_h")
+            }
+            if (out.isEmpty() && node.isScrollable) {
+                out.add("scroll")
+            }
+            return out
+        }
 
         fun traverse(
             node: AccessibilityNodeInfo?,
             depth: Int,
-            parentClickable: Boolean,
             isBehindPopup: Boolean,
-            layerPkg: String
+            layerPkg: String,
+            ancestorMergedTexts: Set<String>
         ) {
             if (node == null || depth > 80) return
             if (!node.isVisibleToUser && !isBehindPopup) return
 
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-            if (rect.width() <= 2 || rect.height() <= 2) return
-            if (rect.right < 0 || rect.bottom < 0 || rect.left > screenWidth || rect.top > screenHeight) {
+            val rawRect = Rect()
+            node.getBoundsInScreen(rawRect)
+            if (rawRect.width() <= 2 || rawRect.height() <= 2) return
+            if (rawRect.right <= 0 || rawRect.bottom <= 0 || rawRect.left >= screenWidth || rawRect.top >= screenHeight) {
                 return
             }
+            val rect = Rect(
+                rawRect.left.coerceIn(0, screenWidth),
+                rawRect.top.coerceIn(0, screenHeight),
+                rawRect.right.coerceIn(0, screenWidth),
+                rawRect.bottom.coerceIn(0, screenHeight)
+            )
+            if (rect.width() <= 4 || rect.height() <= 4) return
 
             if (node.isPassword) {
                 sensitiveDetected = true
@@ -1202,9 +1475,24 @@ class TapMindAccessibilityService : AccessibilityService() {
             val tooltipText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 node.tooltipText?.toString()?.trim().orEmpty()
             } else ""
+            val roleDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                runCatching { node.extras?.getCharSequence("AccessibilityNodeInfo.roleDescription")?.toString()?.trim().orEmpty() }
+                    .getOrDefault("")
+            } else ""
+            val rangeStr = runCatching {
+                val r = node.rangeInfo ?: return@runCatching ""
+                if (r.max > r.min) "${r.current.toInt()}/${r.max.toInt()}" else ""
+            }.getOrDefault("")
             val viewId = node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty()
             val className = node.className?.toString().orEmpty()
             val shortClass = className.substringAfterLast('.').ifBlank { "View" }
+
+            if (shortClass.contains("ProgressBar", ignoreCase = true) ||
+                viewId.contains("loading", ignoreCase = true) ||
+                viewId.contains("spinner", ignoreCase = true)
+            ) {
+                loadingDetected = true
+            }
 
             val isEditable = node.isEditable ||
                 className.contains("EditText", ignoreCase = true) ||
@@ -1215,10 +1503,18 @@ class TapMindAccessibilityService : AccessibilityService() {
             val isLongClickable = node.isLongClickable ||
                 node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_LONG_CLICK }
             val isScrollable = node.isScrollable
+            val scrollActions = extractScrollDirections(node)
+            val isButtonClass = shortClass.endsWith("Button", ignoreCase = true) ||
+                shortClass.endsWith("Chip", ignoreCase = true)
+            val effectiveClickable = directClickable || isButtonClass
 
-            val aggregatedChildText = if ((directClickable || ownText.isBlank()) && ownDesc.isBlank()) {
-                collectDescendantText(node, maxDepth = 5)
-            } else ""
+            // Safe Child-Text Merging: merge ONLY non-interactive children into clickable parents so interactive icons remain separate #ids!
+            val mergedChildParts = if ((effectiveClickable || isLongClickable) && ownText.isBlank() && ownDesc.isBlank()) {
+                collectNonInteractiveDescendantTextParts(node, maxDepth = 4)
+            } else {
+                emptyList()
+            }
+            val aggregatedChildText = mergedChildParts.joinToString(" • ")
 
             val displayLabel = buildString {
                 when {
@@ -1234,23 +1530,46 @@ class TapMindAccessibilityService : AccessibilityService() {
                 }
             }.trim()
 
-            val isButtonClass = shortClass.endsWith("Button", ignoreCase = true) ||
-                shortClass.endsWith("Chip", ignoreCase = true)
-            val effectiveClickable = directClickable || isButtonClass || (parentClickable && displayLabel.isNotBlank())
+            val isGenericScrollContainerOnly = isScrollable &&
+                !effectiveClickable &&
+                !isEditable &&
+                !isLongClickable &&
+                ownText.isBlank() &&
+                ownDesc.isBlank()
 
-            val isInteractiveControl = (directClickable || isLongClickable) &&
-                rect.width() <= (screenWidth * 0.95).toInt() &&
-                rect.height() <= (screenHeight * 0.55).toInt()
-            val shouldInclude = isEditable ||
-                isButtonClass ||
-                displayLabel.isNotBlank() ||
-                viewId.isNotBlank() ||
-                isInteractiveControl
+            val isInteractiveControl = (effectiveClickable || isLongClickable) &&
+                rect.width() <= (screenWidth * 0.98).toInt() &&
+                rect.height() <= (screenHeight * 0.65).toInt()
+
+            val isNonInteractiveContextText = !effectiveClickable && !isEditable && !isLongClickable &&
+                (ownText.isNotBlank() || ownDesc.isNotBlank())
+            val normalizedTextKey = ownText.ifBlank { ownDesc }.lowercase().trim()
+            val alreadyMergedIntoClickableParent = isNonInteractiveContextText &&
+                normalizedTextKey.isNotBlank() &&
+                normalizedTextKey in ancestorMergedTexts
+
+            val shouldInclude = !alreadyMergedIntoClickableParent && (
+                isEditable ||
+                    isButtonClass ||
+                    isInteractiveControl ||
+                    isGenericScrollContainerOnly ||
+                    (isNonInteractiveContextText && displayLabel.isNotBlank())
+                )
 
             if (shouldInclude) {
                 val resolvedLabel = displayLabel.ifBlank {
-                    viewId.ifBlank { "Icon/Button ($shortClass)" }
+                    when {
+                        viewId.isNotBlank() -> viewId
+                        isGenericScrollContainerOnly -> "Scrollable ($shortClass)"
+                        else -> "Icon/Button ($shortClass)"
+                    }
                 }
+                val labeledByText = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
+                        node.labeledBy?.text?.toString()?.trim().orEmpty()
+                    } else ""
+                }.getOrDefault("")
+
                 val existingIndex = collected.indexOfFirst { existing ->
                     existing.isBehindPopupLayer == isBehindPopup &&
                         existing.label.equals(resolvedLabel, ignoreCase = true) &&
@@ -1278,22 +1597,38 @@ class TapMindAccessibilityService : AccessibilityService() {
                             isCheckable = node.isCheckable,
                             isChecked = node.isChecked,
                             isSelected = node.isSelected,
-                            nodeRef = node
+                            nodeRef = node,
+                            rawText = ownText.ifBlank { aggregatedChildText },
+                            contentDesc = ownDesc.ifBlank { tooltipText },
+                            hintText = hintText,
+                            isEnabled = node.isEnabled,
+                            isPassword = node.isPassword,
+                            roleDescription = roleDesc,
+                            rangeText = rangeStr,
+                            scrollActions = scrollActions,
+                            regionZone = computeRegionZone(rect),
+                            rowContext = labeledByText
                         )
                     )
-                } else if (directClickable && !collected[existingIndex].isClickable) {
+                } else if (effectiveClickable && !collected[existingIndex].isClickable) {
                     val old = collected[existingIndex]
                     collected[existingIndex] = old.copy(isClickable = true, nodeRef = node)
                 }
+            }
+
+            val nextAncestorMerged = if (mergedChildParts.isNotEmpty()) {
+                ancestorMergedTexts + mergedChildParts.map { it.lowercase().trim() }
+            } else {
+                ancestorMergedTexts
             }
 
             for (i in 0 until node.childCount) {
                 traverse(
                     node = node.getChild(i),
                     depth = depth + 1,
-                    parentClickable = directClickable || parentClickable,
                     isBehindPopup = isBehindPopup,
-                    layerPkg = layerPkg
+                    layerPkg = layerPkg,
+                    ancestorMergedTexts = nextAncestorMerged
                 )
             }
         }
@@ -1303,11 +1638,31 @@ class TapMindAccessibilityService : AccessibilityService() {
             traverse(
                 node = rootNode,
                 depth = 0,
-                parentClickable = false,
                 isBehindPopup = layerIdx > 0,
-                layerPkg = layerPkg
+                layerPkg = layerPkg,
+                ancestorMergedTexts = emptySet()
             )
         }
+
+        // Row-context enrichment: attach same-band label context to switches/checkboxes/unnamed controls
+        for (i in collected.indices) {
+            val el = collected[i]
+            if (el.rowContext.isBlank() && (el.isCheckable || el.label.startsWith("Icon/Button") || el.label.equals(el.viewIdName, true))) {
+                val siblingCtx = collected.firstOrNull { other ->
+                    other.id != el.id &&
+                        other.isBehindPopupLayer == el.isBehindPopupLayer &&
+                        !other.isCheckable &&
+                        other.label.isNotBlank() &&
+                        !other.label.startsWith("Icon/Button") &&
+                        kotlin.math.abs(other.centerY - el.centerY) <= 36 &&
+                        other.centerX < el.bounds.left
+                }?.label
+                if (!siblingCtx.isNullOrBlank()) {
+                    collected[i] = el.copy(rowContext = siblingCtx.take(64))
+                }
+            }
+        }
+
         latestSnapshotElements = collected.associateBy { it.id }
 
         return ScreenUiSnapshot(
@@ -1315,7 +1670,13 @@ class TapMindAccessibilityService : AccessibilityService() {
             elements = collected,
             isSensitiveScreen = sensitiveDetected,
             sensitiveReason = sensitiveReason,
-            isOwnTapMindAppScreen = false
+            isOwnTapMindAppScreen = false,
+            screenWidthPx = screenWidth,
+            screenHeightPx = screenHeight,
+            activityShortName = currentActivityShortName,
+            isKeyboardVisible = keyboardVisible,
+            hasDialogOverlay = hasDialogOverlay,
+            isScreenLoading = loadingDetected
         )
     }
 
@@ -1461,31 +1822,40 @@ class TapMindAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun collectDescendantText(node: AccessibilityNodeInfo?, maxDepth: Int): String {
-        if (node == null || maxDepth < 0) return ""
+    private fun collectNonInteractiveDescendantTextParts(node: AccessibilityNodeInfo?, maxDepth: Int): List<String> {
+        if (node == null || maxDepth < 0) return emptyList()
         val parts = mutableListOf<String>()
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
             if (!child.isVisibleToUser) continue
+            // Never swallow interactive children (avatars, ⋮ menus, subscribe/call/delete buttons)
+            val childInteractive = child.isClickable ||
+                child.isEditable ||
+                child.isCheckable ||
+                child.isLongClickable ||
+                child.actionList.any {
+                    it.id == AccessibilityNodeInfo.ACTION_CLICK ||
+                        it.id == AccessibilityNodeInfo.ACTION_SET_TEXT
+                }
+            if (childInteractive) continue
+
             val t = child.text?.toString()?.trim().orEmpty()
             val d = child.contentDescription?.toString()?.trim().orEmpty()
             if (t.isNotBlank()) parts.add(t)
             else if (d.isNotBlank()) parts.add(d)
             if (maxDepth > 0 && child.childCount > 0) {
-                val sub = collectDescendantText(child, maxDepth - 1)
-                if (sub.isNotBlank()) parts.add(sub)
+                parts.addAll(collectNonInteractiveDescendantTextParts(child, maxDepth - 1))
             }
         }
-        return parts.distinct().joinToString(" • ")
+        return parts.distinct()
     }
 
     /**
-     * Direct 1-Shot Physical Master Click Engine (Zero Silent No-Ops on Chrome & Permission Dialogs):
-     * 1. Live Node Refresh: Refreshes `nodeRef` (or re-matches in the live UI tree by viewId/label/proximity if the screen re-rendered while AI was thinking) so coordinates are always 100% live.
-     * 2. Exact Visual Center: Computes the exact live center of the button/control (never tapping dead padding or off-bounds children).
-     * 3. Direct Unobstructed Physical Finger Tap FIRST:
-     *    - Detaches the Top HUD Overlay completely from `WindowManager` (`removeViewImmediate`), waits for SurfaceFlinger compositor clearance so Android 12–16's `FLAG_WINDOW_IS_PARTIALLY_OBSCURED` / `filterTouchesWhenObscured` NEVER drops clicks on Chrome or Android PermissionController dialogs, and delivers ONE crisp 110ms human physical finger tap directly on target!
-     *    - Only falls back to Accessibility `ACTION_CLICK` if the OS gesture dispatcher itself rejected the physical touch.
+     * Closed-Loop Exact Click Engine:
+     * - Brings off-screen or scrolled-slice targets into view.
+     * - Refreshes nodeRef and verifies coordinate drift so stale scrolling nodes never click the wrong row.
+     * - When `forcePhysicalTouch == false`, tries `ACTION_CLICK` first then falls back to `dispatchGesture` tap;
+     *   when `forcePhysicalTouch == true`, tries unobstructed physical finger tap first then falls back to `ACTION_CLICK`.
      */
     suspend fun clickElementExact(elementId: Int, forcePhysicalTouch: Boolean = true): Boolean {
         var initialTarget = latestSnapshotElements[elementId] ?: run {
@@ -1493,8 +1863,6 @@ class TapMindAccessibilityService : AccessibilityService() {
             latestSnapshotElements[elementId]
         } ?: return false
 
-        // Step 0: If the selected element #ID came from a scrolled slice of the Full-Page Screenshot
-        // (`scrollSliceIndex != 0`), automatically scroll the exact required slices/pixels to bring it into the live viewport!
         if (initialTarget.scrollSliceIndex != 0) {
             val broughtIntoView = scrollToBringFullPageElementIntoView(initialTarget)
             if (broughtIntoView != null) {
@@ -1502,7 +1870,6 @@ class TapMindAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Step 1: Ensure element is comfortably inside viewport if partially clipped, then refresh hit point
         initialTarget.nodeRef.let { node ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 runCatching {
@@ -1515,9 +1882,12 @@ class TapMindAccessibilityService : AccessibilityService() {
         val tapX = resolvedTarget.second
         val tapY = resolvedTarget.third
 
-        // Step 2: Direct Unobstructed Physical Master Finger Tap in 1 Shot FIRST!
-        // Works cleanly on Chrome permission prompts, Android PermissionController ("Allow" / "While using the app"),
-        // WebViews, Compose, Flutter, and native Android buttons with zero obscured-window blocking.
+        if (!forcePhysicalTouch && liveNode != null) {
+            if (performNodeAndHierarchyActionClick(liveNode)) {
+                return true
+            }
+        }
+
         val physicalTapOk = dispatchMasterPhysicalTapWithHudClearance(
             x = tapX,
             y = tapY,
@@ -1527,10 +1897,6 @@ class TapMindAccessibilityService : AccessibilityService() {
             return true
         }
 
-        // Step 3: Fallback to Accessibility ACTION_CLICK ONLY if gesture dispatcher rejected physical touch
-        if (liveNode != null && !forcePhysicalTouch) {
-            return performNodeAndHierarchyActionClick(liveNode)
-        }
         if (liveNode != null) {
             Log.w(TAG, "MasterClick: Physical gesture was rejected on [$elementId] '${initialTarget.label}', falling back to ACTION_CLICK")
             return performNodeAndHierarchyActionClick(liveNode)
@@ -1538,10 +1904,6 @@ class TapMindAccessibilityService : AccessibilityService() {
         return false
     }
 
-    /**
-     * Automatically scrolls the exact number of slices (`target.scrollSliceIndex`) or pixel delta (`target.scrollDeltaPx`)
-     * to bring an off-screen element from the Full-Page Stitched Screenshot directly into the live viewport!
-     */
     private suspend fun scrollToBringFullPageElementIntoView(target: UiElementNode): UiElementNode? {
         val stepsNeeded = kotlin.math.abs(target.scrollSliceIndex).coerceIn(1, 30)
         val dir = if (target.scrollSliceIndex > 0) "DOWN" else "UP"
@@ -1569,8 +1931,7 @@ class TapMindAccessibilityService : AccessibilityService() {
 
     /**
      * Refreshes the target AccessibilityNodeInfo and calculates the best inner visual tap point `(x, y)`.
-     * If the original node reference became stale while AI was thinking, re-locates the matching live element
-     * on screen by `viewIdName`, `label`, and coordinate proximity.
+     * Checks coordinate drift (> 45px) and label consistency so dynamic/scrolling screens never tap a wrong item.
      */
     private fun resolveFreshTargetNodeAndHitPoint(target: UiElementNode): Triple<AccessibilityNodeInfo?, Float, Float> {
         val dm = resources.displayMetrics
@@ -1586,10 +1947,12 @@ class TapMindAccessibilityService : AccessibilityService() {
                 freshRect.centerX() in 1 until screenW &&
                 freshRect.centerY() in 1 until screenH
         }.getOrDefault(false)
+        val driftedTooFar = hasValidBounds && kotlin.math.hypot(
+            (freshRect.centerX() - target.centerX).toDouble(),
+            (freshRect.centerY() - target.centerY).toDouble()
+        ) > 45.0
 
-        if (!hasValidBounds) {
-            // Re-scan current live screen to find the updated node if UI re-rendered.
-            // Never jump to a different RecyclerView row just because they share the same viewIdName!
+        if (!hasValidBounds || driftedTooFar) {
             val freshSnap = captureScreenSnapshot()
             val hasMeaningfulLabel = target.label.isNotBlank() && !target.label.startsWith("Icon/Button", ignoreCase = true)
             val bestLiveMatch = freshSnap.elements
@@ -1615,12 +1978,11 @@ class TapMindAccessibilityService : AccessibilityService() {
             if (bestLiveMatch != null) {
                 activeNode = bestLiveMatch.nodeRef
                 freshRect.set(bestLiveMatch.bounds)
-            } else {
+            } else if (!hasValidBounds) {
                 freshRect.set(target.bounds)
             }
         }
 
-        // Tap the exact visual center of the AI-chosen element directly (never hijack to child(0) like avatar/menu/checkbox!)
         val finalTapX = freshRect.exactCenterX().coerceIn(12f, (screenW - 12).toFloat())
         val finalTapY = freshRect.exactCenterY().coerceIn(12f, (screenH - 12).toFloat())
         return Triple(activeNode, finalTapX, finalTapY)
@@ -1932,6 +2294,45 @@ class TapMindAccessibilityService : AccessibilityService() {
             captureScreenSnapshot()
         }
         return fallbackMoved
+    }
+
+    suspend fun scrollToFindText(
+        targetText: String,
+        direction: String = "DOWN",
+        maxSwipes: Int = 4
+    ): UiElementNode? {
+        val needle = targetText.trim()
+        if (needle.isBlank()) return null
+
+        fun matchElement(snap: ScreenUiSnapshot): UiElementNode? {
+            return snap.elements.firstOrNull { el ->
+                !el.isBehindPopupLayer && (
+                    el.label.contains(needle, ignoreCase = true) ||
+                        el.rawText.contains(needle, ignoreCase = true) ||
+                        el.contentDesc.contains(needle, ignoreCase = true) ||
+                        el.rowContext.contains(needle, ignoreCase = true)
+                    )
+            }
+        }
+
+        val initialSnap = captureScreenSnapshot()
+        matchElement(initialSnap)?.let { return it }
+
+        var lastFingerprint = initialSnap.elements.take(20).joinToString("|") { "${it.label}@${it.centerY / 16}" }
+        val boundedSwipes = maxSwipes.coerceIn(1, 8)
+        for (attempt in 1..boundedSwipes) {
+            val moved = performScrollGesture(direction = direction, scrollSteps = 1)
+            if (!moved) break
+            awaitUiEventOrChangeFast(120L)
+            val snap = captureScreenSnapshot()
+            matchElement(snap)?.let { return it }
+            val currentFingerprint = snap.elements.take(20).joinToString("|") { "${it.label}@${it.centerY / 16}" }
+            if (currentFingerprint == lastFingerprint) {
+                break
+            }
+            lastFingerprint = currentFingerprint
+        }
+        return null
     }
 
     /**

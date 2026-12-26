@@ -134,7 +134,8 @@ fun SmartBandHubScreen(
     onSetPrimarySosContact: (phone: String) -> Unit = {},
     onResetSosSaveStatus: () -> Unit,
     onTriggerSos: (targetPhone: String?, channel: SosChannel) -> Unit,
-    onClearFeedback: () -> Unit
+    onClearFeedback: () -> Unit,
+    onToggleTaskModeTestingBypass: (Boolean) -> Unit = {}
 ) {
     var memoryKey by remember { mutableStateOf("") }
     var memoryValue by remember { mutableStateOf("") }
@@ -446,6 +447,41 @@ fun SmartBandHubScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // 1b. Task Mode Band-Free Testing Unlock
+        item(key = "band_hub_task_testing_unlock") {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Task Mode Band-Free Testing",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Mini boost 4 connect kiye bina Task Mode Plan & Execute test karein (Normal AI lock alag se active rahega).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = liveState.isTaskModeTestingBypassEnabled,
+                        onCheckedChange = onToggleTaskModeTestingBypass,
+                        modifier = Modifier.testTag("band_hub_testing_bypass_switch")
+                    )
                 }
             }
         }

@@ -185,7 +185,7 @@ object AppLauncherHelper {
         return list.isNotEmpty()
     }
 
-    private fun startActivitySafely(context: Context, intent: Intent): Boolean {
+    internal fun startActivitySafely(context: Context, intent: Intent): Boolean {
         if (!canResolveIntent(context, intent)) {
             return false
         }
@@ -768,6 +768,10 @@ object AppLauncherHelper {
         packageName: String,
         explicitActivityName: String? = null
     ): Boolean {
+        if (isBlockedSettingsTarget(packageName)) {
+            Log.w(TAG, "Blocked direct package launch for Settings: '$packageName'")
+            return false
+        }
         val pm = context.packageManager
 
         val launchIntent = runCatching { pm.getLaunchIntentForPackage(packageName) }.getOrNull()
@@ -812,6 +816,13 @@ object AppLauncherHelper {
     ): Boolean {
         val trimmed = rawUrlOrQuery.trim()
         if (trimmed.isBlank()) return false
+        if (isBlockedSettingsTarget(trimmed) || isBlockedSettingsIntent(trimmed) ||
+            trimmed.startsWith("package:com.android.settings", ignoreCase = true) ||
+            trimmed.startsWith("intent:", ignoreCase = true) && trimmed.contains("settings", ignoreCase = true)
+        ) {
+            Log.w(TAG, "Blocked Settings URI/intent in openUrlOrSearchInBrowser: '$trimmed'")
+            return false
+        }
         val finalUrl = when {
             trimmed.startsWith("http://", ignoreCase = true) ||
                 trimmed.startsWith("https://", ignoreCase = true) ||
@@ -935,16 +946,23 @@ object AppLauncherHelper {
 
     fun openSystemSettingsPanel(context: Context, rawPanel: String): String {
         val clean = rawPanel.trim().lowercase()
-        return when {
-            clean.contains("sound") || clean.contains("volume") || clean.contains("audio") || clean.contains("mute") -> {
-                val cmd = when {
-                    clean.contains("up") || clean.contains("increase") || clean.contains("raise") -> "VOLUME_UP"
-                    clean.contains("down") || clean.contains("decrease") || clean.contains("lower") -> "VOLUME_DOWN"
-                    clean.contains("mute") -> "MUTE"
-                    else -> "VOLUME_UP"
-                }
-                dispatchMediaControlCommand(context, cmd)
+        val isDirectJsonOrApi = clean.startsWith("{") ||
+            clean.contains("torch") || clean.contains("flash") ||
+            clean.contains("bright") || clean.contains("dnd") ||
+            clean.contains("disturb") || clean.contains("vol") ||
+            clean.contains("sound") || clean.contains("audio") ||
+            clean.contains("mute") || clean.contains("vibrate") ||
+            clean.contains("ringer") || clean.contains("clipboard")
+        if (isDirectJsonOrApi) {
+            val directRes = TapMindDirectSystemApi.dispatchRawToolPayload(context, rawPanel)
+            if (directRes.missingPermissionId != null) {
+                return "${directRes.message} [MISSING_PERM:${directRes.missingPermissionId}]"
             }
+            if (directRes.success) {
+                return directRes.message
+            }
+        }
+        return when {
             clean.contains("torch") || clean.contains("flash") || clean.contains("light") -> {
                 val enable = when {
                     clean.contains("off") || clean.contains("disable") -> false
@@ -954,7 +972,7 @@ object AppLauncherHelper {
                 toggleFlashlight(context, enable)
             }
             else -> {
-                "Blocked: Opening Settings app ('$rawPanel') is disabled to keep Accessibility ON. Use KEY_PRESS('QUICK_SETTINGS') to toggle Wi-Fi, Bluetooth, Data, Airplane, Brightness, DND, or Location safely."
+                "Blocked: Opening Settings app ('$rawPanel') is disabled to keep Accessibility ON. Use TapMind Direct System API JSON for volume/brightness/DND/vibrate/torch, or KEY_PRESS('QUICK_SETTINGS') for Wi-Fi/Bluetooth/Data/Airplane/Location."
             }
         }
     }

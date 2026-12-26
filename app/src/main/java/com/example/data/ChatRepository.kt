@@ -422,10 +422,7 @@ class ChatRepository(private val chatDao: ChatDao) {
             .filter {
                 it.sender == "USER" ||
                     it.sender == "NORMAL_AI" ||
-                    (it.sender == "SYSTEM" && (
-                        it.actionBadge?.startsWith("DOST") == true ||
-                            it.actionBadge?.startsWith("TASK CHAT") == true
-                        ))
+                    (it.sender == "SYSTEM" && it.actionBadge?.startsWith("DOST") == true)
             }
             .take(limit)
             .reversed()

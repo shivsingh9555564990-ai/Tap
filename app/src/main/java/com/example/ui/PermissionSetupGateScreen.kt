@@ -29,7 +29,9 @@ import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.Assistant
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LocationOn
@@ -37,8 +39,6 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.BrightnessHigh
-import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -177,16 +177,16 @@ fun PermissionSetupGateScreen(
         GatePermissionItem(
             id = PermissionGateIds.WRITE_SETTINGS,
             title = "9. Modify System Settings (Direct Brightness)",
-            description = "Bina Settings khole background me exact screen brightness set karne ke liye.",
-            actionLabel = "Allow Settings",
+            description = "AI bina Settings khole background me screen brightness aur auto-brightness seedha badal sake.",
+            actionLabel = "Allow Write",
             isGranted = permissionStatus.isWriteSettingsEnabled,
-            icon = Icons.Default.BrightnessHigh,
+            icon = Icons.Default.Brightness6,
             onFixClick = onOpenWriteSettings
         ),
         GatePermissionItem(
             id = PermissionGateIds.DND_POLICY,
-            title = "10. Do Not Disturb Access (Direct DND)",
-            description = "Bina Settings khole background me DND, Silent aur Vibrate control karne ke liye.",
+            title = "10. Do Not Disturb Access (Direct Sound/DND)",
+            description = "AI bina Settings khole background me Silent/Vibrate mode aur DND set kar sake.",
             actionLabel = "Allow DND",
             isGranted = permissionStatus.isDndPolicyEnabled,
             icon = Icons.Default.DoNotDisturbOn,

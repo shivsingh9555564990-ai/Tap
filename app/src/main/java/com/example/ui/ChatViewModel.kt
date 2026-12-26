@@ -17,6 +17,7 @@ import com.example.agent.PermissionStatusReport
 import com.example.agent.PermissionUtils
 import com.example.agent.TapMindAgentService
 import com.example.agent.TapMindAppMode
+import com.example.agent.TaskSubMode
 import com.example.agent.TranslatorDirection
 import com.example.ai.AiProviderConfig
 import com.example.ai.AiProviderConfigStore
@@ -126,6 +127,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val providerStatusMessage: StateFlow<String> = _providerStatusMessage.asStateFlow()
 
     private var modelFetchJob: Job? = null
+    private var planModelFetchJob: Job? = null
     private val configMutationEpoch = AtomicLong(0L)
 
     private val _sosContacts = MutableStateFlow(TapMindUtilityEngine.getSosContacts(application))
@@ -175,12 +177,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val initialGeminiNormalModels = initialCfg.geminiNormalProfile.cachedFetchedModels.ifEmpty {
             listOfNotNull(initialCfg.geminiNormalProfile.selectedModel.takeIf { it.isNotBlank() })
         }
+        val initialGeminiPlanModels = AiProviderConfig.rankPlanFlashModels(
+            initialCfg.geminiPlanProfile.cachedFetchedModels.ifEmpty {
+                listOfNotNull(initialCfg.geminiPlanProfile.selectedModel.takeIf { it.isNotBlank() })
+            }
+        )
         val initialCustomModels = initialCfg.customBaseUrlProfile.cachedFetchedModels.ifEmpty {
             listOfNotNull(initialCfg.customBaseUrlProfile.selectedModel.takeIf { it.isNotBlank() })
         }
         _fetchedModelsByProvider.value = mapOf(
             AiProviderMode.GROQ_API to initialGroqModels,
             AiProviderMode.GEMINI_API to initialGeminiNormalModels,
+            AiProviderMode.GEMINI_PLAN_MODE to initialGeminiPlanModels,
             AiProviderMode.CUSTOM_BASE_URL to initialCustomModels
         )
         AgentRuntimeState.ensureVaultLoaded(application)
@@ -254,6 +262,30 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         _fetchedModelsByProvider.value = _fetchedModelsByProvider.value + (activeMode to liveModels)
                     }
                 }
+                if (cfg.geminiPlanProfile.primaryApiKey().isNotBlank()) {
+                    val planRes = com.example.ai.TapMindDirectAiFallback.fetchGeminiNormalModels(
+                        apiKeys = cfg.geminiPlanProfile.apiKeys,
+                        selectedKeyIndex = cfg.geminiPlanProfile.selectedKeyIndex
+                    ).getOrNull()
+                    if (planRes != null && initEpoch == configMutationEpoch.get()) {
+                        val rankedFlash = AiProviderConfig.rankPlanFlashModels(planRes.models)
+                        if (rankedFlash.isNotEmpty()) {
+                            val currentPlanNow = AiProviderConfigStore.current().geminiPlanProfile.selectedModel.trim()
+                            val chosenPlan = currentPlanNow.takeIf { sel ->
+                                rankedFlash.any { it.equals(sel, ignoreCase = true) }
+                            } ?: rankedFlash.first()
+                            AiProviderConfigStore.updateFetchedModelsCacheSafely(
+                                context = getApplication(),
+                                targetMode = AiProviderMode.GEMINI_PLAN_MODE,
+                                fetchedModels = rankedFlash,
+                                activeKeyIndex = planRes.activeKeyIndex,
+                                preferredSelectedModelIfBlank = chosenPlan
+                            )
+                            _fetchedModelsByProvider.value = _fetchedModelsByProvider.value +
+                                (AiProviderMode.GEMINI_PLAN_MODE to rankedFlash)
+                        }
+                    }
+                }
                 val latest = AiProviderConfigStore.current()
                 AgentRuntimeState.update {
                     it.copy(
@@ -292,12 +324,49 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun isTaskModeUnlocked(): Boolean {
+        return bandManager.refreshState().isAppUnlockedForBand ||
+            AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled
+    }
+
     // Dual-Mode, Auto-Routing & Persistent Normal Live WebSocket Controls
     fun selectAppMode(mode: TapMindAppMode) {
         AgentRuntimeState.setActiveAppMode(getApplication(), mode)
         if (mode == TapMindAppMode.TASK_MODE) {
             TapMindAgentService.prewarmTaskLiveSocket(getApplication())
         }
+    }
+
+    fun setTaskSubMode(subMode: TaskSubMode) {
+        TapMindAgentService.switchTaskSubMode(getApplication(), subMode)
+    }
+
+    fun setTaskModeTestingBypass(enabled: Boolean) {
+        AgentRuntimeState.setTaskModeTestingBypass(getApplication(), enabled)
+        AgentRuntimeState.update {
+            it.copy(
+                lastBandHubFeedback = if (enabled) {
+                    "🧪 Band-Free Task Testing ON — Ab Mini boost 4 ke bina Task Mode Plan & Execute test kar sakte hain!"
+                } else {
+                    "🔒 Band-Free Task Testing OFF — Task Mode ke liye bhi Mini boost 4 lock active."
+                }
+            )
+        }
+        if (enabled) {
+            TapMindAgentService.prewarmTaskLiveSocket(getApplication())
+        }
+    }
+
+    fun startPlannedExecution() {
+        TapMindAgentService.startPlannedExecution(getApplication())
+    }
+
+    fun openWriteSettings() {
+        PermissionUtils.openWriteSettingsDirect(getApplication())
+    }
+
+    fun openDndPolicySettings() {
+        PermissionUtils.openDndPolicySettingsDirect(getApplication())
     }
 
     fun setAutoIntentRoutingEnabled(enabled: Boolean) {
@@ -644,12 +713,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             AiProviderMode.GEMINI_API -> AiProviderMode.GEMINI_API
             AiProviderMode.CUSTOM_BASE_URL -> AiProviderMode.CUSTOM_BASE_URL
             AiProviderMode.GROQ_API,
-            AiProviderMode.GEMINI_TASK_LIVE -> AiProviderMode.GROQ_API
+            AiProviderMode.GEMINI_TASK_LIVE,
+            AiProviderMode.GEMINI_PLAN_MODE -> AiProviderMode.GROQ_API
         }
         val cleanedGroq = draftConfig.groqProfile
             .sanitizedForPersistence(forGeminiTask = false)
             .copy(baseUrl = AiProviderConfig.GROQ_BASE_URL)
         val cleanedGeminiNormal = draftConfig.geminiNormalProfile
+            .sanitizedForPersistence(forGeminiTask = false, allowGeminiModels = true, forGeminiNormal = true)
+            .copy(baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL)
+        val cleanedGeminiPlan = draftConfig.geminiPlanProfile
             .sanitizedForPersistence(forGeminiTask = false, allowGeminiModels = true, forGeminiNormal = true)
             .copy(baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL)
         val cleanedCustom = draftConfig.customBaseUrlProfile
@@ -668,7 +741,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             groqProfile = cleanedGroq,
             geminiNormalProfile = cleanedGeminiNormal,
             customBaseUrlProfile = cleanedCustom,
-            geminiTaskProfile = cleanedGemini
+            geminiTaskProfile = cleanedGemini,
+            geminiPlanProfile = cleanedGeminiPlan
         )
     }
 
@@ -681,11 +755,55 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         modelFetchJob = viewModelScope.launch {
             val activeTarget = when (targetMode) {
                 AiProviderMode.GEMINI_API -> AiProviderMode.GEMINI_API
+                AiProviderMode.GEMINI_PLAN_MODE -> AiProviderMode.GEMINI_PLAN_MODE
                 AiProviderMode.CUSTOM_BASE_URL -> AiProviderMode.CUSTOM_BASE_URL
                 AiProviderMode.GROQ_API,
                 AiProviderMode.GEMINI_TASK_LIVE -> AiProviderMode.GROQ_API
             }
             val normalizedDraft = normalizeDraftForGroq(draftConfig)
+
+            if (activeTarget == AiProviderMode.GEMINI_PLAN_MODE) {
+                val rawPlanKeys = draftConfig.geminiPlanProfile.apiKeys.map { it.trim() }.filter { it.isNotBlank() }
+                if (rawPlanKeys.isEmpty()) {
+                    _providerStatusMessage.value = "⚠️ Paste at least one Gemini API Key (AIza...) in Plan Mode vault above."
+                    return@launch
+                }
+                if (rawPlanKeys.all { it.startsWith("gsk_") }) {
+                    _providerStatusMessage.value = "⚠️ Groq key (gsk_...) unsupported in Plan Mode — paste a Gemini API key (AIza...)."
+                    return@launch
+                }
+                val keys = normalizedDraft.geminiPlanProfile.apiKeys
+                _isFetchingModels.value = true
+                _providerStatusMessage.value = "Fetching live Flash models for Plan Mode (${keys.size} key(s))..."
+                val result = com.example.ai.TapMindDirectAiFallback.fetchGeminiNormalModels(
+                    apiKeys = keys,
+                    selectedKeyIndex = normalizedDraft.geminiPlanProfile.selectedKeyIndex
+                )
+                if (fetchEpoch != configMutationEpoch.get()) {
+                    _isFetchingModels.value = false
+                    return@launch
+                }
+                result.onSuccess { fetchRes ->
+                    val rankedFlash = AiProviderConfig.rankPlanFlashModels(fetchRes.models)
+                    val chosenModel = normalizedDraft.geminiPlanProfile.selectedModel
+                        .takeIf { sel -> sel.isNotBlank() && rankedFlash.any { it.equals(sel, ignoreCase = true) } }
+                        ?: rankedFlash.firstOrNull().orEmpty()
+                    _fetchedModelsByProvider.value = _fetchedModelsByProvider.value +
+                        (AiProviderMode.GEMINI_PLAN_MODE to rankedFlash)
+                    AiProviderConfigStore.updateFetchedModelsCacheSafely(
+                        context = getApplication(),
+                        targetMode = AiProviderMode.GEMINI_PLAN_MODE,
+                        fetchedModels = rankedFlash,
+                        activeKeyIndex = fetchRes.activeKeyIndex,
+                        preferredSelectedModelIfBlank = chosenModel
+                    )
+                    _providerStatusMessage.value = "✅ Plan Mode Flash: ${chosenModel.ifBlank { "Auto Flash" }} (${rankedFlash.size} live Flash models, ${fetchRes.latencyMs}ms)"
+                }.onFailure { err ->
+                    _providerStatusMessage.value = "Could not fetch Plan Mode Flash models: ${err.message ?: "Check Gemini API key or internet"}"
+                }
+                _isFetchingModels.value = false
+                return@launch
+            }
 
             if (activeTarget == AiProviderMode.GEMINI_API) {
                 val rawGemKeys = draftConfig.geminiNormalProfile.apiKeys.map { it.trim() }.filter { it.isNotBlank() }
@@ -850,8 +968,35 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         TapMindAgentService.notifyProviderConfigUpdated(getApplication())
 
         val hasGeminiKey = savedCfg.geminiTaskProfile.primaryApiKey().isNotBlank()
+        val hasGeminiPlanKey = savedCfg.geminiPlanProfile.primaryApiKey().isNotBlank()
         val hasGeminiNormalKey = savedCfg.geminiNormalProfile.primaryApiKey().isNotBlank()
         val hasGroqKey = savedCfg.groqProfile.primaryApiKey().isNotBlank()
+
+        planModelFetchJob?.cancel()
+        if (hasGeminiPlanKey) {
+            planModelFetchJob = viewModelScope.launch(Dispatchers.IO) {
+                val planRes = com.example.ai.TapMindDirectAiFallback.fetchGeminiNormalModels(
+                    apiKeys = savedCfg.geminiPlanProfile.apiKeys,
+                    selectedKeyIndex = savedCfg.geminiPlanProfile.selectedKeyIndex
+                ).getOrNull()
+                if (planRes != null && saveEpoch == configMutationEpoch.get()) {
+                    val rankedFlash = AiProviderConfig.rankPlanFlashModels(planRes.models)
+                    val selNow = savedCfg.geminiPlanProfile.selectedModel.trim()
+                    val finalPlanModel = selNow.takeIf { sel ->
+                        sel.isNotBlank() && (rankedFlash.any { it.equals(sel, ignoreCase = true) } || !sel.contains("2.5-flash-lite", ignoreCase = true))
+                    } ?: rankedFlash.firstOrNull().orEmpty()
+                    AiProviderConfigStore.updateFetchedModelsCacheSafely(
+                        context = getApplication(),
+                        targetMode = AiProviderMode.GEMINI_PLAN_MODE,
+                        fetchedModels = rankedFlash,
+                        activeKeyIndex = planRes.activeKeyIndex,
+                        preferredSelectedModelIfBlank = finalPlanModel
+                    )
+                    _fetchedModelsByProvider.value = _fetchedModelsByProvider.value +
+                        (AiProviderMode.GEMINI_PLAN_MODE to rankedFlash)
+                }
+            }
+        }
 
         if (savedCfg.mode == AiProviderMode.GEMINI_API) {
             if (!hasGeminiNormalKey) {
@@ -1030,11 +1175,45 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         return result.fold(
             onSuccess = { reloadedCfg ->
                 TapMindAgentService.notifyProviderConfigUpdated(getApplication())
-                _providerStatusMessage.value = "🔄 Preloaded Gemini 4 Live key restored to Task Vault Slot #1!"
+                _providerStatusMessage.value = "🔄 Preloaded Gemini 4 Live key restored to Execute Vault Slot #1!"
                 reloadedCfg.geminiTaskProfile.primaryApiKey()
             },
             onFailure = { err ->
                 _providerStatusMessage.value = "⚠️ ${err.message ?: "Preloaded Gemini key unavailable."}"
+                null
+            }
+        )
+    }
+
+    fun reloadPreloadedPlanGeminiKey(): String? {
+        val result = AiProviderConfigStore.reloadPreloadedPlanGeminiKey(getApplication())
+        return result.fold(
+            onSuccess = { reloadedCfg ->
+                TapMindAgentService.notifyProviderConfigUpdated(getApplication())
+                _providerStatusMessage.value = "🔄 Preloaded Gemini key restored to Plan Mode Flash Vault Slot #1!"
+                fetchModelsForDraft(reloadedCfg, AiProviderMode.GEMINI_PLAN_MODE)
+                reloadedCfg.geminiPlanProfile.primaryApiKey()
+            },
+            onFailure = { err ->
+                _providerStatusMessage.value = "⚠️ ${err.message ?: "Preloaded Plan Mode Gemini key unavailable."}"
+                null
+            }
+        )
+    }
+
+    fun reloadPreloadedGeminiNormalKey(): String? {
+        val result = AiProviderConfigStore.reloadPreloadedGeminiNormalKey(getApplication())
+        return result.fold(
+            onSuccess = { reloadedCfg ->
+                SuperAvonAiClient.invalidateModelCache()
+                AgentRuntimeState.update { it.copy(activeModel = reloadedCfg.shortBadgeLabel()) }
+                TapMindAgentService.notifyProviderConfigUpdated(getApplication())
+                _providerStatusMessage.value = "🔄 Preloaded Gemini key restored to Normal AI Gemini Vault Slot #1!"
+                fetchModelsForDraft(reloadedCfg, AiProviderMode.GEMINI_API)
+                reloadedCfg.geminiNormalProfile.primaryApiKey()
+            },
+            onFailure = { err ->
+                _providerStatusMessage.value = "⚠️ ${err.message ?: "Preloaded Normal Gemini key unavailable."}"
                 null
             }
         )
@@ -1130,18 +1309,50 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (customCommand == null) {
             _inputText.value = ""
         }
+        val matchedUtility = TapMindUtilityEngine.matchLocalUtilityCommand(getApplication(), textToSend)
+        when (matchedUtility) {
+            com.example.band.LocalUtilityMatch.SwitchToNormalMode -> {
+                selectAppMode(TapMindAppMode.NORMAL_MODE)
+                return
+            }
+            com.example.band.LocalUtilityMatch.SwitchToPlanMode -> {
+                if (!isTaskModeUnlocked()) {
+                    postHardwareLockedChatFeedback(textToSend = textToSend, isNormalMode = false)
+                    return
+                }
+                selectAppMode(TapMindAppMode.TASK_MODE)
+                setTaskSubMode(TaskSubMode.PLAN_MODE)
+                return
+            }
+            com.example.band.LocalUtilityMatch.SwitchToExecuteMode -> {
+                if (!isTaskModeUnlocked()) {
+                    postHardwareLockedChatFeedback(textToSend = textToSend, isNormalMode = false)
+                    return
+                }
+                selectAppMode(TapMindAppMode.TASK_MODE)
+                setTaskSubMode(TaskSubMode.EXECUTE_MODE)
+                return
+            }
+            else -> Unit
+        }
+
         val targetNormal = when {
             preferNormalMode != null -> preferNormalMode
-            com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(getApplication(), textToSend) != null -> true
+            matchedUtility != null -> true
             else -> AgentRuntimeState.state.value.activeAppMode != TapMindAppMode.TASK_MODE
         }
 
-        if (!bandManager.refreshState().isAppUnlockedForBand) {
+        val unlockedForTarget = if (targetNormal) {
+            bandManager.refreshState().isAppUnlockedForBand
+        } else {
+            isTaskModeUnlocked()
+        }
+        if (!unlockedForTarget) {
             postHardwareLockedChatFeedback(textToSend = textToSend, isNormalMode = targetNormal)
             return
         }
 
-        if (com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(getApplication(), textToSend) != null) {
+        if (matchedUtility != null) {
             sendNormalAiMessage(textToSend)
             return
         }
@@ -1214,13 +1425,40 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (customCommand == null) {
             _inputText.value = ""
         }
-        if (!bandManager.refreshState().isAppUnlockedForBand) {
+        if (!isTaskModeUnlocked()) {
             postHardwareLockedChatFeedback(textToSend = textToSend, isNormalMode = false)
             return
         }
 
-        if (com.example.band.TapMindUtilityEngine.matchLocalUtilityCommand(getApplication(), textToSend) != null) {
-            sendNormalAiMessage(textToSend)
+        val runtimeSnap = AgentRuntimeState.state.value
+        if (runtimeSnap.taskSubMode == TaskSubMode.PLAN_MODE &&
+            TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute(
+                rawText = textToSend,
+                hasSavedPlan = runtimeSnap.taskPlanItems.isNotEmpty()
+            )
+        ) {
+            viewModelScope.launch {
+                repository.ensureActiveSessionInitialized()
+                repository.addUserMessage(textToSend)
+                setTaskSubMode(TaskSubMode.EXECUTE_MODE)
+            }
+            return
+        }
+
+        val matchedUtility = TapMindUtilityEngine.matchLocalUtilityCommand(getApplication(), textToSend)
+        if (matchedUtility != null) {
+            when (matchedUtility) {
+                com.example.band.LocalUtilityMatch.SwitchToNormalMode -> {
+                    selectAppMode(TapMindAppMode.NORMAL_MODE)
+                }
+                com.example.band.LocalUtilityMatch.SwitchToPlanMode -> {
+                    setTaskSubMode(TaskSubMode.PLAN_MODE)
+                }
+                com.example.band.LocalUtilityMatch.SwitchToExecuteMode -> {
+                    setTaskSubMode(TaskSubMode.EXECUTE_MODE)
+                }
+                else -> sendNormalAiMessage(textToSend)
+            }
             return
         }
 
@@ -1234,11 +1472,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 repository.ensureActiveSessionInitialized()
             }
             repository.addUserMessage(textToSend)
-            TapMindAgentService.startTask(
-                context = getApplication(),
-                userCommand = textToSend,
-                fromNotification = false
-            )
+            if (AgentRuntimeState.state.value.taskSubMode == TaskSubMode.PLAN_MODE) {
+                TapMindAgentService.sendPlanModeMessage(
+                    context = getApplication(),
+                    text = textToSend,
+                    fromVoice = false
+                )
+            } else {
+                TapMindAgentService.startTask(
+                    context = getApplication(),
+                    userCommand = textToSend,
+                    fromNotification = false
+                )
+            }
         }
     }
 
@@ -1263,6 +1509,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (live.activeAppMode == TapMindAppMode.NORMAL_MODE) {
             triggerNormalVoiceTurn()
         } else {
+            if (!isTaskModeUnlocked()) {
+                AgentRuntimeState.update {
+                    it.copy(
+                        lastBandHubFeedback = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} or turn ON Band-Free Task Testing."
+                    )
+                }
+                return
+            }
             TapMindAgentService.sendControlAction(getApplication(), TapMindAgentService.ACTION_VOICE_LISTEN)
         }
     }

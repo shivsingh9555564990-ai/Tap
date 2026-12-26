@@ -85,6 +85,8 @@ sealed class LocalUtilityMatch {
     data object StopLectureRecording : LocalUtilityMatch()
     data object SwitchToTaskMode : LocalUtilityMatch()
     data object SwitchToNormalMode : LocalUtilityMatch()
+    data object SwitchToPlanMode : LocalUtilityMatch()
+    data object SwitchToExecuteMode : LocalUtilityMatch()
 }
 
 data class SosDispatchResult(
@@ -530,12 +532,10 @@ object TapMindUtilityEngine {
 
         val mentionsNormalMode = normalized.contains("normal mode") ||
             normalized.contains("normalmode") ||
-            normalized.contains("chat mode") ||
-            normalized.contains("chatmode") ||
+            normalized.contains("normal ai") ||
             normalized.contains("नॉर्मल मोड") ||
-            normalized.contains("नॉर्मलमोड") ||
-            normalized.contains("चैट मोड") ||
-            normalized.contains("चैटमोड")
+            normalized.contains("नार्मल मोड") ||
+            normalized.contains("नॉर्मल एआई")
         if (!mentionsNormalMode) return false
 
         if (normalized.contains("kya hai") ||
@@ -543,49 +543,164 @@ object TapMindUtilityEngine {
             normalized.contains("what is") ||
             normalized.contains("explain") ||
             normalized.contains("difference") ||
-            normalized.contains("क्या है") ||
-            normalized.contains("क्या होता")
+            normalized.contains("क्या है")
         ) {
             return false
         }
 
-        val hasActionCue = normalized == "normal mode" ||
-            normalized == "normalmode" ||
-            normalized == "chat mode" ||
-            normalized == "chatmode" ||
+        return normalized == "normal mode" ||
+            normalized == "normal ai" ||
             normalized == "नॉर्मल मोड" ||
-            normalized == "चैट मोड" ||
+            normalized.contains("switch") ||
+            normalized.contains("jao") ||
+            normalized.contains("chalo") ||
+            normalized.contains("chalu") ||
+            normalized.contains("wapas") ||
+            normalized.contains("vaapas") ||
+            normalized.contains("back") ||
+            normalized.contains("open") ||
+            normalized.contains("khol") ||
+            normalized.contains("karo") ||
+            normalized.contains("daal") ||
+            normalized.contains("dal") ||
+            normalized.contains("स्विच") ||
+            normalized.contains("जाओ") ||
+            normalized.contains("खोल") ||
+            normalized.contains("चलो") ||
+            normalized.contains("करो") ||
+            normalized.contains("डाल")
+    }
+
+    internal fun isSwitchToPlanModeCommand(rawText: String): Boolean {
+        val normalized = rawText
+            .trim()
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (normalized.isBlank()) return false
+
+        val mentionsPlanMode = normalized.contains("plan mode") ||
+            normalized.contains("planmode") ||
+            normalized.contains("planning mode") ||
+            normalized.contains("प्लान मोड") ||
+            normalized.contains("प्लानिंग मोड")
+        if (!mentionsPlanMode) return false
+
+        if (normalized.contains("kya hai") ||
+            normalized.contains("kya hota") ||
+            normalized.contains("what is") ||
+            normalized.contains("explain") ||
+            normalized.contains("क्या है")
+        ) {
+            return false
+        }
+
+        return normalized == "plan mode" ||
+            normalized == "planning mode" ||
+            normalized == "प्लान मोड" ||
+            normalized.contains("switch") ||
+            normalized.contains("jao") ||
+            normalized.contains("aao") ||
+            normalized.contains("wapas") ||
+            normalized.contains("chalo") ||
+            normalized.contains("chalu") ||
+            normalized.contains("start") ||
+            normalized.contains("open") ||
+            normalized.contains("khol") ||
+            normalized.contains("enable") ||
+            normalized.contains("karo") ||
+            normalized.contains("daal") ||
+            normalized.contains("dal") ||
+            normalized.contains("rakho") ||
+            normalized.contains("स्विच") ||
+            normalized.contains("जाओ") ||
+            normalized.contains("आओ") ||
+            normalized.contains("वापस") ||
+            normalized.contains("खोल") ||
+            normalized.contains("चालू") ||
+            normalized.contains("करो") ||
+            normalized.contains("डाल")
+    }
+
+    internal fun isSwitchToExecuteModeCommand(rawText: String): Boolean {
+        val normalized = rawText
+            .trim()
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (normalized.isBlank()) return false
+
+        val directShortcut = normalized == "execute" ||
+            normalized == "execute karo" ||
+            normalized == "start execution" ||
+            normalized == "run tasks" ||
+            normalized == "run plan" ||
+            normalized == "plan execute karo" ||
+            normalized == "एग्जीक्यूट करो" ||
+            normalized == "एक्जीक्यूट करो"
+
+        val mentionsExecuteMode = directShortcut ||
+            normalized.contains("execute mode") ||
+            normalized.contains("executemode") ||
+            normalized.contains("execution mode") ||
+            normalized.contains("एग्जीक्यूट मोड") ||
+            normalized.contains("एक्जीक्यूट मोड") ||
+            normalized.contains("एग्जिक्यूट मोड")
+        if (!mentionsExecuteMode) return false
+
+        if (normalized.contains("kya hai") ||
+            normalized.contains("kya hota") ||
+            normalized.contains("what is") ||
+            normalized.contains("explain") ||
+            normalized.contains("क्या है") ||
+            normalized.contains("nahi") ||
+            normalized.contains("nahin") ||
+            normalized.contains("mat") ||
+            normalized.contains("don't") ||
+            normalized.contains("dont") ||
+            normalized.contains("not now") ||
+            normalized.contains("नहीं") ||
+            normalized.contains("मत") ||
+            normalized.contains("रुको")
+        ) {
+            return false
+        }
+
+        return directShortcut ||
+            normalized == "execute mode" ||
+            normalized == "execution mode" ||
+            normalized == "एग्जीक्यूट मोड" ||
+            normalized == "एक्जीक्यूट मोड" ||
             normalized.contains("switch") ||
             normalized.contains("jao") ||
             normalized.contains("chalo") ||
             normalized.contains("chalu") ||
             normalized.contains("start") ||
             normalized.contains("open") ||
+            normalized.contains("khol") ||
             normalized.contains("enable") ||
-            normalized.contains("activate") ||
-            normalized.contains("kholo") ||
-            normalized.contains("on") ||
-            normalized.contains("lagao") ||
-            normalized.contains("badlo") ||
             normalized.contains("karo") ||
-            normalized.contains("wapas") ||
-            normalized.contains("back") ||
+            normalized.contains("daal") ||
+            normalized.contains("dal") ||
+            normalized.contains("bhej") ||
             normalized.contains("स्विच") ||
             normalized.contains("जाओ") ||
             normalized.contains("चालू") ||
-            normalized.contains("खोलो") ||
             normalized.contains("करो") ||
-            normalized.contains("चलो") ||
-            normalized.contains("वापस") ||
-            normalized.contains("में जाओ") ||
-            normalized.contains("मे जाओ") ||
-            normalized.contains("में आ") ||
-            normalized.contains("मे आ")
-
-        return hasActionCue
+            normalized.contains("डाल")
     }
 
-    internal fun isExecuteAccumulatedTaskCommand(rawText: String): Boolean {
+    /**
+     * Strict Plan Mode -> Execute Mode permission gate:
+     * Plan Mode must NEVER auto-switch to Execute Mode when the user describes tasks, greets, or edits a plan.
+     * It returns true ONLY when the user explicitly asks to switch/execute or replies affirmatively to the confirmation question.
+     */
+    internal fun hasExplicitPermissionToSwitchToExecute(
+        rawText: String,
+        hasSavedPlan: Boolean
+    ): Boolean {
         val normalized = rawText
             .trim()
             .lowercase(Locale.ROOT)
@@ -593,48 +708,59 @@ object TapMindUtilityEngine {
             .replace(Regex("\\s+"), " ")
             .trim()
         if (normalized.isBlank()) return false
-        if (normalized.length > 90) return false
-        val triggers = listOf(
-            "ab kar do", "ab kardo", "ab karo", "ab start karo", "ab shuru karo",
-            "ab execute karo", "ab chala do", "ab chalao", "ab bana do", "ab bhej do",
-            "chalo start karo", "chalo ab karo", "chalo shuru karo", "chalo kar do",
-            "start now", "run now", "execute now", "execute task", "run task", "start task",
-            "go ahead", "do it now", "execute it", "start execution", "bas ab kar do",
-            "done ab karo", "ok ab kar do", "thik hai ab kar do", "theek hai ab kar do",
-            "ab sab kar do", "ek sath kar do", "ek baar me kar do",
-            "अब कर दो", "अब करो", "अब स्टार्ट करो", "अब शुरू करो", "चलो शुरू करो",
-            "चलो कर दो", "शुरू करो अब", "काम शुरू करो", "टास्क शुरू करो", "अब बना दो"
-        )
-        val exactShort = setOf(
-            "start", "execute", "run", "kar do", "kardo", "shuru karo", "start karo",
-            "शुरू करो", "कर दो", "स्टार्ट करो", "चलो करो"
-        )
-        return normalized in exactShort || triggers.any { normalized.contains(it) }
-    }
 
-    internal fun isPlanningOnlyHoldCommand(rawText: String): Boolean {
-        val normalized = rawText
-            .trim()
-            .lowercase(Locale.ROOT)
-            .replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-        if (normalized.isBlank()) return false
-        val cues = listOf(
-            "abhi mat", "pehle suno", "pahle suno", "pehle sun lo", "pahle sun lo",
-            "sun lo", "suno pehle", "baad me karna", "baad me kar dena", "wait karo",
-            "ruk jao", "note kar lo", "yaad rakhna", "ek kaam hai", "ek kam hai",
-            "ek aur cheez", "ek aur baat", "plan karte", "discuss", "don t start",
-            "dont start", "wait before", "listen first", "hold on", "not yet",
-            "अभी मत", "पहले सुनो", "पहले सुन लो", "बाद में करना", "नोट कर लो",
-            "एक काम है", "एक और बात", "अभी शुरू मत"
+        val negativeOrEditCues = listOf(
+            "nahi", "nahin", "mat", "ruko", "wait", "stop", "abhi nahi", "don t", "dont", "not",
+            "aur", "also", "add", "change", "badlo", "edit", "modify", "update", "remove", "hatao",
+            "kya hai", "kya hota", "explain", "btao", "batao",
+            "नहीं", "मत", "रुको", "और", "जोड़", "बदल", "हटाओ", "क्या"
         )
-        return cues.any { normalized.contains(it) }
+        if (negativeOrEditCues.any { cue ->
+                Regex("(^|\\s)${Regex.escape(cue)}(\$|\\s)").containsMatchIn(normalized)
+            }
+        ) {
+            return false
+        }
+
+        if (isSwitchToExecuteModeCommand(rawText)) {
+            return true
+        }
+
+        val words = normalized.split(" ").filter { it.isNotBlank() }
+        val mentionsSwitchOrExecute = normalized.contains("switch") ||
+            normalized.contains("execute") ||
+            normalized.contains("execution") ||
+            normalized.contains("स्विच") ||
+            normalized.contains("एग्जीक्यूट") ||
+            normalized.contains("एक्जीक्यूट")
+
+        if (mentionsSwitchOrExecute && words.size <= 8) {
+            val actionCues = listOf(
+                "ho", "jao", "karo", "kardo", "kar do", "chalo", "chalu", "start", "ab",
+                "yes", "haan", "han", "ok", "okay", "हो", "जाओ", "करो", "कर दो", "चलो", "हाँ", "हां"
+            )
+            if (actionCues.any { normalized.contains(it) } || words.size <= 2) {
+                return true
+            }
+        }
+
+        if (!hasSavedPlan || words.size > 5) {
+            return false
+        }
+
+        val shortConfirmations = setOf(
+            "haan", "han", "hanji", "haan ji", "haan karo", "haan kardo", "haan chala do", "haan shuru karo",
+            "yes", "yep", "yeah", "ok", "okay", "ok karo", "ok start", "go ahead", "proceed",
+            "start", "start karo", "shuru karo", "chalo", "chala do", "chalao", "kar do", "kardo",
+            "run", "run it", "ab karo", "ab chala do", "ab shuru karo", "switch ho jao", "switch ho",
+            "हाँ", "हां", "हाँ जी", "ठीक है", "चलो", "शुरू करो", "चलाओ", "चला दो", "कर दो", "स्विच हो", "स्विच हो जाओ"
+        )
+        return normalized in shortConfirmations
     }
 
     /**
      * Checks if a spoken/typed command matches an exact named Smart Band offline utility
-     * (Offline Time/Date/Battery/Band Status, Timer, SOS, Recording ON/OFF, Translator toggle, or Task Mode).
+     * (Offline Time/Date/Battery/Band Status, Timer, SOS, Recording ON/OFF, Translator toggle, or Mode Switches).
      * Never matches bare numbers like "1" or "2".
      */
     fun matchLocalUtilityCommand(context: Context, rawText: String): LocalUtilityMatch? {
@@ -651,12 +777,18 @@ object TapMindUtilityEngine {
             lower.contains("what is emergency") ||
             lower.contains("what is sos")
 
-        // 0. Switch between Task Mode and Normal Mode (fast-path works offline & online)
-        if (isSwitchToTaskModeCommand(rawText)) {
-            return LocalUtilityMatch.SwitchToTaskMode
+        // 0. Mode Switch shortcuts (fast-path works offline & online)
+        if (isSwitchToExecuteModeCommand(rawText)) {
+            return LocalUtilityMatch.SwitchToExecuteMode
+        }
+        if (isSwitchToPlanModeCommand(rawText)) {
+            return LocalUtilityMatch.SwitchToPlanMode
         }
         if (isSwitchToNormalModeCommand(rawText)) {
             return LocalUtilityMatch.SwitchToNormalMode
+        }
+        if (isSwitchToTaskModeCommand(rawText)) {
+            return LocalUtilityMatch.SwitchToTaskMode
         }
 
         // 1. Exact Named Emergency SOS commands

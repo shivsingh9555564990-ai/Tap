@@ -59,6 +59,12 @@ object SuperAvonAiClient {
                     selectedKeyIndex = config.geminiNormalProfile.selectedKeyIndex
                 ).map { it.models }
             }
+            AiProviderMode.GEMINI_PLAN_MODE -> {
+                TapMindDirectAiFallback.fetchGeminiNormalModels(
+                    apiKeys = config.geminiPlanProfile.apiKeys,
+                    selectedKeyIndex = config.geminiPlanProfile.selectedKeyIndex
+                ).map { AiProviderConfig.rankPlanFlashModels(it.models) }
+            }
             AiProviderMode.GROQ_API,
             AiProviderMode.GEMINI_TASK_LIVE -> {
                 val keys = config.groqProfile.apiKeys

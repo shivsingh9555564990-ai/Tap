@@ -3,6 +3,7 @@ package com.example.ai
 import android.graphics.Bitmap
 import android.util.Base64
 import android.util.Log
+import com.example.agent.TaskSubMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -129,16 +130,48 @@ class GeminiTaskLiveWebSocketEngine(
     private var useExtendedLiveSetup: Boolean = true
 
     @Volatile
+    private var preferTextOnlyModality: Boolean = true
+
+    @Volatile
+    private var wsServerRejectedTextModality: Boolean = false
+
+    @Volatile
+    var serverAudioBytesReceivedLastTurn: Long = 0L
+        private set
+
+    @Volatile
+    private var serverAudioBytesThisTurn: Long = 0L
+
+    @Volatile
+    private var cachedPureTextRestModels: List<String> = emptyList()
+
+    private val planRestHistory = mutableListOf<JSONObject>()
+
+    val isTextOnlyModalityActive: Boolean
+        get() = preferTextOnlyModality && !wsServerRejectedTextModality
+
+    @Volatile
     private var lastConnectUsedResumptionHandle: Boolean = false
 
     @Volatile
     private var _needsContextRehydrate: Boolean = false
+
+    @Volatile
+    private var activeTaskSubMode: TaskSubMode = TaskSubMode.EXECUTE_MODE
+
+    private val turnTextLock = Any()
+    private val turnAccumulatedText = StringBuilder()
+    private val turnAccumulatedTranscript = StringBuilder()
 
     override val needsContextRehydrate: Boolean
         get() = _needsContextRehydrate
 
     override fun markContextRehydrated() {
         _needsContextRehydrate = false
+    }
+
+    override fun setTaskSubMode(subMode: TaskSubMode) {
+        activeTaskSubMode = subMode
     }
 
     // In Demo Max Vision Streaming mode, continuous annotated JPEG frames stream over WebSocket;
@@ -170,9 +203,13 @@ class GeminiTaskLiveWebSocketEngine(
         val args: JsonObject
     )
 
+    private class AudioRejectedInPlanModeException(val audioBytes: Long) :
+        IllegalStateException("Server attempted to stream ${audioBytes}B audio in PLAN_MODE")
+
     private sealed class TurnSignal {
         data class ToolCalls(val calls: List<IncomingFunctionCall>) : TurnSignal()
         data class TurnEndedWithoutTool(val transcript: String) : TurnSignal()
+        data class AudioRejectedInPlanMode(val audioBytes: Long) : TurnSignal()
         data class SocketError(val message: String) : TurnSignal()
     }
 
@@ -254,6 +291,36 @@ class GeminiTaskLiveWebSocketEngine(
                             return latency
                         }.onFailure { retryErr ->
                             lastError = retryErr
+                            closeSocketOnlyLocked()
+                        }
+                    }
+                    if (preferTextOnlyModality &&
+                        (msg.contains("responseModalities", ignoreCase = true) ||
+                            msg.contains("modality", ignoreCase = true) ||
+                            msg.contains("Only supports AUDIO", ignoreCase = true) ||
+                            msg.contains("non-audio", ignoreCase = true) ||
+                            msg.contains("modalities", ignoreCase = true))
+                    ) {
+                        preferTextOnlyModality = false
+                        wsServerRejectedTextModality = true
+                        Log.w(TAG, "WebSocket endpoint rejected TEXT modality ($msg); Plan Mode will route strictly via pure-TEXT REST (0B audio).")
+                        runCatching {
+                            openAndSetupSingleSocketLocked(wsBase = wsBase, apiKey = apiKey)
+                            val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                            connectLatencyMs = latency
+                            socketOpenedAtMs = System.currentTimeMillis()
+                            currentSocketTurns = 0
+                            serverGoAwayRequested = false
+                            lastConnectUsedResumptionHandle = false
+                            _needsContextRehydrate = totalLiveTurns > 0
+                            isConnected = true
+                            if (keyIdx != activeKeyIndex) {
+                                activeKeyIndex = keyIdx
+                                onActiveKeyRotated(keyIdx)
+                            }
+                            return latency
+                        }.onFailure { fallbackErr ->
+                            lastError = fallbackErr
                             closeSocketOnlyLocked()
                         }
                     }
@@ -432,17 +499,35 @@ class GeminiTaskLiveWebSocketEngine(
             }
         }
 
-        // 4. Ignore audio chunks completely (ZERO decoding, ZERO playback), track non-tool turnComplete
+        // 4. Accumulate text parts (zero audio playback), detect & reject unexpected server audio in PLAN_MODE
         val serverContent = root["serverContent"] as? JsonObject ?: return
         val modelTurn = serverContent["modelTurn"] as? JsonObject
         val parts = modelTurn?.get("parts") as? JsonArray
-        if (parts != null && parts.isNotEmpty()) {
-            receivedNonToolAudioOrTextThisTurn = true
-            lastNonToolActivityAtMs = System.currentTimeMillis()
+        val audioBytesInFrame = inspectServerAudioBytes(parts)
+        if (audioBytesInFrame > 0L) {
+            serverAudioBytesThisTurn += audioBytesInFrame
+            serverAudioBytesReceivedLastTurn = serverAudioBytesThisTurn
+            if (activeTaskSubMode == TaskSubMode.PLAN_MODE) {
+                wsServerRejectedTextModality = true
+                Log.w(TAG, "Server streamed ${audioBytesInFrame}B audio during PLAN_MODE; cancelling audio stream immediately.")
+                activeTurnDeferred?.complete(TurnSignal.AudioRejectedInPlanMode(serverAudioBytesThisTurn))
+                return
+            }
         }
-        val outTranscript = ((serverContent["outputTranscription"] as? JsonObject)
+
+        val extractedTextChunk = extractModelTurnTextFromServerContent(serverContent)
+        val outTranscriptChunk = ((serverContent["outputTranscription"] as? JsonObject)
             ?.get("text") as? JsonPrimitive)?.contentOrNull.orEmpty()
-        if (outTranscript.isNotBlank()) {
+
+        synchronized(turnTextLock) {
+            if (extractedTextChunk.isNotBlank()) {
+                turnAccumulatedText.append(extractedTextChunk)
+            }
+            if (outTranscriptChunk.isNotBlank()) {
+                turnAccumulatedTranscript.append(outTranscriptChunk)
+            }
+        }
+        if ((parts != null && parts.isNotEmpty()) || outTranscriptChunk.isNotBlank()) {
             receivedNonToolAudioOrTextThisTurn = true
             lastNonToolActivityAtMs = System.currentTimeMillis()
         }
@@ -450,7 +535,69 @@ class GeminiTaskLiveWebSocketEngine(
         val turnComplete = (serverContent["turnComplete"] as? JsonPrimitive)?.contentOrNull
             ?.equals("true", ignoreCase = true) == true
         if (turnComplete) {
-            activeTurnDeferred?.complete(TurnSignal.TurnEndedWithoutTool(outTranscript))
+            val finalTurnText = synchronized(turnTextLock) {
+                turnAccumulatedText.toString().trim()
+                    .ifBlank { turnAccumulatedTranscript.toString().trim() }
+            }
+            activeTurnDeferred?.complete(TurnSignal.TurnEndedWithoutTool(finalTurnText))
+        }
+    }
+
+    override suspend fun sendPlanTurnAndAwaitReply(
+        userMessage: String,
+        currentPlanSummary: String,
+        savedFieldsSummary: String,
+        backgroundExecutionStatus: String
+    ): LiveTurnDecision = mutex.withLock {
+        activeTaskSubMode = TaskSubMode.PLAN_MODE
+        val planPrompt = buildString {
+            append("MODE: PLAN_MODE (STRICT PLANNING & FULL-POWER RESEARCH CHAT ONLY — ZERO DEVICE ACTIONS, ZERO AUDIO, NEVER AUTO-SWITCH!)\n")
+            append("USER_MESSAGE: \"${userMessage.trim()}\"\n")
+            if (currentPlanSummary.isNotBlank()) {
+                append("CURRENT_SAVED_PLAN:\n$currentPlanSummary\n")
+            }
+            if (savedFieldsSummary.isNotBlank()) {
+                append("SAVED_USER_FIELDS:\n$savedFieldsSummary\n")
+            }
+            if (backgroundExecutionStatus.isNotBlank()) {
+                append("BACKGROUND_EXECUTION_STATUS: $backgroundExecutionStatus\n")
+            }
+            append(
+                "PLAN_MODE_INSTRUCTIONS: Reply ONLY in typed Hindi/Hinglish text (via `plan_chat_reply` or direct text) with ZERO output length limit — " +
+                    "give complete, deep, unlimited-length answers whenever needed! " +
+                    "Use `web_search_live(query)` anytime for real-time Google Search (live facts, news, weather, prices, URLs, schedules, app guides) " +
+                    "plus `check_installed_apps(query)` / `inspect_app(appNameOrPackage)` while planning or chatting. " +
+                    "When tasks are ready/updated, call `save_task_plan(overviewHindi, tasks, replyHindi, readyToExecuteNow=false)` " +
+                    "(creating numbered Main Task Headings, nested subTasks, and self-contained 6-part detailedPrompt for each) and ALWAYS ask the user: " +
+                    "'क्या मैं अब Execute Mode में स्विच होऊँ, या इसमें कुछ और बदलाव/काम जोड़ना है?'. " +
+                    "NEVER set readyToExecuteNow=true and NEVER call `switch_to_execute_mode` unless the user explicitly gives permission to switch now! " +
+                    "NEVER touch the phone screen or produce audio/voice."
+            )
+        }
+
+        // Strict Zero-Server-Audio Guarantee: if WebSocket previously rejected TEXT or sent audio, use pure-TEXT Gemini REST directly!
+        if (!preferTextOnlyModality || wsServerRejectedTextModality) {
+            return@withLock executePlanTurnViaPureTextRestLocked(
+                userMessage = userMessage,
+                planPrompt = planPrompt
+            )
+        }
+
+        return@withLock try {
+            executeTurnLocked(
+                goal = userMessage,
+                stepNumber = 0,
+                turnPromptText = planPrompt,
+                screenshotBitmap = null,
+                isNewTaskGoal = false,
+                turnSubMode = TaskSubMode.PLAN_MODE
+            )
+        } catch (audioRejected: AudioRejectedInPlanModeException) {
+            Log.w(TAG, "Plan Mode fell back from audio WS (${audioRejected.audioBytes}B) to instant pure-TEXT REST.")
+            executePlanTurnViaPureTextRestLocked(
+                userMessage = userMessage,
+                planPrompt = planPrompt
+            )
         }
     }
 
@@ -465,9 +612,11 @@ class GeminiTaskLiveWebSocketEngine(
         isPlayStoreInstalled: Boolean,
         screenshotBitmap: Bitmap?
     ): LiveTurnDecision = mutex.withLock {
+        activeTaskSubMode = TaskSubMode.EXECUTE_MODE
         val compactApps = installedAppsSummary.take(MAX_APPS_CHARS)
         val compactUi = screenUiCompact.take(MAX_SCREEN_CHARS)
         val initialText = buildString {
+            append("MODE: EXECUTE_MODE (SILENT TOOL-ONLY EXECUTION)\n")
             append("NEW_TASK_GOAL: \"$goal\"\n")
             append("CURRENT_APP: $currentPackage | PLAY_STORE: $isPlayStoreInstalled\n")
             if (savedFieldsSummary.isNotBlank()) append("SAVED_USER_FIELDS:\n${savedFieldsSummary.take(6000)}\n")
@@ -485,7 +634,8 @@ class GeminiTaskLiveWebSocketEngine(
             stepNumber = 1,
             turnPromptText = initialText,
             screenshotBitmap = screenshotBitmap,
-            isNewTaskGoal = true
+            isNewTaskGoal = true,
+            turnSubMode = TaskSubMode.EXECUTE_MODE
         )
     }
 
@@ -503,7 +653,9 @@ class GeminiTaskLiveWebSocketEngine(
         installedAppsSummaryIfNeeded: String,
         screenshotBitmap: Bitmap?
     ): LiveTurnDecision = mutex.withLock {
+        activeTaskSubMode = TaskSubMode.EXECUTE_MODE
         val updateText = buildString {
+            append("MODE: EXECUTE_MODE (SILENT TOOL-ONLY EXECUTION)\n")
             append("ORIGINAL_USER_GOAL: \"$goal\"\n")
             append("STEP #$stepNumber | APP: $currentPackage | MECH_OK: $lastStepSucceeded\n")
             append("GROUND_TRUTH_DIFF: ${lastActionOutcome.take(3500)}\n")
@@ -528,7 +680,8 @@ class GeminiTaskLiveWebSocketEngine(
             stepNumber = stepNumber,
             turnPromptText = updateText,
             screenshotBitmap = screenshotBitmap,
-            isNewTaskGoal = false
+            isNewTaskGoal = false,
+            turnSubMode = TaskSubMode.EXECUTE_MODE
         )
     }
 
@@ -537,32 +690,18 @@ class GeminiTaskLiveWebSocketEngine(
         stepNumber: Int,
         turnPromptText: String,
         screenshotBitmap: Bitmap?,
-        isNewTaskGoal: Boolean
+        isNewTaskGoal: Boolean,
+        turnSubMode: TaskSubMode
     ): LiveTurnDecision = withContext(Dispatchers.IO) {
         val t0 = System.currentTimeMillis()
         var lastError: Throwable? = null
 
         for (attempt in 1..2) {
             try {
-                // Prevent quadratic token bloat & server ~10-15m lifetime drops across 2-4 hour tasks:
-                // 1) Between goals after MAX_TURNS_BEFORE_FRESH_SESSION, OR
-                // 2) Mid-task proactively on server `goAway`, every MID_TASK_ROTATE_TURNS, or after PROACTIVE_SOCKET_REFRESH_MS
-                val socketAgeMs = if (socketOpenedAtMs > 0L) System.currentTimeMillis() - socketOpenedAtMs else 0L
-                val shouldRotateBetweenGoals = isNewTaskGoal && isConnected && totalLiveTurns >= MAX_TURNS_BEFORE_FRESH_SESSION
-                val shouldRotateMidTask = !isNewTaskGoal && isConnected && (
-                    serverGoAwayRequested ||
-                        currentSocketTurns >= MID_TASK_ROTATE_TURNS ||
-                        socketAgeMs >= PROACTIVE_SOCKET_REFRESH_MS
-                    )
-                if (shouldRotateBetweenGoals || shouldRotateMidTask) {
-                    Log.i(
-                        TAG,
-                        "Rotating Gemini 4 Live socket cleanly (betweenGoals=$shouldRotateBetweenGoals, goAway=$serverGoAwayRequested, socketTurns=$currentSocketTurns, ageSec=${socketAgeMs / 1000L})"
-                    )
-                    if (isNewTaskGoal) {
-                        totalLiveTurns = 0
-                        latestResumableHandle = null
-                    }
+                // Single persistent WebSocket stays alive continuously across Plan Mode, Execute Mode, and all tasks!
+                // Reconnect ONLY when the server sends `goAway` or the socket actually drops.
+                if (isConnected && serverGoAwayRequested) {
+                    Log.i(TAG, "Rotating Gemini 4 Live socket cleanly due to server goAway (socketTurns=$currentSocketTurns)")
                     closeSocketOnlyLocked()
                     pendingActionFunctionCalls = emptyList()
                     serverGoAwayRequested = false
@@ -593,8 +732,27 @@ class GeminiTaskLiveWebSocketEngine(
                     sendRealtimeJpegChunk(ws, screenshotBitmap)
                 }
 
-                // Send step outcome as native `toolResponse` if replying to prior action `toolCall`, else `clientContent`
-                if (!isNewTaskGoal && pendingActionFunctionCalls.isNotEmpty()) {
+                // Send step outcome as native `toolResponse` ONLY when continuing EXECUTE_MODE steps
+                // and previous pending call wasn't a PLAN_MODE tool; otherwise flush cleanly and send `clientContent`
+                val canReplyAsToolResponse = turnSubMode == TaskSubMode.EXECUTE_MODE &&
+                    !isNewTaskGoal &&
+                    pendingActionFunctionCalls.isNotEmpty() &&
+                    pendingActionFunctionCalls.none { (_, name) -> name.lowercase() in PLAN_MODE_TOOL_NAMES }
+                if (pendingActionFunctionCalls.isNotEmpty() && !canReplyAsToolResponse) {
+                    val flushResponses = JSONArray()
+                    for ((callId, callName) in pendingActionFunctionCalls) {
+                        flushResponses.put(
+                            JSONObject()
+                                .put("id", callId)
+                                .put("name", callName)
+                                .put("response", JSONObject().put("result", "Handled cleanly. Proceeding to next turn."))
+                        )
+                    }
+                    ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", flushResponses)).toString())
+                    pendingActionFunctionCalls = emptyList()
+                }
+
+                if (canReplyAsToolResponse) {
                     val responsesArr = JSONArray()
                     for ((callId, callName) in pendingActionFunctionCalls) {
                         responsesArr.put(
@@ -613,13 +771,15 @@ class GeminiTaskLiveWebSocketEngine(
                 }
 
                 // Notify live HUD that frame is sent and Gemini 4 Live is thinking
-                onSkillStatus?.invoke("THINKING • Step $stepNumber", "Analyzing screen & tools...")
+                val statusTag = if (turnSubMode == TaskSubMode.PLAN_MODE) "PLANNING" else "THINKING • Step $stepNumber"
+                onSkillStatus?.invoke(statusTag, if (turnSubMode == TaskSubMode.PLAN_MODE) "Designing task plan..." else "Analyzing screen & tools...")
 
                 // Execute up to 5 mid-turn parallel skill rounds before receiving the action tool call
                 return@withContext awaitAndResolveToolCallsLocked(
                     ws = ws,
                     stepNumber = stepNumber,
-                    t0 = t0
+                    t0 = t0,
+                    turnSubMode = turnSubMode
                 )
             } catch (ce: CancellationException) {
                 throw ce
@@ -643,25 +803,51 @@ class GeminiTaskLiveWebSocketEngine(
     private suspend fun awaitAndResolveToolCallsLocked(
         ws: WebSocket,
         stepNumber: Int,
-        t0: Long
+        t0: Long,
+        turnSubMode: TaskSubMode
     ): LiveTurnDecision {
         var nudgedOnce = false
+        var blockedModeViolations = 0
         var usedVisionToolThisTurn = false
 
         for (round in 0..5) {
             val signal = awaitNextTurnSignal()
             when (signal) {
+                is TurnSignal.AudioRejectedInPlanMode -> {
+                    throw AudioRejectedInPlanModeException(signal.audioBytes)
+                }
+
                 is TurnSignal.SocketError -> {
                     throw IllegalStateException(signal.message)
                 }
 
                 is TurnSignal.TurnEndedWithoutTool -> {
+                    val transcript = signal.transcript.trim()
+                    if (turnSubMode == TaskSubMode.PLAN_MODE && transcript.isNotBlank()) {
+                        val rtt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                        totalLiveTurns++
+                        currentSocketTurns++
+                        return LiveTurnDecision(
+                            decision = AgentActionDecision(
+                                thought = "Plan mode text reply",
+                                action = AgentActionType.WAIT,
+                                spokenHindi = "",
+                                modelUsed = "Gemini 4 Live ⚡ (TEXT • 0B audio • ${rtt}ms)"
+                            ),
+                            roundTripMs = rtt,
+                            isConversationalChatOnly = true,
+                            chatReplyHindi = transcript,
+                            modelUsed = "Gemini 4 Live ⚡ (TEXT • 0B audio • ${rtt}ms)"
+                        )
+                    }
                     if (!nudgedOnce) {
                         nudgedOnce = true
-                        sendClientContentText(
-                            ws,
-                            "SILENT TOOL CALL ONLY — do NOT speak or reply with text. Immediately emit `execute_actions`, `inspect_screen_vision`, `wait_and_watch`, `pause_for_user`, or `finish_task` for the live screen."
-                        )
+                        val nudge = if (turnSubMode == TaskSubMode.PLAN_MODE) {
+                            "PLAN_MODE STRICT TEXT ONLY (ZERO AUDIO): Reply clearly in typed Hindi/Hinglish text via `plan_chat_reply(replyHindi)` (or `save_task_plan` with readyToExecuteNow=false). NEVER auto-switch without permission, DO NOT produce voice/audio, and DO NOT touch the screen."
+                        } else {
+                            "EXECUTE_MODE STRICT SILENT TOOL CALL ONLY (ZERO TEXT, ZERO AUDIO): Do NOT output chat text or audio. Immediately emit ONLY a tool call (`execute_actions`, `inspect_screen_vision`, `wait_and_watch`, `pause_for_user`, or `finish_task`)."
+                        }
+                        sendClientContentText(ws, nudge)
                         continue
                     }
                     throw IllegalStateException("Gemini 4 Live returned without emitting a tool call")
@@ -708,7 +894,8 @@ class GeminiTaskLiveWebSocketEngine(
                                 .toString()
                         )
                         if (!sent) throw IllegalStateException("Failed to send parallel skill toolResponse")
-                        onSkillStatus?.invoke("THINKING • Step $stepNumber", "Evaluating skill output...")
+                        val evalTag = if (turnSubMode == TaskSubMode.PLAN_MODE) "PLANNING" else "THINKING • Step $stepNumber"
+                        onSkillStatus?.invoke(evalTag, "Evaluating skill output...")
                         continue
                     }
 
@@ -743,8 +930,56 @@ class GeminiTaskLiveWebSocketEngine(
                         ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", skillRespArr)).toString())
                     }
 
-                    // Pick the primary action call and save all action call IDs so next turn delivers native `toolResponse`
                     val primaryAction = actionCalls.first()
+                    val primaryNameLower = primaryAction.name.lowercase()
+
+                    // Hard client-side enforcement: PLAN_MODE must NEVER touch phone UI/device execution tools!
+                    if (turnSubMode == TaskSubMode.PLAN_MODE && primaryNameLower !in PLAN_MODE_TOOL_NAMES) {
+                        blockedModeViolations++
+                        val rejectArr = JSONArray()
+                        for (call in actionCalls) {
+                            rejectArr.put(
+                                JSONObject()
+                                    .put("id", call.id)
+                                    .put("name", call.name)
+                                    .put(
+                                        "response",
+                                        JSONObject().put(
+                                            "error",
+                                            "BLOCKED IN PLAN_MODE: Never run screen or device actions during PLAN_MODE. Call `plan_chat_reply`, `save_task_plan`, or `switch_to_execute_mode` instead."
+                                        )
+                                    )
+                            )
+                        }
+                        ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", rejectArr)).toString())
+                        if (blockedModeViolations <= 2) continue
+                        throw IllegalStateException("Blocked device action '$primaryNameLower' inside PLAN_MODE")
+                    }
+
+                    // Hard client-side enforcement: EXECUTE_MODE must NEVER reply conversationally via plan_chat_reply!
+                    if (turnSubMode == TaskSubMode.EXECUTE_MODE && primaryNameLower == "plan_chat_reply") {
+                        blockedModeViolations++
+                        val rejectArr = JSONArray()
+                        for (call in actionCalls) {
+                            rejectArr.put(
+                                JSONObject()
+                                    .put("id", call.id)
+                                    .put("name", call.name)
+                                    .put(
+                                        "response",
+                                        JSONObject().put(
+                                            "error",
+                                            "BLOCKED IN EXECUTE_MODE: No conversational replies allowed. Emit `execute_actions`, `wait_and_watch`, `finish_task`, or `pause_for_user` silently."
+                                        )
+                                    )
+                            )
+                        }
+                        ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", rejectArr)).toString())
+                        if (blockedModeViolations <= 2) continue
+                        throw IllegalStateException("Blocked conversational tool inside silent EXECUTE_MODE")
+                    }
+
+                    // Save all action call IDs so next turn delivers native `toolResponse`
                     pendingActionFunctionCalls = actionCalls.map { it.id to it.name }
 
                     val rtt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
@@ -760,7 +995,11 @@ class GeminiTaskLiveWebSocketEngine(
                         modelTag = modelTag,
                         batchPrefix = "Gemini4Live"
                     ).copy(usedVisionTool = usedVisionToolThisTurn)
-                    return stripTaskSpeechFromDecision(parsed)
+                    return if (turnSubMode == TaskSubMode.PLAN_MODE) {
+                        parsed
+                    } else {
+                        stripTaskSpeechFromDecision(parsed)
+                    }
                 }
             }
         }
@@ -773,6 +1012,11 @@ class GeminiTaskLiveWebSocketEngine(
         activeTurnDeferred = deferred
         receivedNonToolAudioOrTextThisTurn = false
         lastNonToolActivityAtMs = 0L
+        serverAudioBytesThisTurn = 0L
+        synchronized(turnTextLock) {
+            turnAccumulatedText.clear()
+            turnAccumulatedTranscript.clear()
+        }
 
         val startMs = System.currentTimeMillis()
         try {
@@ -781,18 +1025,24 @@ class GeminiTaskLiveWebSocketEngine(
                 if (now - startMs >= TURN_TIMEOUT_MS) {
                     return TurnSignal.SocketError("Gemini 4 Live turn timed out (${TURN_TIMEOUT_MS / 1000}s)")
                 }
-                // Anti-audio-drift guard: if model accidentally started streaming audio without toolCall for >5s, cut it short cleanly
-                if (receivedNonToolAudioOrTextThisTurn &&
+                // Anti-audio-drift guard (only when Execute Mode had to fall back to AUDIO): cut quickly if streaming drifts
+                if (!preferTextOnlyModality &&
+                    receivedNonToolAudioOrTextThisTurn &&
                     lastNonToolActivityAtMs > 0L &&
                     now - startMs >= AUDIO_DRIFT_CUTOFF_MS
                 ) {
-                    return TurnSignal.TurnEndedWithoutTool("")
+                    val partialText = synchronized(turnTextLock) {
+                        turnAccumulatedText.toString().trim()
+                            .ifBlank { turnAccumulatedTranscript.toString().trim() }
+                    }
+                    return TurnSignal.TurnEndedWithoutTool(partialText)
                 }
                 val res = withTimeoutOrNull(250L) { deferred.await() }
                 if (res != null) return res
             }
             return deferred.await()
         } finally {
+            serverAudioBytesReceivedLastTurn = serverAudioBytesThisTurn
             if (activeTurnDeferred === deferred) {
                 activeTurnDeferred = null
             }
@@ -898,7 +1148,7 @@ class GeminiTaskLiveWebSocketEngine(
         return ws.send(payload.toString())
     }
 
-    private fun buildSetupPayloadJson(): String {
+    internal fun buildSetupPayloadJson(): String {
         val systemInstruction = JSONObject().put(
             "parts",
             JSONArray().put(
@@ -909,8 +1159,9 @@ class GeminiTaskLiveWebSocketEngine(
             )
         )
 
+        val modalityName = if (preferTextOnlyModality) "TEXT" else "AUDIO"
         val generationConfig = JSONObject()
-            .put("responseModalities", JSONArray().put("AUDIO"))
+            .put("responseModalities", JSONArray().put(modalityName))
             .put("temperature", 0.15)
 
         val tools = JSONArray().put(
@@ -922,6 +1173,9 @@ class GeminiTaskLiveWebSocketEngine(
             .put("generationConfig", generationConfig)
             .put("systemInstruction", systemInstruction)
             .put("tools", tools)
+        if (!preferTextOnlyModality) {
+            setupObj.put("outputAudioTranscription", JSONObject())
+        }
 
         if (useExtendedLiveSetup) {
             setupObj.put(
@@ -981,20 +1235,238 @@ class GeminiTaskLiveWebSocketEngine(
         pendingActionFunctionCalls = emptyList()
         latestResumableHandle = null
         serverGoAwayRequested = false
+        wsServerRejectedTextModality = false
+        serverAudioBytesThisTurn = 0L
+        serverAudioBytesReceivedLastTurn = 0L
+        planRestHistory.clear()
         currentSocketTurns = 0
         _needsContextRehydrate = false
         closeSocketOnlyLocked()
+    }
+
+    private suspend fun resolveFastPureTextRestModel(): String {
+        val existing = cachedPureTextRestModels
+        val models = if (existing.isNotEmpty()) {
+            existing
+        } else {
+            val fetched = TapMindDirectAiFallback.fetchGeminiNormalModels(cleanKeys, activeKeyIndex).getOrNull()?.models.orEmpty()
+            if (fetched.isNotEmpty()) {
+                cachedPureTextRestModels = fetched
+            }
+            fetched
+        }
+        val candidates = models.filterNot {
+            it.contains("tts", ignoreCase = true) ||
+                it.contains("audio", ignoreCase = true) ||
+                it.contains("live", ignoreCase = true) ||
+                it.contains("image", ignoreCase = true)
+        }.ifEmpty { models }
+        return candidates.firstOrNull { it.contains("flash-lite", ignoreCase = true) }
+            ?: candidates.firstOrNull { it.contains("flash", ignoreCase = true) }
+            ?: candidates.firstOrNull()
+            ?: throw IllegalStateException("No pure-TEXT Gemini model available on Task API key.")
+    }
+
+    private suspend fun executePlanTurnViaPureTextRestLocked(
+        userMessage: String,
+        planPrompt: String
+    ): LiveTurnDecision = withContext(Dispatchers.IO) {
+        if (cleanKeys.isEmpty()) throw IllegalStateException(missingGeminiTaskKeyGuidanceHindi())
+        val t0 = System.currentTimeMillis()
+        val modelId = resolveFastPureTextRestModel()
+        val planOnlyDecls = buildPlanModeFunctionDeclarations()
+        val toolsArr = JSONArray().put(JSONObject().put("functionDeclarations", planOnlyDecls))
+
+        val baseContents = JSONArray()
+        for (hist in planRestHistory.takeLast(14)) {
+            baseContents.put(hist)
+        }
+        val userEntry = JSONObject()
+            .put("role", "user")
+            .put("parts", JSONArray().put(JSONObject().put("text", planPrompt)))
+        baseContents.put(userEntry)
+
+        val orderedKeyIndices = buildOrderedKeyIndices()
+            .filterNot { deadKeyIndices.contains(it) }
+            .ifEmpty { buildOrderedKeyIndices() }
+
+        var lastError: Throwable? = null
+        for (keyIdx in orderedKeyIndices) {
+            val apiKey = cleanKeys[keyIdx]
+            var includeThinkingZero = true
+            for (attempt in 0..1) {
+                try {
+                    val workingContents = JSONArray(baseContents.toString())
+                    for (skillRound in 0..4) {
+                        val genCfg = JSONObject().put("temperature", 0.2)
+                        // Strictly NO maxOutputTokens limit in Plan Mode so AI can emit full unlimited responses.
+                        if (includeThinkingZero) {
+                            genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                        }
+                        val bodyObj = JSONObject()
+                            .put(
+                                "systemInstruction",
+                                JSONObject().put(
+                                    "parts",
+                                    JSONArray().put(
+                                        JSONObject().put(
+                                            "text",
+                                            SILENT_TOOL_ONLY_HEADER + "\n\n" + LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT
+                                        )
+                                    )
+                                )
+                            )
+                            .put("contents", workingContents)
+                            .put("generationConfig", genCfg)
+                            .put("tools", toolsArr)
+
+                        val respJson = TapMindDirectAiFallback.executeGeminiNormalGenerateContent(
+                            client = TapMindDirectAiFallback.restHttpClient,
+                            apiKey = apiKey,
+                            modelId = modelId,
+                            requestBodyJson = bodyObj.toString()
+                        )
+                        val parsed = TapMindDirectAiFallback.parseGeminiNormalResponse(respJson)
+                        val allCalls = parsed.functionCalls
+                        val skillCalls = allCalls.filter { it.optString("name").trim().lowercase() in PLAN_MODE_SKILL_NAMES }
+                        val planCalls = allCalls.filter { it.optString("name").trim().lowercase() in PLAN_MODE_TOOL_NAMES }
+
+                        if (skillCalls.isNotEmpty() && planCalls.isEmpty()) {
+                            onSkillStatus?.invoke("PLANNING", "Running ${skillCalls.joinToString(", ") { it.optString("name") }}...")
+                            val skillResults = coroutineScope {
+                                skillCalls.map { callObj ->
+                                    async(Dispatchers.IO) {
+                                        val fnName = callObj.optString("name").trim()
+                                        val fnArgsObj = callObj.optJSONObject("args") ?: JSONObject()
+                                        val kArgs = runCatching {
+                                            jsonParser.parseToJsonElement(fnArgsObj.toString()).jsonObject
+                                        }.getOrDefault(JsonObject(emptyMap()))
+                                        val resultPair = executeMidTurnSkill(
+                                            IncomingFunctionCall(
+                                                id = callObj.optString("id").ifBlank { "plan_skill_$skillRound" },
+                                                name = fnName,
+                                                args = kArgs
+                                            )
+                                        )
+                                        fnName to resultPair.first
+                                    }
+                                }.awaitAll()
+                            }
+                            val modelTurnContent = parsed.rawModelContent ?: JSONObject()
+                                .put("role", "model")
+                                .put(
+                                    "parts",
+                                    JSONArray().apply {
+                                        skillCalls.forEach { callObj ->
+                                            put(JSONObject().put("functionCall", callObj))
+                                        }
+                                    }
+                                )
+                            workingContents.put(modelTurnContent)
+                            val toolRespParts = JSONArray()
+                            skillResults.forEach { (fnName, resultText) ->
+                                toolRespParts.put(
+                                    JSONObject().put(
+                                        "functionResponse",
+                                        JSONObject()
+                                            .put("name", fnName)
+                                            .put("response", JSONObject().put("result", resultText))
+                                    )
+                                )
+                            }
+                            workingContents.put(
+                                JSONObject()
+                                    .put("role", "user")
+                                    .put("parts", toolRespParts)
+                            )
+                            continue
+                        }
+
+                        val rtt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                        serverAudioBytesReceivedLastTurn = 0L
+                        totalLiveTurns++
+
+                        planRestHistory.add(
+                            JSONObject()
+                                .put("role", "user")
+                                .put("parts", JSONArray().put(JSONObject().put("text", userMessage.trim())))
+                        )
+
+                        val chosenFn = planCalls.firstOrNull() ?: allCalls.firstOrNull()
+                        if (chosenFn != null) {
+                            val fnName = chosenFn.optString("name").trim()
+                            val fnArgsObj = chosenFn.optJSONObject("args") ?: JSONObject()
+                            val kArgs = runCatching {
+                                jsonParser.parseToJsonElement(fnArgsObj.toString()).jsonObject
+                            }.getOrDefault(JsonObject(emptyMap()))
+                            val modelTag = "Gemini TEXT ($modelId • 0B audio • ${rtt}ms)"
+                            val liveTurn = LivePipeProtocol.parseToolCallToLiveTurn(
+                                toolName = fnName,
+                                args = kArgs,
+                                roundTripMs = rtt,
+                                stepNumber = 0,
+                                modelTag = modelTag,
+                                batchPrefix = "PlanText"
+                            )
+                            planRestHistory.add(
+                                JSONObject()
+                                    .put("role", "model")
+                                    .put("parts", JSONArray().put(JSONObject().put("text", liveTurn.chatReplyHindi.ifBlank { parsed.text })))
+                            )
+                            return@withContext liveTurn
+                        }
+
+                        val replyText = parsed.text.trim()
+                        if (replyText.isNotBlank()) {
+                            planRestHistory.add(
+                                JSONObject()
+                                    .put("role", "model")
+                                    .put("parts", JSONArray().put(JSONObject().put("text", replyText)))
+                            )
+                            val modelTag = "Gemini TEXT ($modelId • 0B audio • ${rtt}ms)"
+                            return@withContext LiveTurnDecision(
+                                decision = AgentActionDecision(
+                                    thought = "Plan mode pure-TEXT reply",
+                                    action = AgentActionType.WAIT,
+                                    spokenHindi = "",
+                                    modelUsed = modelTag
+                                ),
+                                roundTripMs = rtt,
+                                isConversationalChatOnly = true,
+                                chatReplyHindi = replyText,
+                                modelUsed = modelTag
+                            )
+                        }
+                        throw IllegalStateException("Empty pure-TEXT response from $modelId")
+                    }
+                    throw IllegalStateException("Exceeded Plan Mode live search rounds without final reply")
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    lastError = err
+                    val msg = err.message.orEmpty()
+                    if (includeThinkingZero &&
+                        (msg.contains("thinking", ignoreCase = true) || msg.contains("Unknown name", ignoreCase = true))
+                    ) {
+                        includeThinkingZero = false
+                        continue
+                    }
+                    break
+                }
+            }
+        }
+        throw IllegalStateException(
+            "Plan Mode pure-TEXT turn failed: ${lastError?.message ?: "Connection failed"}",
+            lastError
+        )
     }
 
     companion object {
         private const val TAG = "Gemini4LiveTaskWS"
         private const val SETUP_TIMEOUT_MS = 8_000L
         private const val TURN_TIMEOUT_MS = 32_000L
-        private const val AUDIO_DRIFT_CUTOFF_MS = 4_500L
-        private const val MAX_TURNS_BEFORE_FRESH_SESSION = 16
-        private const val MID_TASK_ROTATE_TURNS = 24
-        private const val PROACTIVE_SOCKET_REFRESH_MS = 11 * 60 * 1000L
-        private const val MAX_SCREEN_CHARS = 12_000
+        private const val AUDIO_DRIFT_CUTOFF_MS = 1_800L
+        private const val MAX_SCREEN_CHARS = 14_000
         private const val MAX_APPS_CHARS = 8_000
 
         private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -1016,7 +1488,348 @@ class GeminiTaskLiveWebSocketEngine(
             TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH
         )
 
+        private val sharedPlanRestHistory = mutableListOf<JSONObject>()
+
+        fun clearSharedPlanRestHistory() {
+            synchronized(sharedPlanRestHistory) {
+                sharedPlanRestHistory.clear()
+            }
+        }
+
+        fun recordSharedSyncNoteInPlanHistory(note: String) {
+            val clean = note.trim()
+            if (clean.isBlank()) return
+            synchronized(sharedPlanRestHistory) {
+                sharedPlanRestHistory.add(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", "[EXECUTE_MODE_SYNC]: $clean")))
+                )
+                while (sharedPlanRestHistory.size > 20) {
+                    sharedPlanRestHistory.removeAt(0)
+                }
+            }
+        }
+
+        /**
+         * Dedicated Plan Mode pure-TEXT Gemini Flash REST turn with multi-key failover AND automatic
+         * HTTP 404 model catalog failover (so retired models like gemini-2.5-flash-lite seamlessly
+         * fail over to the next live Flash model without ever failing the turn). Zero server audio (0B).
+         */
+        suspend fun executePlanFlashTurnViaRest(
+            apiKeys: List<String>,
+            selectedKeyIndex: Int = 0,
+            preferredModel: String = "",
+            cachedModels: List<String> = emptyList(),
+            userMessage: String,
+            planPrompt: String,
+            onActiveKeyRotated: ((Int) -> Unit)? = null,
+            onModelAutoSelected: ((String, List<String>) -> Unit)? = null,
+            onSkillStatus: ((String, String) -> Unit)? = null,
+            skillExecutor: (suspend (name: String, args: JsonObject) -> String)? = null
+        ): LiveTurnDecision = withContext(Dispatchers.IO) {
+            val cleanKeys = apiKeys.map { it.trim() }.filter { it.isNotBlank() && !it.startsWith("gsk_") }.distinct()
+            if (cleanKeys.isEmpty()) {
+                throw IllegalStateException("Plan Mode के लिए Gemini API Key नहीं मिली! Settings में 'Plan Mode Flash Vault' में अपनी AIza... key डालें।")
+            }
+            val t0 = System.currentTimeMillis()
+            val planOnlyDecls = buildPlanModeFunctionDeclarations()
+            val toolsArr = JSONArray().put(JSONObject().put("functionDeclarations", planOnlyDecls))
+
+            val baseContents = JSONArray()
+            val historySnapshot = synchronized(sharedPlanRestHistory) {
+                sharedPlanRestHistory.takeLast(14).map { JSONObject(it.toString()) }
+            }
+            historySnapshot.forEach { baseContents.put(it) }
+            baseContents.put(
+                JSONObject()
+                    .put("role", "user")
+                    .put("parts", JSONArray().put(JSONObject().put("text", planPrompt)))
+            )
+
+            val safeStartIdx = selectedKeyIndex.coerceIn(0, cleanKeys.lastIndex)
+            val orderedKeyIndices = buildList {
+                add(safeStartIdx)
+                cleanKeys.indices.forEach { idx -> if (idx != safeStartIdx) add(idx) }
+            }
+
+            var candidateModels = buildList {
+                val pref = preferredModel.trim().removePrefix("models/")
+                if (pref.isNotBlank()) add(pref)
+                addAll(AiProviderConfig.rankPlanFlashModels(cachedModels))
+            }.distinctBy { it.lowercase() }.toMutableList()
+
+            var discoveredLiveModels = false
+            var lastError: Throwable? = null
+
+            for (keyIdx in orderedKeyIndices) {
+                val apiKey = cleanKeys[keyIdx]
+                if (candidateModels.isEmpty() && !discoveredLiveModels) {
+                    discoveredLiveModels = true
+                    val fetched = runCatching {
+                        TapMindDirectAiFallback.fetchGeminiNormalModels(
+                            apiKeys = cleanKeys,
+                            selectedKeyIndex = keyIdx
+                        )
+                    }.getOrNull()?.getOrNull()
+                    if (fetched != null && fetched.models.isNotEmpty()) {
+                        val ranked = AiProviderConfig.rankPlanFlashModels(fetched.models)
+                        if (ranked.isNotEmpty()) {
+                            candidateModels.addAll(ranked)
+                            onModelAutoSelected?.invoke(ranked.first(), ranked)
+                        }
+                    }
+                }
+                if (candidateModels.isEmpty()) {
+                    candidateModels.addAll(listOf("gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.0-flash"))
+                }
+
+                var modelIdx = 0
+                while (modelIdx < candidateModels.size) {
+                    val modelId = candidateModels[modelIdx]
+                    var includeThinkingZero = true
+                    var moveNextModel = false
+                    for (attempt in 0..1) {
+                        try {
+                            val workingContents = JSONArray(baseContents.toString())
+                            for (skillRound in 0..4) {
+                                val genCfg = JSONObject().put("temperature", 0.25)
+                                if (includeThinkingZero) {
+                                    genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                                }
+                                val bodyObj = JSONObject()
+                                    .put(
+                                        "systemInstruction",
+                                        JSONObject().put(
+                                            "parts",
+                                            JSONArray().put(
+                                                JSONObject().put(
+                                                    "text",
+                                                    SILENT_TOOL_ONLY_HEADER + "\n\n" + LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT
+                                                )
+                                            )
+                                        )
+                                    )
+                                    .put("contents", workingContents)
+                                    .put("generationConfig", genCfg)
+                                    .put("tools", toolsArr)
+
+                                val respJson = TapMindDirectAiFallback.executeGeminiNormalGenerateContent(
+                                    client = TapMindDirectAiFallback.restHttpClient,
+                                    apiKey = apiKey,
+                                    modelId = modelId,
+                                    requestBodyJson = bodyObj.toString()
+                                )
+                                val parsed = TapMindDirectAiFallback.parseGeminiNormalResponse(respJson)
+                                val allCalls = parsed.functionCalls
+                                val skillCalls = allCalls.filter { it.optString("name").trim().lowercase() in PLAN_MODE_SKILL_NAMES }
+                                val planCalls = allCalls.filter { it.optString("name").trim().lowercase() in PLAN_MODE_TOOL_NAMES }
+
+                                if (skillCalls.isNotEmpty() && planCalls.isEmpty()) {
+                                    onSkillStatus?.invoke("PLANNING", "Running ${skillCalls.joinToString(", ") { it.optString("name") }}...")
+                                    val skillResults = coroutineScope {
+                                        skillCalls.map { callObj ->
+                                            async(Dispatchers.IO) {
+                                                val fnName = callObj.optString("name").trim()
+                                                val fnArgsObj = callObj.optJSONObject("args") ?: JSONObject()
+                                                val kArgs = runCatching {
+                                                    jsonParser.parseToJsonElement(fnArgsObj.toString()).jsonObject
+                                                }.getOrDefault(JsonObject(emptyMap()))
+                                                val resultText = when {
+                                                    skillExecutor != null -> runCatching { skillExecutor(fnName, kArgs) }
+                                                        .getOrElse { "Skill error: ${it.message}" }
+                                                    fnName.equals(TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH, ignoreCase = true) -> {
+                                                        val q = (kArgs["query"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                                                        runCatching {
+                                                            TapMindLiveGoogleSearchEngine.searchLiveGoogle(q).toToolPayloadText()
+                                                        }.getOrDefault("No live web results found for '$q'.")
+                                                    }
+                                                    else -> "Skill '$fnName' unavailable."
+                                                }
+                                                fnName to resultText.take(4500)
+                                            }
+                                        }.awaitAll()
+                                    }
+                                    val modelTurnContent = parsed.rawModelContent ?: JSONObject()
+                                        .put("role", "model")
+                                        .put(
+                                            "parts",
+                                            JSONArray().apply {
+                                                skillCalls.forEach { callObj ->
+                                                    put(JSONObject().put("functionCall", callObj))
+                                                }
+                                            }
+                                        )
+                                    workingContents.put(modelTurnContent)
+                                    val toolRespParts = JSONArray()
+                                    skillResults.forEach { (fnName, resultText) ->
+                                        toolRespParts.put(
+                                            JSONObject().put(
+                                                "functionResponse",
+                                                JSONObject()
+                                                    .put("name", fnName)
+                                                    .put("response", JSONObject().put("result", resultText))
+                                            )
+                                        )
+                                    }
+                                    workingContents.put(
+                                        JSONObject()
+                                            .put("role", "user")
+                                            .put("parts", toolRespParts)
+                                    )
+                                    continue
+                                }
+
+                                val rtt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                                if (keyIdx != selectedKeyIndex) {
+                                    onActiveKeyRotated?.invoke(keyIdx)
+                                }
+                                if (!modelId.equals(preferredModel.trim().removePrefix("models/"), ignoreCase = true)) {
+                                    onModelAutoSelected?.invoke(modelId, candidateModels)
+                                }
+
+                                val chosenFn = planCalls.firstOrNull() ?: allCalls.firstOrNull()
+                                if (chosenFn != null) {
+                                    val fnName = chosenFn.optString("name").trim()
+                                    val fnArgsObj = chosenFn.optJSONObject("args") ?: JSONObject()
+                                    val kArgs = runCatching {
+                                        jsonParser.parseToJsonElement(fnArgsObj.toString()).jsonObject
+                                    }.getOrDefault(JsonObject(emptyMap()))
+                                    val modelTag = "Plan Flash ($modelId • 0B audio • ${rtt}ms)"
+                                    val liveTurn = LivePipeProtocol.parseToolCallToLiveTurn(
+                                        toolName = fnName,
+                                        args = kArgs,
+                                        roundTripMs = rtt,
+                                        stepNumber = 0,
+                                        modelTag = modelTag,
+                                        batchPrefix = "PlanFlash"
+                                    )
+                                    synchronized(sharedPlanRestHistory) {
+                                        sharedPlanRestHistory.add(
+                                            JSONObject()
+                                                .put("role", "user")
+                                                .put("parts", JSONArray().put(JSONObject().put("text", userMessage.trim())))
+                                        )
+                                        sharedPlanRestHistory.add(
+                                            JSONObject()
+                                                .put("role", "model")
+                                                .put("parts", JSONArray().put(JSONObject().put("text", liveTurn.chatReplyHindi.ifBlank { parsed.text })))
+                                        )
+                                        while (sharedPlanRestHistory.size > 20) sharedPlanRestHistory.removeAt(0)
+                                    }
+                                    return@withContext liveTurn
+                                }
+
+                                val replyText = parsed.text.trim()
+                                if (replyText.isNotBlank()) {
+                                    synchronized(sharedPlanRestHistory) {
+                                        sharedPlanRestHistory.add(
+                                            JSONObject()
+                                                .put("role", "user")
+                                                .put("parts", JSONArray().put(JSONObject().put("text", userMessage.trim())))
+                                        )
+                                        sharedPlanRestHistory.add(
+                                            JSONObject()
+                                                .put("role", "model")
+                                                .put("parts", JSONArray().put(JSONObject().put("text", replyText)))
+                                        )
+                                        while (sharedPlanRestHistory.size > 20) sharedPlanRestHistory.removeAt(0)
+                                    }
+                                    val modelTag = "Plan Flash ($modelId • 0B audio • ${rtt}ms)"
+                                    return@withContext LiveTurnDecision(
+                                        decision = AgentActionDecision(
+                                            thought = "Plan Mode Flash pure-TEXT reply",
+                                            action = AgentActionType.WAIT,
+                                            spokenHindi = "",
+                                            modelUsed = modelTag
+                                        ),
+                                        roundTripMs = rtt,
+                                        isConversationalChatOnly = true,
+                                        chatReplyHindi = replyText,
+                                        modelUsed = modelTag
+                                    )
+                                }
+                                throw IllegalStateException("Empty pure-TEXT response from $modelId")
+                            }
+                            throw IllegalStateException("Exceeded Plan Mode live search rounds without final reply")
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (err: Throwable) {
+                            lastError = err
+                            val msg = err.message.orEmpty()
+                            if (includeThinkingZero &&
+                                (msg.contains("thinking", ignoreCase = true) || msg.contains("Unknown name", ignoreCase = true))
+                            ) {
+                                includeThinkingZero = false
+                                continue
+                            }
+                            if (msg.contains("404") || msg.contains("not found", ignoreCase = true) || msg.contains("no longer available", ignoreCase = true)) {
+                                if (!discoveredLiveModels) {
+                                    discoveredLiveModels = true
+                                    val fetched = runCatching {
+                                        TapMindDirectAiFallback.fetchGeminiNormalModels(
+                                            apiKeys = cleanKeys,
+                                            selectedKeyIndex = keyIdx
+                                        )
+                                    }.getOrNull()?.getOrNull()
+                                    if (fetched != null && fetched.models.isNotEmpty()) {
+                                        val ranked = AiProviderConfig.rankPlanFlashModels(fetched.models)
+                                            .filterNot { it.equals(modelId, ignoreCase = true) }
+                                        ranked.forEach { m ->
+                                            if (candidateModels.none { it.equals(m, ignoreCase = true) }) {
+                                                candidateModels.add(m)
+                                            }
+                                        }
+                                    }
+                                }
+                                moveNextModel = true
+                                break
+                            }
+                            break
+                        }
+                    }
+                    if (!moveNextModel) break
+                    modelIdx++
+                }
+            }
+            throw IllegalStateException(
+                "Plan Mode Flash turn failed: ${lastError?.message ?: "Connection failed"}",
+                lastError
+            )
+        }
+
+        private val PLAN_MODE_TOOL_NAMES = setOf(
+            "plan_chat_reply",
+            "save_task_plan",
+            "switch_to_execute_mode",
+            "switch_to_normal_mode"
+        )
+
+        internal val PLAN_MODE_SKILL_NAMES = setOf(
+            TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH,
+            "check_installed_apps",
+            "inspect_app"
+        )
+
+        internal fun buildPlanModeFunctionDeclarations(): JSONArray {
+            val allDecls = buildGeminiTaskFunctionDeclarations()
+            val allowed = PLAN_MODE_TOOL_NAMES + PLAN_MODE_SKILL_NAMES
+            val out = JSONArray()
+            for (i in 0 until allDecls.length()) {
+                val d = allDecls.optJSONObject(i) ?: continue
+                if (d.optString("name").trim().lowercase() in allowed) {
+                    out.put(d)
+                }
+            }
+            return out
+        }
+
         val GEMINI_TASK_TOOL_NAMES: List<String> = listOf(
+            "plan_chat_reply",
+            "save_task_plan",
+            "switch_to_execute_mode",
+            "switch_to_normal_mode",
+            "switch_to_plan_mode",
             "execute_actions",
             "mark_on_screen",
             "wait_and_watch",
@@ -1032,14 +1845,56 @@ class GeminiTaskLiveWebSocketEngine(
             "inspect_app"
         )
 
+        internal fun inspectServerAudioBytes(parts: JsonArray?): Long {
+            if (parts == null || parts.isEmpty()) return 0L
+            var total = 0L
+            for (el in parts) {
+                val partObj = el as? JsonObject ?: continue
+                val inlineObj = partObj["inlineData"] as? JsonObject ?: continue
+                val mime = (inlineObj["mimeType"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val dataLen = (inlineObj["data"] as? JsonPrimitive)?.contentOrNull?.length ?: 0
+                if (dataLen > 0 && (mime.startsWith("audio/", ignoreCase = true) || mime.contains("pcm", ignoreCase = true))) {
+                    total += (dataLen.toLong() * 3L) / 4L
+                }
+            }
+            return total
+        }
+
+        internal fun extractModelTurnTextFromServerContent(serverContent: JsonObject): String {
+            val modelTurn = serverContent["modelTurn"] as? JsonObject ?: return ""
+            val parts = modelTurn["parts"] as? JsonArray ?: return ""
+            val sb = StringBuilder()
+            for (el in parts) {
+                val partObj = el as? JsonObject ?: continue
+                val isThought = (partObj["thought"] as? JsonPrimitive)?.contentOrNull
+                    ?.equals("true", ignoreCase = true) == true
+                if (isThought) continue
+                val text = (partObj["text"] as? JsonPrimitive)?.contentOrNull
+                if (!text.isNullOrEmpty()) {
+                    sb.append(text)
+                }
+            }
+            return sb.toString()
+        }
+
         const val SILENT_TOOL_ONLY_HEADER = """
-STRICT SILENT TOOL-ONLY EXECUTION LOCK (MANDATORY — NEVER VIOLATE):
-1. ZERO SPEECH & ZERO TEXT REPLIES: You MUST NEVER speak a single word, NEVER generate audio commentary, and NEVER type conversational chat replies!
-2. SCREEN-TASK ONLY: Inspect CURRENT_SCREEN_UI / LIVE_SCREEN_UI (and call `inspect_screen_vision` whenever visual clarity or visual state verification is needed, strictly only when text UI is insufficient) and execute Android UI tasks completely via tool calls.
-3. INSTANT TOOL CALLS WITH ZERO PREAMBLE: Emit your `toolCall` IMMEDIATELY as your very first output on every turn.
-4. PARALLEL TOOLS SUPPORTED: You may invoke multiple independent skill tools in parallel in one `toolCall` (e.g., `check_installed_apps` + `web_search_live` or `inspect_screen_vision`).
-5. SILENT COMPLETION (ZERO PREMATURE FINISH): NEVER call `finish_task` while any planned step or goal requirement remains undone! Only when 100% of ORIGINAL_USER_GOAL is genuinely verified complete on screen, call `finish_task` with concrete `verificationEvidence`, EMPTY `summaryHindi: ""`, and EMPTY `spokenHindi: ""`.
-6. Leave `spokenHindi`, `summaryHindi`, and `reasonHindi` EMPTY `""` on every single tool call!
+SINGLE-SOCKET DUAL TASK MODE PROTOCOL — STRICT TEXT/TOOLS ONLY (ZERO SERVER AUDIO):
+0. SERVER MODALITY RULE (APPLIES TO BOTH MODES):
+   - NEVER generate or stream voice/audio from the server — ONLY emit instant TEXT (`PLAN_MODE`) or TOOL CALLS (`EXECUTE_MODE`). Local Android TTS handles any user-triggered voice playback on the device speaker separately.
+1. When turn starts with `MODE: PLAN_MODE`:
+   - ONLY type text replies in Hindi/Hinglish (via `plan_chat_reply(replyHindi)` or direct text) with ZERO output length/token limit — give full, thorough, unlimited-length answers!
+   - LIVE GOOGLE SEARCH (`web_search_live`), `check_installed_apps`, and `inspect_app` are ENABLED in `PLAN_MODE` — use them anytime for live web info or app checks, while DO NOT touch the phone screen or produce voice/audio!
+   - NEVER auto-switch to Execute Mode without explicit user permission! When tasks are ready/updated, call `save_task_plan(overviewHindi, tasks, replyHindi, readyToExecuteNow=false)` with crisp numbered Main Headings, subTasks, and self-contained `detailedPrompt` blueprints, AND explicitly ask the user: "क्या मैं अब Execute Mode में स्विच होऊँ, या इसमें कुछ और बदलाव/काम जोड़ना है?"
+   - Call `switch_to_execute_mode` ONLY AFTER the user explicitly replies giving permission to switch (`"haan switch ho"`, `"switch karo"`, `"execute mode"`).
+2. When turn starts with `MODE: EXECUTE_MODE` (or `NEW_TASK_GOAL` / `STEP #`):
+   - SILENT TOOL-ONLY EXECUTION LOCK: Emit ZERO SPEECH, ZERO typed chat text, ZERO audio, and NEVER call `plan_chat_reply`.
+   - ONLY emit execution tool calls (`execute_actions`, `mark_on_screen`, `wait_and_watch`, `request_upfront_inputs`, `finish_task`, `pause_for_user`, skills).
+   - Inspect `CURRENT_SCREEN_UI` / `LIVE_SCREEN_UI` (call `inspect_screen_vision` ONLY when JSON UI lacks clarity or visual proof is needed).
+   - STRICT SEQUENTIAL COMPLETION: NEVER move to the next task or call `finish_task` until 100% of the current task is visibly verified complete!
+   - ANTI-LOOP & PERSISTENT ERROR MEMORY (NO HARDCODING): NEVER keep close-reopening or bouncing back and forth (`App A -> B -> A`) when clicks fail or a button is missing! First try `inspect_screen_vision`, `TAP_XY`, `SCROLL`, or Search on screen; if genuinely blocked, switch cleanly to an intelligent alternate option/source (`check_installed_apps`, browser/URL, `web_search_live`, SMS/Share/Direct APIs) and respect `[PERSISTENT_ERROR_MEMORY]`!
+   - CRITICAL-ONLY HUMAN-ASSIST WAIT MODE: If stuck critically after exhausting all retries & alternate options (or on biometric/CAPTCHA/UPI PIN), call `pause_for_user(pauseReasonHindi, thought)` so Android TTS speaks the step on speaker and waits live until the user clicks! Otherwise handle everything autonomously!
+   - Leave `spokenHindi`, `summaryHindi`, and `reasonHindi` EMPTY `""` on every normal tool call in `EXECUTE_MODE`!
+   - NEVER open the Android Settings app (`com.android.settings`) — use `SYSTEM_SETTINGS`/`DEVICE_UTILITY` Direct API JSON or `KEY_PRESS("QUICK_SETTINGS")`.
         """
 
         fun missingGeminiTaskKeyGuidanceHindi(): String =
@@ -1194,11 +2049,11 @@ STRICT SILENT TOOL-ONLY EXECUTION LOCK (MANDATORY — NEVER VIOLATE):
                 )
             )
 
-            // 5. pause_for_user
+            // 5. pause_for_user (CRITICAL-ONLY HUMAN-ASSIST WAIT MODE — never hard pauses, speaks via Android TTS & auto-resumes on user tap!)
             arr.put(
                 fnDecl(
                     name = "pause_for_user",
-                    description = "Pause strictly for biometric lock, visual CAPTCHA, or final UPI PIN payment.",
+                    description = "CRITICAL-ONLY HUMAN-ASSIST WAIT MODE: Use ONLY when genuinely blocked after trying all retries & alternate options (repeated unclickable control, critical error, biometric lock, visual CAPTCHA, login password, or final UPI PIN). Provide clear Hindi/Hinglish instruction in `pauseReasonHindi` (spoken via local Android TTS on speaker) and enter live Wait Mode that auto-resumes immediately when the user clicks on screen.",
                     parameters = JSONObject()
                         .put("type", "OBJECT")
                         .put(
@@ -1340,6 +2195,106 @@ STRICT SILENT TOOL-ONLY EXECUTION LOCK (MANDATORY — NEVER VIOLATE):
                                 .put("planChangeReason", JSONObject().put("type", "STRING"))
                         )
                         .put("required", JSONArray().put("label"))
+                )
+            )
+
+            // 14. plan_chat_reply (PLAN_MODE ONLY)
+            arr.put(
+                fnDecl(
+                    name = "plan_chat_reply",
+                    description = "PLAN_MODE ONLY: Reply conversationally in Hindi/Hinglish while discussing or clarifying tasks before creating a saved plan.",
+                    parameters = JSONObject()
+                        .put("type", "OBJECT")
+                        .put(
+                            "properties",
+                            JSONObject()
+                                .put("replyHindi", JSONObject().put("type", "STRING"))
+                        )
+                        .put("required", JSONArray().put("replyHindi"))
+                )
+            )
+
+            // 15. save_task_plan (PLAN_MODE ONLY — saves plan & asks permission, NEVER auto-switches)
+            arr.put(
+                fnDecl(
+                    name = "save_task_plan",
+                    description = "PLAN_MODE ONLY: Save structured Main Task Headings with nested subTasks and ultra-detailed 6-part autonomous execution prompts. Always set readyToExecuteNow=false and ask the user whether to switch to Execute Mode or add/edit tasks.",
+                    parameters = JSONObject()
+                        .put("type", "OBJECT")
+                        .put(
+                            "properties",
+                            JSONObject()
+                                .put("overviewHindi", JSONObject().put("type", "STRING"))
+                                .put("replyHindi", JSONObject().put("type", "STRING"))
+                                .put("readyToExecuteNow", JSONObject().put("type", "BOOLEAN").put("description", "Always set false. Never auto-switch without user confirmation."))
+                                .put(
+                                    "tasks",
+                                    JSONObject()
+                                        .put("type", "ARRAY")
+                                        .put(
+                                            "items",
+                                            JSONObject()
+                                                .put("type", "OBJECT")
+                                                .put(
+                                                    "properties",
+                                                    JSONObject()
+                                                        .put("heading", JSONObject().put("type", "STRING"))
+                                                        .put("detailedPrompt", JSONObject().put("type", "STRING"))
+                                                        .put("subTasks", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+                                                )
+                                                .put("required", JSONArray(listOf("heading", "detailedPrompt")))
+                                        )
+                                )
+                        )
+                        .put("required", JSONArray(listOf("overviewHindi", "tasks", "replyHindi")))
+                )
+            )
+
+            // 16. switch_to_execute_mode (PLAN_MODE ONLY — strictly after explicit user permission)
+            arr.put(
+                fnDecl(
+                    name = "switch_to_execute_mode",
+                    description = "PLAN_MODE ONLY: Switch Task Mode into silent Execute Mode ONLY AFTER the user explicitly tells you to switch or execute.",
+                    parameters = JSONObject()
+                        .put("type", "OBJECT")
+                        .put(
+                            "properties",
+                            JSONObject()
+                                .put("replyHindi", JSONObject().put("type", "STRING"))
+                        )
+                        .put("required", JSONArray().put("replyHindi"))
+                )
+            )
+
+            // 17. switch_to_normal_mode (PLAN_MODE or EXECUTE_MODE)
+            arr.put(
+                fnDecl(
+                    name = "switch_to_normal_mode",
+                    description = "Switch back to Normal AI chat mode when the user explicitly asks to leave Task Mode.",
+                    parameters = JSONObject()
+                        .put("type", "OBJECT")
+                        .put(
+                            "properties",
+                            JSONObject()
+                                .put("replyHindi", JSONObject().put("type", "STRING"))
+                        )
+                        .put("required", JSONArray().put("replyHindi"))
+                )
+            )
+
+            // 18. switch_to_plan_mode (EXECUTE_MODE -> PLAN_MODE)
+            arr.put(
+                fnDecl(
+                    name = "switch_to_plan_mode",
+                    description = "Return from silent Execute Mode back to Plan Mode (pure-TEXT Flash planning) when requested by the user.",
+                    parameters = JSONObject()
+                        .put("type", "OBJECT")
+                        .put(
+                            "properties",
+                            JSONObject()
+                                .put("replyHindi", JSONObject().put("type", "STRING"))
+                        )
+                        .put("required", JSONArray().put("replyHindi"))
                 )
             )
 

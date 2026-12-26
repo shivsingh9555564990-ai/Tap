@@ -59,7 +59,6 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -92,7 +91,9 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -150,6 +151,9 @@ import androidx.compose.material3.NavigationBarItem
 import com.example.agent.AppNavigationTarget
 import com.example.agent.PendingDocumentPickRequest
 import com.example.agent.TapMindAppMode
+import com.example.agent.TaskPlanHeadingItem
+import com.example.agent.TaskPlanStatus
+import com.example.agent.TaskSubMode
 import com.example.agent.TranslatorDirection
 import com.example.band.BluetoothBandState
 import com.example.ui.theme.TapMindCyan
@@ -345,7 +349,6 @@ fun TapMindChatScreen(
     var pendingStartLectureRecordingAfterMicGrant by remember { mutableStateOf(false) }
     var pendingConnectLiveModeAfterMicGrant by remember { mutableStateOf<TapMindNavTab?>(null) }
     var showPermissionsPanelExpanded by remember { mutableStateOf(false) }
-    var dismissDirectApiPermBanner by remember { mutableStateOf(false) }
 
     val lectureRecordingPermissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -692,82 +695,6 @@ fun TapMindChatScreen(
                 )
             }
 
-            if (!permissionStatus.allDirectApiPermissionsGranted &&
-                !dismissDirectApiPermBanner &&
-                (activeTab == TapMindNavTab.TASK_AGENT || activeTab == TapMindNavTab.NORMAL_AI)
-            ) {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp)
-                        .testTag("direct_api_permission_banner"),
-                    shape = RoundedCornerShape(12.dp),
-                    color = TapMindWarningAmber.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, TapMindWarningAmber.copy(alpha = 0.45f))
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Direct Controls Permission",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = buildString {
-                                    val missing = mutableListOf<String>()
-                                    if (!permissionStatus.isWriteSettingsEnabled) missing.add("Brightness")
-                                    if (!permissionStatus.isDndPolicyEnabled) missing.add("DND/Silent")
-                                    append(missing.joinToString(" & "))
-                                    append(" bina Settings khole control karne ke liye Allow karein.")
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2
-                            )
-                        }
-                        if (!permissionStatus.isWriteSettingsEnabled) {
-                            OutlinedButton(
-                                onClick = { PermissionUtils.openWriteSettingsDirect(context) },
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("banner_allow_write_settings_button"),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Text("Brightness", style = MaterialTheme.typography.labelSmall)
-                            }
-                        } else if (!permissionStatus.isDndPolicyEnabled) {
-                            OutlinedButton(
-                                onClick = { PermissionUtils.openDndPolicySettingsDirect(context) },
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("banner_allow_dnd_button"),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Text("DND", style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                        IconButton(
-                            onClick = { dismissDirectApiPermBanner = true },
-                            modifier = Modifier.testTag("banner_dismiss_direct_api_perm_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Dismiss permission banner",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
             when (activeTab) {
                 TapMindNavTab.BAND_HUB -> {
                     SmartBandHubScreen(
@@ -824,7 +751,8 @@ fun TapMindChatScreen(
                         onSetPrimarySosContact = { p -> viewModel.setPrimarySosContact(p) },
                         onResetSosSaveStatus = { viewModel.resetSosSaveStatus() },
                         onTriggerSos = { targetPhone, channel -> viewModel.triggerEmergencySos(context, targetPhone, channel) },
-                        onClearFeedback = { viewModel.clearBandHubFeedback() }
+                        onClearFeedback = { viewModel.clearBandHubFeedback() },
+                        onToggleTaskModeTestingBypass = { viewModel.setTaskModeTestingBypass(it) }
                     )
                 }
 
@@ -942,6 +870,12 @@ fun TapMindChatScreen(
                             onOpenBatteryOptimization = {
                                 PermissionUtils.openBatteryOptimizationSettingsDirect(context)
                             },
+                            onOpenWriteSettings = {
+                                PermissionUtils.openWriteSettingsDirect(context)
+                            },
+                            onOpenDndPolicySettings = {
+                                PermissionUtils.openDndPolicySettingsDirect(context)
+                            },
                             onOpenFullPermissionSetup = {
                                 showPermissionsPanelExpanded = false
                                 viewModel.reopenPermissionSetupGate()
@@ -996,6 +930,36 @@ fun TapMindChatScreen(
                                     Text("Band Hub")
                                 }
                             }
+                        }
+                    }
+
+                    // Task Mode: Band-Free Testing Card + Plan/Execute Mode Switcher + Sequential Checklist
+                    if (activeTab == TapMindNavTab.TASK_AGENT) {
+                        if (!bandState.isAppUnlockedForBand) {
+                            TaskModeTestingBypassCard(
+                                enabled = liveState.isTaskModeTestingBypassEnabled,
+                                onToggle = { viewModel.setTaskModeTestingBypass(it) }
+                            )
+                        }
+
+                        TaskSubModeSwitcherBar(
+                            currentSubMode = liveState.taskSubMode,
+                            hasPlannedTasks = liveState.taskPlanItems.isNotEmpty(),
+                            isExecuting = liveState.isActiveOrPaused,
+                            onSelectSubMode = { viewModel.setTaskSubMode(it) },
+                            onStartPlannedExecution = { viewModel.startPlannedExecution() }
+                        )
+
+                        AnimatedVisibility(
+                            visible = liveState.taskPlanItems.isNotEmpty() || liveState.queuedPlanBatchesCount > 0,
+                            enter = expandVertically() + fadeIn(),
+                            exit = shrinkVertically() + fadeOut()
+                        ) {
+                            TaskPlanChecklistCard(
+                                overview = liveState.taskPlanOverview,
+                                items = liveState.taskPlanItems,
+                                queuedBatchesCount = liveState.queuedPlanBatchesCount
+                            )
                         }
                     }
 
@@ -1176,6 +1140,8 @@ fun TapMindChatScreen(
             onSaveAndRunDirect = { updated -> viewModel.saveProviderConfigAndRunDirect(updated) },
             onReloadPreloadedKey = { viewModel.reloadPreloadedGroqKey() },
             onReloadPreloadedGeminiKey = { viewModel.reloadPreloadedGeminiKey() },
+            onReloadPreloadedPlanGeminiKey = { viewModel.reloadPreloadedPlanGeminiKey() },
+            onReloadPreloadedGeminiNormalKey = { viewModel.reloadPreloadedGeminiNormalKey() },
             onDismiss = { showProviderSheet = false }
         )
     }
@@ -1541,7 +1507,17 @@ private fun TapMindQuickControlDock(
         }
 
         // Ultra-slim status line showing per-mode AI engine state
-        if (isLiveConnected) {
+        if (!isNormalTab && liveState.taskSubMode == TaskSubMode.PLAN_MODE) {
+            val planModelLabel = com.example.ai.AiProviderConfigStore.current().planBadgeLabel()
+            Text(
+                text = "🧠 Task Mode (Plan • $planModelLabel • Pure TEXT • 0B Audio)",
+                style = MaterialTheme.typography.labelSmall,
+                color = TapMindCyan,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        } else if (isLiveConnected) {
             val resolvedNow = com.example.ai.AiProviderConfigStore.resolveEndpoint()
             val activeModelName = com.example.ai.AiProviderConfig.shortModelDisplayName(
                 liveModel.ifBlank { resolvedNow.selectedModel }
@@ -1550,7 +1526,7 @@ private fun TapMindQuickControlDock(
                 text = if (isNormalTab) {
                     "⚡ Normal AI Ready (${resolvedNow.providerLabel} • $activeModelName)"
                 } else {
-                    "⚡ Task Mode Ready (Gemini 4 Live • $activeModelName)"
+                    "⚡ Task Mode (Execute Silent • $activeModelName • Shared Memory)"
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = TapMindSuccessGreen,
@@ -1564,6 +1540,7 @@ private fun TapMindQuickControlDock(
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .clickable(onClick = onTogglePermissionsExpanded)
                     .testTag("toggle_permissions_setup_chip"),
@@ -1574,7 +1551,7 @@ private fun TapMindQuickControlDock(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
@@ -1593,6 +1570,310 @@ private fun TapMindQuickControlDock(
                         color = TapMindCyan,
                         fontWeight = FontWeight.Bold
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskModeTestingBypassCard(
+    enabled: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = if (enabled) TapMindCyan.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+        border = BorderStroke(
+            1.dp,
+            if (enabled) TapMindCyan.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.task_testing_bypass_title),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = if (enabled) TapMindCyan else MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = stringResource(R.string.task_testing_bypass_desc),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onToggle,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("task_mode_testing_bypass_toggle")
+            )
+        }
+    }
+}
+
+@Composable
+private fun TaskSubModeSwitcherBar(
+    currentSubMode: TaskSubMode,
+    hasPlannedTasks: Boolean,
+    isExecuting: Boolean,
+    onSelectSubMode: (TaskSubMode) -> Unit,
+    onStartPlannedExecution: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val isPlanSelected = currentSubMode == TaskSubMode.PLAN_MODE
+        Surface(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { onSelectSubMode(TaskSubMode.PLAN_MODE) }
+                .testTag("task_submode_plan"),
+            shape = RoundedCornerShape(12.dp),
+            color = if (isPlanSelected) TapMindCyan.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant,
+            border = BorderStroke(
+                1.dp,
+                if (isPlanSelected) TapMindCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+            )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    text = stringResource(R.string.task_submode_plan_label),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (isPlanSelected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (isPlanSelected) TapMindCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        val isExecuteSelected = currentSubMode == TaskSubMode.EXECUTE_MODE
+        Surface(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { onSelectSubMode(TaskSubMode.EXECUTE_MODE) }
+                .testTag("task_submode_execute"),
+            shape = RoundedCornerShape(12.dp),
+            color = if (isExecuteSelected) TapMindSuccessGreen.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant,
+            border = BorderStroke(
+                1.dp,
+                if (isExecuteSelected) TapMindSuccessGreen else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+            )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    text = stringResource(R.string.task_submode_execute_label),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (isExecuteSelected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (isExecuteSelected) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (hasPlannedTasks && isPlanSelected && !isExecuting) {
+            Button(
+                onClick = onStartPlannedExecution,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("task_start_execute_button"),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = TapMindSuccessGreen,
+                    contentColor = Color(0xFF080D1A)
+                ),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.task_start_execute_cta),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskPlanChecklistCard(
+    overview: String,
+    items: List<TaskPlanHeadingItem>,
+    queuedBatchesCount: Int
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .testTag("task_plan_checklist_card"),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)),
+        border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.4f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = overview.ifBlank { stringResource(R.string.task_plan_overview_header) },
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (queuedBatchesCount > 0) {
+                    Surface(
+                        color = TapMindWarningAmber.copy(alpha = 0.2f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.task_queued_batches_fmt, queuedBatchesCount),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TapMindWarningAmber,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+            }
+
+            items.forEach { item ->
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        when (item.status) {
+                            TaskPlanStatus.RUNNING -> {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = TapMindCyan
+                                )
+                            }
+                            TaskPlanStatus.COMPLETED -> {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = stringResource(R.string.task_step_completed_desc),
+                                    tint = TapMindSuccessGreen,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            TaskPlanStatus.FAILED -> {
+                                Icon(
+                                    imageVector = Icons.Default.ErrorOutline,
+                                    contentDescription = stringResource(R.string.task_step_failed_desc),
+                                    tint = TapMindErrorRose,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            TaskPlanStatus.PENDING -> {
+                                Box(
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .padding(2.dp)
+                                        .border(1.5.dp, MaterialTheme.colorScheme.onSurfaceVariant, CircleShape)
+                                )
+                            }
+                        }
+                        Text(
+                            text = "${item.id}. ${item.heading}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = if (item.status == TaskPlanStatus.RUNNING) FontWeight.Bold else FontWeight.SemiBold,
+                            color = when (item.status) {
+                                TaskPlanStatus.COMPLETED -> TapMindSuccessGreen
+                                TaskPlanStatus.RUNNING -> TapMindCyan
+                                TaskPlanStatus.FAILED -> TapMindErrorRose
+                                TaskPlanStatus.PENDING -> MaterialTheme.colorScheme.onSurface
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    if (item.subTasks.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier.padding(start = 26.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            item.subTasks.forEach { sub ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (sub.isCompleted) {
+                                        Icon(
+                                            imageVector = Icons.Default.Check,
+                                            contentDescription = stringResource(R.string.subtask_completed_desc),
+                                            tint = TapMindSuccessGreen,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(5.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f))
+                                        )
+                                    }
+                                    Text(
+                                        text = sub.title,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (sub.isCompleted) {
+                                            TapMindSuccessGreen
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1777,6 +2058,8 @@ private fun PermissionRedirectBanner(
     onEnableMicrophone: () -> Unit,
     onEnableDefaultAssistant: () -> Unit,
     onOpenBatteryOptimization: () -> Unit,
+    onOpenWriteSettings: () -> Unit = {},
+    onOpenDndPolicySettings: () -> Unit = {},
     onOpenFullPermissionSetup: () -> Unit = {}
 ) {
     Card(
@@ -2072,6 +2355,52 @@ private fun PermissionRedirectBanner(
                             text = "Fix",
                             style = MaterialTheme.typography.labelLarge
                         )
+                    }
+                }
+            }
+
+            if (!permissionStatus.allDirectApiPermissionsGranted) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.direct_system_controls_banner_title),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!permissionStatus.isWriteSettingsEnabled) {
+                        OutlinedButton(
+                            onClick = onOpenWriteSettings,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("enable_write_settings_button"),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.allow_write_settings_action),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                    if (!permissionStatus.isDndPolicyEnabled) {
+                        OutlinedButton(
+                            onClick = onOpenDndPolicySettings,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("enable_dnd_policy_button"),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.allow_dnd_policy_action),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
                     }
                 }
             }
