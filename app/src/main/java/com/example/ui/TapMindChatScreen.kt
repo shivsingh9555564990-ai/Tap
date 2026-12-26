@@ -196,6 +196,7 @@ fun TapMindChatScreen(
     val inputText by viewModel.inputText.collectAsStateWithLifecycle()
     val providerConfig by viewModel.providerConfig.collectAsStateWithLifecycle()
     val fetchedModelsByProvider by viewModel.fetchedModelsByProvider.collectAsStateWithLifecycle()
+    val planCustomFetchedModels by viewModel.planCustomFetchedModels.collectAsStateWithLifecycle()
     val isFetchingModels by viewModel.isFetchingModels.collectAsStateWithLifecycle()
     val providerStatusMessage by viewModel.providerStatusMessage.collectAsStateWithLifecycle()
     val guardianName by viewModel.guardianName.collectAsStateWithLifecycle()
@@ -1142,6 +1143,8 @@ fun TapMindChatScreen(
             onReloadPreloadedGeminiKey = { viewModel.reloadPreloadedGeminiKey() },
             onReloadPreloadedPlanGeminiKey = { viewModel.reloadPreloadedPlanGeminiKey() },
             onReloadPreloadedGeminiNormalKey = { viewModel.reloadPreloadedGeminiNormalKey() },
+            planCustomFetchedModels = planCustomFetchedModels,
+            onFetchPlanCustomModels = { draft -> viewModel.fetchPlanCustomBaseUrlModels(draft) },
             onDismiss = { showProviderSheet = false }
         )
     }

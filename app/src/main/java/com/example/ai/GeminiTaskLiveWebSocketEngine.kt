@@ -21,8 +21,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -1794,6 +1796,370 @@ class GeminiTaskLiveWebSocketEngine(
             }
             throw IllegalStateException(
                 "Plan Mode Flash turn failed: ${lastError?.message ?: "Connection failed"}",
+                lastError
+            )
+        }
+
+        internal fun convertGeminiSchemaToOpenAiSchema(value: Any?): Any? {
+            return when (value) {
+                is JSONObject -> {
+                    val out = JSONObject()
+                    val keys = value.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = value.opt(k)
+                        if (k == "type" && v is String) {
+                            out.put(k, v.lowercase())
+                        } else {
+                            out.put(k, convertGeminiSchemaToOpenAiSchema(v))
+                        }
+                    }
+                    out
+                }
+                is JSONArray -> {
+                    val out = JSONArray()
+                    for (i in 0 until value.length()) {
+                        out.put(convertGeminiSchemaToOpenAiSchema(value.opt(i)))
+                    }
+                    out
+                }
+                else -> value
+            }
+        }
+
+        internal fun buildPlanModeOpenAiTools(): JSONArray {
+            val decls = buildPlanModeFunctionDeclarations()
+            val out = JSONArray()
+            for (i in 0 until decls.length()) {
+                val d = decls.optJSONObject(i) ?: continue
+                val name = d.optString("name").trim()
+                if (name.isBlank()) continue
+                val description = d.optString("description")
+                val rawParams = d.optJSONObject("parameters") ?: JSONObject().put("type", "OBJECT")
+                val openAiParams = (convertGeminiSchemaToOpenAiSchema(rawParams) as? JSONObject)
+                    ?: JSONObject().put("type", "object")
+                out.put(
+                    JSONObject()
+                        .put("type", "function")
+                        .put(
+                            "function",
+                            JSONObject()
+                                .put("name", name)
+                                .put("description", description)
+                                .put("parameters", openAiParams)
+                        )
+                )
+            }
+            return out
+        }
+
+        /**
+         * Dedicated Plan Mode pure-TEXT OpenAI-compatible Custom Base URL REST turn
+         * (supports keyless endpoints such as `https://superavon-1.onrender.com/v1` and optional Bearer keys).
+         * Shares [sharedPlanRestHistory], tool declarations, and strict zero-server-audio rules with Gemini Flash.
+         */
+        suspend fun executePlanCustomBaseUrlTurnViaRest(
+            baseUrl: String,
+            apiKeys: List<String> = emptyList(),
+            selectedKeyIndex: Int = 0,
+            preferredModel: String = "",
+            cachedModels: List<String> = emptyList(),
+            userMessage: String,
+            planPrompt: String,
+            onActiveKeyRotated: ((Int) -> Unit)? = null,
+            onModelAutoSelected: ((String, List<String>) -> Unit)? = null,
+            onSkillStatus: ((String, String) -> Unit)? = null,
+            skillExecutor: (suspend (name: String, args: JsonObject) -> String)? = null
+        ): LiveTurnDecision = withContext(Dispatchers.IO) {
+            val resolvedBaseUrl = AiProviderConfigStore.normalizeBaseUrl(
+                baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL },
+                fallback = AiProviderConfig.CUSTOM_BASE_URL
+            )
+            val endpointUrl = TapMindDirectAiFallback.buildChatCompletionsUrl(resolvedBaseUrl)
+            val cleanKeys = apiKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            val orderedKeySlots: List<Pair<Int, String>> = if (cleanKeys.isEmpty()) {
+                listOf(0 to "")
+            } else {
+                val safeStart = selectedKeyIndex.coerceIn(0, cleanKeys.lastIndex)
+                buildList {
+                    add(safeStart to cleanKeys[safeStart])
+                    cleanKeys.indices.forEach { idx -> if (idx != safeStart) add(idx to cleanKeys[idx]) }
+                }
+            }
+            val t0 = System.currentTimeMillis()
+            val openAiTools = buildPlanModeOpenAiTools()
+            val systemText = SILENT_TOOL_ONLY_HEADER + "\n\n" + LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT
+
+            val baseMessages = JSONArray()
+            baseMessages.put(JSONObject().put("role", "system").put("content", systemText))
+            val historySnapshot = synchronized(sharedPlanRestHistory) {
+                sharedPlanRestHistory.takeLast(14).map { JSONObject(it.toString()) }
+            }
+            historySnapshot.forEach { item ->
+                val rawRole = item.optString("role").trim().lowercase()
+                val role = if (rawRole == "model" || rawRole == "assistant") "assistant" else "user"
+                val parts = item.optJSONArray("parts")
+                val text = buildString {
+                    if (parts != null) {
+                        for (p in 0 until parts.length()) {
+                            val t = parts.optJSONObject(p)?.optString("text").orEmpty()
+                            if (t.isNotBlank()) {
+                                if (isNotEmpty()) append('\n')
+                                append(t)
+                            }
+                        }
+                    }
+                }.trim()
+                if (text.isNotBlank()) {
+                    baseMessages.put(JSONObject().put("role", role).put("content", text))
+                }
+            }
+            baseMessages.put(JSONObject().put("role", "user").put("content", planPrompt))
+
+            val candidateModels = buildList {
+                val pref = preferredModel.trim()
+                if (pref.isNotBlank()) add(pref)
+                cachedModels.map { it.trim() }.filter { it.isNotBlank() }.forEach { add(it) }
+            }.distinctBy { it.lowercase() }.toMutableList()
+
+            var discoveredLiveModels = false
+            var lastError: Throwable? = null
+            val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+            for ((keyIdx, apiKey) in orderedKeySlots) {
+                if (candidateModels.isEmpty() && !discoveredLiveModels) {
+                    discoveredLiveModels = true
+                    val fetched = runCatching {
+                        TapMindDirectAiFallback.fetchModelsForEndpoint(
+                            baseUrl = resolvedBaseUrl,
+                            apiKeys = cleanKeys,
+                            selectedKeyIndex = keyIdx,
+                            filterGroqChatOnly = false
+                        )
+                    }.getOrNull()?.getOrNull()
+                    if (fetched != null && fetched.models.isNotEmpty()) {
+                        candidateModels.addAll(fetched.models)
+                        onModelAutoSelected?.invoke(fetched.models.first(), fetched.models)
+                    }
+                }
+                if (candidateModels.isEmpty()) {
+                    lastError = IllegalStateException("No live models found at $resolvedBaseUrl/models. Tap 'Fetch Live Models' in Plan Mode settings.")
+                    break
+                }
+
+                var modelIdx = 0
+                while (modelIdx < candidateModels.size) {
+                    val modelId = candidateModels[modelIdx]
+                    var includeTools = true
+                    var moveNextModel = false
+
+                    for (attempt in 0..1) {
+                        try {
+                            val workingMessages = JSONArray(baseMessages.toString())
+                            for (skillRound in 0..4) {
+                                val bodyObj = JSONObject()
+                                    .put("model", modelId)
+                                    .put("messages", workingMessages)
+                                    .put("temperature", 0.25)
+                                    .put("stream", false)
+                                if (includeTools) {
+                                    bodyObj.put("tools", openAiTools)
+                                    bodyObj.put("tool_choice", "auto")
+                                }
+
+                                val reqBuilder = Request.Builder()
+                                    .url(endpointUrl)
+                                    .header("Accept", "application/json")
+                                    .post(bodyObj.toString().toRequestBody(jsonMediaType))
+                                if (apiKey.isNotBlank()) {
+                                    reqBuilder.header("Authorization", "Bearer $apiKey")
+                                }
+
+                                val rawResp = TapMindDirectAiFallback.restHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                                    val txt = resp.body?.string().orEmpty()
+                                    if (!resp.isSuccessful) {
+                                        throw IllegalStateException("HTTP ${resp.code}: ${txt.take(260)}")
+                                    }
+                                    txt
+                                }
+
+                                val root = JSONObject(rawResp)
+                                val firstChoice = root.optJSONArray("choices")?.optJSONObject(0)
+                                val messageObj = firstChoice?.optJSONObject("message")
+                                    ?: throw IllegalStateException("Missing choices[0].message from $modelId")
+
+                                val rawToolCalls = messageObj.optJSONArray("tool_calls") ?: JSONArray()
+                                val parsedCalls = mutableListOf<Triple<String, String, JSONObject>>()
+                                for (i in 0 until rawToolCalls.length()) {
+                                    val tc = rawToolCalls.optJSONObject(i) ?: continue
+                                    val callId = tc.optString("id").ifBlank { "call_${skillRound}_$i" }
+                                    val fnObj = tc.optJSONObject("function") ?: continue
+                                    val fnName = fnObj.optString("name").trim()
+                                    if (fnName.isBlank()) continue
+                                    val rawArgs = fnObj.opt("arguments")
+                                    val argsObj = when (rawArgs) {
+                                        is JSONObject -> rawArgs
+                                        is String -> runCatching { JSONObject(rawArgs.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+                                        else -> JSONObject()
+                                    }
+                                    parsedCalls.add(Triple(callId, fnName, argsObj))
+                                }
+
+                                val skillCalls = parsedCalls.filter { it.second.lowercase() in PLAN_MODE_SKILL_NAMES }
+                                val planCalls = parsedCalls.filter { it.second.lowercase() in PLAN_MODE_TOOL_NAMES }
+
+                                if (skillCalls.isNotEmpty() && planCalls.isEmpty()) {
+                                    onSkillStatus?.invoke("PLANNING", "Running ${skillCalls.joinToString(", ") { it.second }}...")
+                                    val skillResults = coroutineScope {
+                                        skillCalls.map { (callId, fnName, argsObj) ->
+                                            async(Dispatchers.IO) {
+                                                val kArgs = runCatching {
+                                                    jsonParser.parseToJsonElement(argsObj.toString()).jsonObject
+                                                }.getOrDefault(JsonObject(emptyMap()))
+                                                val resultText = when {
+                                                    skillExecutor != null -> runCatching { skillExecutor(fnName, kArgs) }
+                                                        .getOrElse { "Skill error: ${it.message}" }
+                                                    fnName.equals(TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH, ignoreCase = true) -> {
+                                                        val q = (kArgs["query"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                                                        runCatching {
+                                                            TapMindLiveGoogleSearchEngine.searchLiveGoogle(q).toToolPayloadText()
+                                                        }.getOrDefault("No live web results found for '$q'.")
+                                                    }
+                                                    else -> "Skill '$fnName' unavailable."
+                                                }
+                                                callId to resultText.take(4500)
+                                            }
+                                        }.awaitAll()
+                                    }
+                                    workingMessages.put(JSONObject(messageObj.toString()))
+                                    skillResults.forEach { (callId, resultText) ->
+                                        workingMessages.put(
+                                            JSONObject()
+                                                .put("role", "tool")
+                                                .put("tool_call_id", callId)
+                                                .put("content", resultText)
+                                        )
+                                    }
+                                    continue
+                                }
+
+                                val rtt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                                if (cleanKeys.isNotEmpty() && keyIdx != selectedKeyIndex) {
+                                    onActiveKeyRotated?.invoke(keyIdx)
+                                }
+                                if (!modelId.equals(preferredModel.trim(), ignoreCase = true)) {
+                                    onModelAutoSelected?.invoke(modelId, candidateModels.toList())
+                                }
+
+                                val modelTag = "Plan URL ($modelId • 0B audio • ${rtt}ms)"
+                                val rawText = messageObj.optString("content").orEmpty()
+                                val cleanText = TapMindDirectAiFallback.stripReasoningThinkTags(rawText).trim()
+
+                                val chosenCall = planCalls.firstOrNull() ?: parsedCalls.firstOrNull()
+                                if (chosenCall != null) {
+                                    val (_, fnName, argsObj) = chosenCall
+                                    val kArgs = runCatching {
+                                        jsonParser.parseToJsonElement(argsObj.toString()).jsonObject
+                                    }.getOrDefault(JsonObject(emptyMap()))
+                                    val liveTurn = LivePipeProtocol.parseToolCallToLiveTurn(
+                                        toolName = fnName,
+                                        args = kArgs,
+                                        roundTripMs = rtt,
+                                        stepNumber = 0,
+                                        modelTag = modelTag,
+                                        batchPrefix = "PlanUrl"
+                                    )
+                                    synchronized(sharedPlanRestHistory) {
+                                        sharedPlanRestHistory.add(
+                                            JSONObject()
+                                                .put("role", "user")
+                                                .put("parts", JSONArray().put(JSONObject().put("text", userMessage.trim())))
+                                        )
+                                        sharedPlanRestHistory.add(
+                                            JSONObject()
+                                                .put("role", "model")
+                                                .put("parts", JSONArray().put(JSONObject().put("text", liveTurn.chatReplyHindi.ifBlank { cleanText })))
+                                        )
+                                        while (sharedPlanRestHistory.size > 20) sharedPlanRestHistory.removeAt(0)
+                                    }
+                                    return@withContext liveTurn
+                                }
+
+                                if (cleanText.isNotBlank()) {
+                                    synchronized(sharedPlanRestHistory) {
+                                        sharedPlanRestHistory.add(
+                                            JSONObject()
+                                                .put("role", "user")
+                                                .put("parts", JSONArray().put(JSONObject().put("text", userMessage.trim())))
+                                        )
+                                        sharedPlanRestHistory.add(
+                                            JSONObject()
+                                                .put("role", "model")
+                                                .put("parts", JSONArray().put(JSONObject().put("text", cleanText)))
+                                        )
+                                        while (sharedPlanRestHistory.size > 20) sharedPlanRestHistory.removeAt(0)
+                                    }
+                                    return@withContext LiveTurnDecision(
+                                        decision = AgentActionDecision(
+                                            thought = "Plan Mode Custom Base URL pure-TEXT reply",
+                                            action = AgentActionType.WAIT,
+                                            spokenHindi = "",
+                                            modelUsed = modelTag
+                                        ),
+                                        roundTripMs = rtt,
+                                        isConversationalChatOnly = true,
+                                        chatReplyHindi = cleanText,
+                                        modelUsed = modelTag
+                                    )
+                                }
+                                throw IllegalStateException("Empty pure-TEXT response from $modelId")
+                            }
+                            throw IllegalStateException("Exceeded Plan Mode live search rounds without final reply")
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (err: Throwable) {
+                            lastError = err
+                            val msg = err.message.orEmpty()
+                            if (includeTools &&
+                                (msg.contains("HTTP 400", ignoreCase = true) || msg.contains("HTTP 422", ignoreCase = true)) &&
+                                (msg.contains("tool", ignoreCase = true) || msg.contains("function", ignoreCase = true))
+                            ) {
+                                includeTools = false
+                                continue
+                            }
+                            if (msg.contains("404") ||
+                                msg.contains("not found", ignoreCase = true) ||
+                                msg.contains("no longer available", ignoreCase = true) ||
+                                msg.contains("does not exist", ignoreCase = true)
+                            ) {
+                                if (!discoveredLiveModels) {
+                                    discoveredLiveModels = true
+                                    val fetched = runCatching {
+                                        TapMindDirectAiFallback.fetchModelsForEndpoint(
+                                            baseUrl = resolvedBaseUrl,
+                                            apiKeys = cleanKeys,
+                                            selectedKeyIndex = keyIdx,
+                                            filterGroqChatOnly = false
+                                        )
+                                    }.getOrNull()?.getOrNull()
+                                    fetched?.models?.forEach { m ->
+                                        if (candidateModels.none { it.equals(m, ignoreCase = true) }) {
+                                            candidateModels.add(m)
+                                        }
+                                    }
+                                }
+                                moveNextModel = true
+                                break
+                            }
+                            break
+                        }
+                    }
+                    if (!moveNextModel) break
+                    modelIdx++
+                }
+            }
+            throw IllegalStateException(
+                "Plan Mode Base URL turn failed ($resolvedBaseUrl): ${lastError?.message ?: "Connection failed"}",
                 lastError
             )
         }

@@ -503,4 +503,48 @@ class ExampleRobolectricTest {
         com.example.agent.AgentRuntimeState.clearPlanExecuteSyncNotes()
         com.example.ai.GeminiTaskLiveWebSocketEngine.clearSharedPlanRestHistory()
     }
+
+    @Test
+    fun `plan mode custom base url cache persists independently from normal and flash vaults`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.ai.AiProviderConfigStore.init(context)
+        val seed = com.example.ai.AiProviderConfigStore.createDefaultInitialConfig().copy(
+            customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
+                baseUrl = "https://normal.example.com/v1",
+                selectedModel = "normal-only-model",
+                cachedFetchedModels = listOf("normal-only-model")
+            ),
+            geminiPlanProfile = com.example.ai.ProviderProfileConfig(
+                baseUrl = com.example.ai.AiProviderConfig.GEMINI_REST_BASE_URL,
+                apiKeys = listOf("AIzaFlashVaultKey12345"),
+                selectedModel = "gemini-3.5-flash",
+                cachedFetchedModels = listOf("gemini-3.5-flash")
+            ),
+            planModeProviderType = com.example.ai.PlanModeProviderType.CUSTOM_BASE_URL
+        )
+        com.example.ai.AiProviderConfigStore.updateAndSave(context, seed, synchronousCommit = true)
+
+        com.example.ai.AiProviderConfigStore.updatePlanCustomModelsCacheSafely(
+            context = context,
+            fetchedModels = listOf("superavon-fast", "superavon-pro"),
+            baseUrl = com.example.ai.AiProviderConfig.CUSTOM_BASE_URL,
+            preferredSelectedModelIfBlank = "superavon-fast"
+        )
+
+        val after = com.example.ai.AiProviderConfigStore.current()
+        assertEquals(com.example.ai.PlanModeProviderType.CUSTOM_BASE_URL, after.planModeProviderType)
+        assertEquals(com.example.ai.AiProviderConfig.CUSTOM_BASE_URL, after.planCustomBaseUrlProfile.baseUrl)
+        assertEquals("superavon-fast", after.planCustomBaseUrlProfile.selectedModel)
+        assertEquals(listOf("superavon-fast", "superavon-pro"), after.planCustomBaseUrlProfile.cachedFetchedModels)
+        assertEquals("normal-only-model", after.customBaseUrlProfile.selectedModel)
+        assertEquals("gemini-3.5-flash", after.geminiPlanProfile.selectedModel)
+
+        val tools = com.example.ai.GeminiTaskLiveWebSocketEngine.buildPlanModeOpenAiTools()
+        assertTrue(tools.length() >= 4)
+        val firstTool = tools.getJSONObject(0)
+        assertEquals("function", firstTool.getString("type"))
+        val params = firstTool.getJSONObject("function").getJSONObject("parameters")
+        assertEquals("object", params.getString("type"))
+    }
 }
+

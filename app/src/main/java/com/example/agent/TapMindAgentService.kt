@@ -3540,9 +3540,23 @@ class TapMindAgentService : Service() {
         planJob = serviceScope.launch {
             AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.TASK_MODE)
             AgentRuntimeState.setTaskSubMode(applicationContext, TaskSubMode.PLAN_MODE)
-            val planEndpoint = AiProviderConfigStore.resolvePlanGeminiEndpoint()
-            val planCachedModels = AiProviderConfigStore.current().geminiPlanProfile.cachedFetchedModels
-            val modelDisplay = planEndpoint.selectedModel.ifBlank { "Auto Flash" }
+            val currentCfg = AiProviderConfigStore.current()
+            val useCustomBaseUrl = currentCfg.planModeProviderType == com.example.ai.PlanModeProviderType.CUSTOM_BASE_URL
+            val planEndpoint = if (useCustomBaseUrl) {
+                AiProviderConfigStore.resolvePlanCustomBaseUrlEndpoint(currentCfg)
+            } else {
+                AiProviderConfigStore.resolvePlanGeminiEndpoint()
+            }
+            val planCachedModels = if (useCustomBaseUrl) {
+                currentCfg.planCustomBaseUrlProfile.cachedFetchedModels
+            } else {
+                currentCfg.geminiPlanProfile.cachedFetchedModels
+            }
+            val modelDisplay = if (useCustomBaseUrl) {
+                planEndpoint.selectedModel.ifBlank { "My Base URL" }
+            } else {
+                planEndpoint.selectedModel.ifBlank { "Auto Flash" }
+            }
             AgentRuntimeState.update {
                 it.copy(
                     liveStatusLine = "🧠 Plan Mode ($modelDisplay • Pure TEXT): सोच रहा है...",
@@ -3568,8 +3582,9 @@ class TapMindAgentService : Service() {
                 }
                 val syncNotes = AgentRuntimeState.getPlanExecuteSyncNotesFormatted(maxNotes = 8)
                 val errorMem = TapMindErrorMemoryStore.formatMemorySummaryForAi(applicationContext)
+                val engineLabel = if (useCustomBaseUrl) "Custom Base URL" else "Gemini Flash"
                 val planPrompt = buildString {
-                    appendLine("MODE: PLAN_MODE (Pure-TEXT Gemini Flash • 0B server audio • NO device actions)")
+                    appendLine("MODE: PLAN_MODE (Pure-TEXT $engineLabel • 0B server audio • NO device actions)")
                     appendLine("[SHARED_PLAN_AND_EXECUTE_MEMORY]:")
                     if (currentPlanSummary.isNotBlank()) appendLine("SAVED_PLAN:\n$currentPlanSummary")
                     val savedFields = AgentRuntimeState.getSavedUserFieldsFormatted()
@@ -3581,54 +3596,87 @@ class TapMindAgentService : Service() {
                     appendLine("USER_MESSAGE: $clean")
                 }.trim()
 
-                val turn = com.example.ai.GeminiTaskLiveWebSocketEngine.executePlanFlashTurnViaRest(
-                    apiKeys = planEndpoint.apiKeys,
-                    selectedKeyIndex = planEndpoint.selectedKeyIndex,
-                    preferredModel = planEndpoint.selectedModel,
-                    cachedModels = planCachedModels,
-                    userMessage = clean,
-                    planPrompt = planPrompt,
-                    onActiveKeyRotated = { rotatedIdx ->
-                        AiProviderConfigStore.updateProfileCacheAndSave(
-                            context = applicationContext,
-                            targetMode = com.example.ai.AiProviderMode.GEMINI_PLAN_MODE,
-                            selectedKeyIndex = rotatedIdx
-                        )
-                    },
-                    onModelAutoSelected = { chosen, rankedList ->
-                        AiProviderConfigStore.updateFetchedModelsCacheSafely(
-                            context = applicationContext,
-                            targetMode = com.example.ai.AiProviderMode.GEMINI_PLAN_MODE,
-                            fetchedModels = rankedList,
-                            preferredSelectedModelIfBlank = chosen
-                        )
-                    },
-                    onSkillStatus = { badge, detail ->
-                        AgentRuntimeState.update {
-                            it.copy(
-                                activeActionBadge = badge,
-                                liveStatusLine = detail.take(120)
-                            )
+                val planSkillExecutor: suspend (String, kotlinx.serialization.json.JsonObject) -> String = { fnName, kArgs ->
+                    when (fnName.lowercase()) {
+                        "check_installed_apps" -> {
+                            val q = (kArgs["query"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
+                            AppLauncherHelper.queryInstalledApps(applicationContext, q)
                         }
-                    },
-                    skillExecutor = { fnName, kArgs ->
-                        when (fnName.lowercase()) {
-                            "check_installed_apps" -> {
-                                val q = (kArgs["query"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
-                                AppLauncherHelper.queryInstalledApps(applicationContext, q)
-                            }
-                            "inspect_app" -> {
-                                val target = (kArgs["appNameOrPackage"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
-                                AppLauncherHelper.getDeepAppXRayInfo(applicationContext, listOf(target))
-                            }
-                            com.example.ai.TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH -> {
-                                val q = (kArgs["query"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
-                                com.example.ai.TapMindLiveGoogleSearchEngine.searchLiveGoogle(q).toToolPayloadText()
-                            }
-                            else -> "Skill '$fnName' executed."
+                        "inspect_app" -> {
+                            val target = (kArgs["appNameOrPackage"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
+                            AppLauncherHelper.getDeepAppXRayInfo(applicationContext, listOf(target))
                         }
+                        com.example.ai.TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH -> {
+                            val q = (kArgs["query"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
+                            com.example.ai.TapMindLiveGoogleSearchEngine.searchLiveGoogle(q).toToolPayloadText()
+                        }
+                        else -> "Skill '$fnName' executed."
                     }
-                )
+                }
+                val planSkillStatus: (String, String) -> Unit = { badge, detail ->
+                    AgentRuntimeState.update {
+                        it.copy(
+                            activeActionBadge = badge,
+                            liveStatusLine = detail.take(120)
+                        )
+                    }
+                }
+
+                val turn = if (useCustomBaseUrl) {
+                    com.example.ai.GeminiTaskLiveWebSocketEngine.executePlanCustomBaseUrlTurnViaRest(
+                        baseUrl = planEndpoint.baseUrl,
+                        apiKeys = planEndpoint.apiKeys,
+                        selectedKeyIndex = planEndpoint.selectedKeyIndex,
+                        preferredModel = planEndpoint.selectedModel,
+                        cachedModels = planCachedModels,
+                        userMessage = clean,
+                        planPrompt = planPrompt,
+                        onActiveKeyRotated = { rotatedIdx ->
+                            AiProviderConfigStore.updatePlanCustomModelsCacheSafely(
+                                context = applicationContext,
+                                fetchedModels = planCachedModels,
+                                baseUrl = planEndpoint.baseUrl,
+                                activeKeyIndex = rotatedIdx
+                            )
+                        },
+                        onModelAutoSelected = { chosen, liveList ->
+                            AiProviderConfigStore.updatePlanCustomModelsCacheSafely(
+                                context = applicationContext,
+                                fetchedModels = liveList,
+                                baseUrl = planEndpoint.baseUrl,
+                                preferredSelectedModelIfBlank = chosen
+                            )
+                        },
+                        onSkillStatus = planSkillStatus,
+                        skillExecutor = planSkillExecutor
+                    )
+                } else {
+                    com.example.ai.GeminiTaskLiveWebSocketEngine.executePlanFlashTurnViaRest(
+                        apiKeys = planEndpoint.apiKeys,
+                        selectedKeyIndex = planEndpoint.selectedKeyIndex,
+                        preferredModel = planEndpoint.selectedModel,
+                        cachedModels = planCachedModels,
+                        userMessage = clean,
+                        planPrompt = planPrompt,
+                        onActiveKeyRotated = { rotatedIdx ->
+                            AiProviderConfigStore.updateProfileCacheAndSave(
+                                context = applicationContext,
+                                targetMode = com.example.ai.AiProviderMode.GEMINI_PLAN_MODE,
+                                selectedKeyIndex = rotatedIdx
+                            )
+                        },
+                        onModelAutoSelected = { chosen, rankedList ->
+                            AiProviderConfigStore.updateFetchedModelsCacheSafely(
+                                context = applicationContext,
+                                targetMode = com.example.ai.AiProviderMode.GEMINI_PLAN_MODE,
+                                fetchedModels = rankedList,
+                                preferredSelectedModelIfBlank = chosen
+                            )
+                        },
+                        onSkillStatus = planSkillStatus,
+                        skillExecutor = planSkillExecutor
+                    )
+                }
 
                 val textAudioTag = "TEXT • 0B AUDIO"
                 if (turn.isPlanSaved && turn.plannedTasks.isNotEmpty()) {

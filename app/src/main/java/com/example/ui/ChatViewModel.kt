@@ -120,6 +120,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val _fetchedModelsByProvider = MutableStateFlow<Map<AiProviderMode, List<String>>>(emptyMap())
     val fetchedModelsByProvider: StateFlow<Map<AiProviderMode, List<String>>> = _fetchedModelsByProvider.asStateFlow()
 
+    private val _planCustomFetchedModels = MutableStateFlow<List<String>>(emptyList())
+    val planCustomFetchedModels: StateFlow<List<String>> = _planCustomFetchedModels.asStateFlow()
+
     private val _isFetchingModels = MutableStateFlow(false)
     val isFetchingModels: StateFlow<Boolean> = _isFetchingModels.asStateFlow()
 
@@ -191,6 +194,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             AiProviderMode.GEMINI_PLAN_MODE to initialGeminiPlanModels,
             AiProviderMode.CUSTOM_BASE_URL to initialCustomModels
         )
+        _planCustomFetchedModels.value = initialCfg.planCustomBaseUrlProfile.cachedFetchedModels.ifEmpty {
+            listOfNotNull(initialCfg.planCustomBaseUrlProfile.selectedModel.takeIf { it.isNotBlank() })
+        }
         AgentRuntimeState.ensureVaultLoaded(application)
         bandManager.startMonitoring()
         bandManager.refreshState()
@@ -736,14 +742,67 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         val cleanedGemini = draftConfig.geminiTaskProfile.sanitizedForPersistence(forGeminiTask = true)
+        val cleanedPlanCustom = draftConfig.planCustomBaseUrlProfile
+            .sanitizedForPersistence(forGeminiTask = false, allowGeminiModels = true)
+            .let { prof ->
+                prof.copy(
+                    baseUrl = AiProviderConfigStore.normalizeBaseUrl(
+                        prof.baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL },
+                        fallback = AiProviderConfig.CUSTOM_BASE_URL
+                    )
+                )
+            }
         return AiProviderConfig(
             mode = safeMode,
             groqProfile = cleanedGroq,
             geminiNormalProfile = cleanedGeminiNormal,
             customBaseUrlProfile = cleanedCustom,
             geminiTaskProfile = cleanedGemini,
-            geminiPlanProfile = cleanedGeminiPlan
+            geminiPlanProfile = cleanedGeminiPlan,
+            planModeProviderType = draftConfig.planModeProviderType,
+            planCustomBaseUrlProfile = cleanedPlanCustom
         )
+    }
+
+    fun fetchPlanCustomBaseUrlModels(draftConfig: AiProviderConfig) {
+        modelFetchJob?.cancel()
+        val fetchEpoch = configMutationEpoch.get()
+        modelFetchJob = viewModelScope.launch {
+            val normalizedDraft = normalizeDraftForGroq(draftConfig)
+            val baseUrl = normalizedDraft.planCustomBaseUrlProfile.baseUrl
+                .ifBlank { AiProviderConfig.CUSTOM_BASE_URL }
+            val keys = normalizedDraft.planCustomBaseUrlProfile.apiKeys
+            _isFetchingModels.value = true
+            _providerStatusMessage.value = "Fetching live models from Plan Mode Base URL ($baseUrl)..."
+            val result = com.example.ai.TapMindDirectAiFallback.fetchModelsForEndpoint(
+                baseUrl = baseUrl,
+                apiKeys = keys,
+                selectedKeyIndex = normalizedDraft.planCustomBaseUrlProfile.selectedKeyIndex,
+                filterGroqChatOnly = false
+            )
+            if (fetchEpoch != configMutationEpoch.get()) {
+                _isFetchingModels.value = false
+                return@launch
+            }
+            result.onSuccess { fetchRes ->
+                val liveModels = fetchRes.models
+                val chosenModel = normalizedDraft.planCustomBaseUrlProfile.selectedModel
+                    .takeIf { sel -> sel.isNotBlank() && liveModels.any { it.equals(sel, ignoreCase = true) } }
+                    ?: liveModels.firstOrNull().orEmpty()
+                _planCustomFetchedModels.value = liveModels
+                AiProviderConfigStore.updatePlanCustomModelsCacheSafely(
+                    context = getApplication(),
+                    fetchedModels = liveModels,
+                    baseUrl = baseUrl,
+                    activeKeyIndex = fetchRes.activeKeyIndex,
+                    preferredSelectedModelIfBlank = chosenModel
+                )
+                _providerStatusMessage.value = "✅ Plan Mode Base URL: ${chosenModel.ifBlank { "Auto" }} (${liveModels.size} live models, ${fetchRes.latencyMs}ms)"
+            }.onFailure { err ->
+                _providerStatusMessage.value = "Could not fetch Plan Mode Base URL models: ${err.message ?: "Check Base URL or internet"}"
+            }
+            _isFetchingModels.value = false
+        }
     }
 
     fun fetchModelsForDraft(
@@ -973,7 +1032,31 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val hasGroqKey = savedCfg.groqProfile.primaryApiKey().isNotBlank()
 
         planModelFetchJob?.cancel()
-        if (hasGeminiPlanKey) {
+        if (savedCfg.planModeProviderType == com.example.ai.PlanModeProviderType.CUSTOM_BASE_URL) {
+            val planUrl = savedCfg.planCustomBaseUrlProfile.baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL }
+            planModelFetchJob = viewModelScope.launch(Dispatchers.IO) {
+                val urlRes = com.example.ai.TapMindDirectAiFallback.fetchModelsForEndpoint(
+                    baseUrl = planUrl,
+                    apiKeys = savedCfg.planCustomBaseUrlProfile.apiKeys,
+                    selectedKeyIndex = savedCfg.planCustomBaseUrlProfile.selectedKeyIndex,
+                    filterGroqChatOnly = false
+                ).getOrNull()
+                if (urlRes != null && saveEpoch == configMutationEpoch.get()) {
+                    val liveModels = urlRes.models
+                    val selNow = savedCfg.planCustomBaseUrlProfile.selectedModel.trim()
+                    val finalModel = selNow.takeIf { sel -> sel.isNotBlank() && liveModels.any { it.equals(sel, ignoreCase = true) } }
+                        ?: liveModels.firstOrNull().orEmpty()
+                    AiProviderConfigStore.updatePlanCustomModelsCacheSafely(
+                        context = getApplication(),
+                        fetchedModels = liveModels,
+                        baseUrl = planUrl,
+                        activeKeyIndex = urlRes.activeKeyIndex,
+                        preferredSelectedModelIfBlank = finalModel
+                    )
+                    _planCustomFetchedModels.value = liveModels
+                }
+            }
+        } else if (hasGeminiPlanKey) {
             planModelFetchJob = viewModelScope.launch(Dispatchers.IO) {
                 val planRes = com.example.ai.TapMindDirectAiFallback.fetchGeminiNormalModels(
                     apiKeys = savedCfg.geminiPlanProfile.apiKeys,

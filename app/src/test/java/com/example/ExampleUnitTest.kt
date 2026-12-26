@@ -2813,4 +2813,47 @@ class ExampleUnitTest {
         )
         assertTrue(toPlan.switchToPlanModeRequested)
     }
+
+    @Test
+    fun planModeCustomBaseUrl_defaultsPreloadRoundTripAndSchemaConversion() {
+        val defaults = AiProviderConfigStore.createDefaultInitialConfig()
+        assertEquals(com.example.ai.PlanModeProviderType.GEMINI_FLASH, defaults.planModeProviderType)
+        assertEquals(
+            AiProviderConfig.CUSTOM_BASE_URL,
+            defaults.planCustomBaseUrlProfile.baseUrl
+        )
+
+        val customCfg = defaults.copy(
+            planModeProviderType = com.example.ai.PlanModeProviderType.CUSTOM_BASE_URL,
+            planCustomBaseUrlProfile = com.example.ai.ProviderProfileConfig(
+                baseUrl = "https://superavon-1.onrender.com/v1/",
+                apiKeys = listOf("sk-plan-optional-key"),
+                selectedKeyIndex = 0,
+                selectedModel = "gpt-4o-mini",
+                cachedFetchedModels = listOf("gpt-4o-mini", "llama-3.3-70b")
+            ),
+            customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
+                baseUrl = "https://normal-only.example.com/v1",
+                selectedModel = "normal-model"
+            )
+        )
+
+        val serialized = AiProviderConfigStore.serializeConfig(customCfg)
+        val restored = AiProviderConfigStore.deserializeConfig(serialized)
+        org.junit.Assert.assertNotNull(restored)
+        assertEquals(com.example.ai.PlanModeProviderType.CUSTOM_BASE_URL, restored?.planModeProviderType)
+        assertEquals("https://superavon-1.onrender.com/v1", restored?.planCustomBaseUrlProfile?.baseUrl)
+        assertEquals("gpt-4o-mini", restored?.planCustomBaseUrlProfile?.selectedModel)
+        assertEquals("sk-plan-optional-key", restored?.planCustomBaseUrlProfile?.primaryApiKey())
+        assertEquals("https://normal-only.example.com/v1", restored?.customBaseUrlProfile?.baseUrl)
+        assertEquals("normal-model", restored?.customBaseUrlProfile?.selectedModel)
+
+        val ep = AiProviderConfigStore.resolvePlanCustomBaseUrlEndpoint(restored!!)
+        assertEquals(AiProviderMode.CUSTOM_BASE_URL, ep.mode)
+        assertEquals("https://superavon-1.onrender.com/v1", ep.baseUrl)
+        assertEquals("gpt-4o-mini", ep.selectedModel)
+        assertEquals("sk-plan-optional-key", ep.apiKey)
+        assertTrue(restored.planBadgeLabel().contains("URL"))
+    }
 }
+

@@ -32,6 +32,11 @@ enum class AiProviderMode(val displayName: String) {
     GEMINI_PLAN_MODE("Gemini Plan Flash")
 }
 
+enum class PlanModeProviderType(val displayLabel: String) {
+    GEMINI_FLASH("Gemini Flash"),
+    CUSTOM_BASE_URL("My Base URL")
+}
+
 data class ProviderProfileConfig(
     val apiKeys: List<String> = emptyList(),
     val selectedKeyIndex: Int = 0,
@@ -148,6 +153,10 @@ data class AiProviderConfig(
     ),
     val geminiPlanProfile: ProviderProfileConfig = ProviderProfileConfig(
         baseUrl = GEMINI_REST_BASE_URL
+    ),
+    val planModeProviderType: PlanModeProviderType = PlanModeProviderType.GEMINI_FLASH,
+    val planCustomBaseUrlProfile: ProviderProfileConfig = ProviderProfileConfig(
+        baseUrl = CUSTOM_BASE_URL
     )
 ) {
     val universalApiKey: String
@@ -197,9 +206,15 @@ data class AiProviderConfig(
     fun taskBadgeLabel(): String = "Gemini 4 Live ⚡"
 
     fun planBadgeLabel(): String {
-        val chosen = geminiPlanProfile.selectedModel.trim()
-            .ifBlank { geminiPlanProfile.cachedFetchedModels.firstOrNull().orEmpty().trim() }
-        return if (chosen.isNotBlank()) shortModelDisplayName(chosen) else "Auto Flash"
+        return if (planModeProviderType == PlanModeProviderType.CUSTOM_BASE_URL) {
+            val chosen = planCustomBaseUrlProfile.selectedModel.trim()
+                .ifBlank { planCustomBaseUrlProfile.cachedFetchedModels.firstOrNull().orEmpty().trim() }
+            if (chosen.isNotBlank()) "URL ⚡ ${shortModelDisplayName(chosen)}" else "Base URL ⚡"
+        } else {
+            val chosen = geminiPlanProfile.selectedModel.trim()
+                .ifBlank { geminiPlanProfile.cachedFetchedModels.firstOrNull().orEmpty().trim() }
+            if (chosen.isNotBlank()) shortModelDisplayName(chosen) else "Auto Flash"
+        }
     }
 
     companion object {
@@ -342,6 +357,14 @@ object AiProviderConfigStore {
                 selectedModel = "",
                 cachedFetchedModels = emptyList(),
                 baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL
+            ),
+            planModeProviderType = PlanModeProviderType.GEMINI_FLASH,
+            planCustomBaseUrlProfile = ProviderProfileConfig(
+                apiKeys = emptyList(),
+                selectedKeyIndex = 0,
+                selectedModel = "",
+                cachedFetchedModels = emptyList(),
+                baseUrl = AiProviderConfig.CUSTOM_BASE_URL
             )
         )
     }
@@ -820,6 +843,16 @@ object AiProviderConfigStore {
         val cleanGeminiPlan = cfg.geminiPlanProfile
             .sanitizedForPersistence(forGeminiTask = false, allowGeminiModels = true, forGeminiNormal = true)
             .copy(baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL)
+        val cleanPlanCustom = cfg.planCustomBaseUrlProfile
+            .sanitizedForPersistence(forGeminiTask = false, allowGeminiModels = true)
+            .let { prof ->
+                prof.copy(
+                    baseUrl = normalizeBaseUrl(
+                        prof.baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL },
+                        fallback = AiProviderConfig.CUSTOM_BASE_URL
+                    )
+                )
+            }
         val cleanGroq = cfg.groqProfile
             .sanitizedForPersistence(forGeminiTask = false)
             .copy(baseUrl = AiProviderConfig.GROQ_BASE_URL)
@@ -829,7 +862,9 @@ object AiProviderConfigStore {
             geminiNormalProfile = cleanGeminiNormal,
             customBaseUrlProfile = cleanCustom,
             geminiTaskProfile = cfg.geminiTaskProfile.sanitizedForPersistence(forGeminiTask = true),
-            geminiPlanProfile = cleanGeminiPlan
+            geminiPlanProfile = cleanGeminiPlan,
+            planModeProviderType = cfg.planModeProviderType,
+            planCustomBaseUrlProfile = cleanPlanCustom
         )
     }
 
@@ -840,6 +875,7 @@ object AiProviderConfigStore {
         val g = sanitized.groqProfile
         val gemNorm = sanitized.geminiNormalProfile
         val gemPlan = sanitized.geminiPlanProfile
+        val planCustom = sanitized.planCustomBaseUrlProfile
         val custom = sanitized.customBaseUrlProfile
         val gem = sanitized.geminiTaskProfile
         val groqJson = buildJsonObject {
@@ -860,6 +896,13 @@ object AiProviderConfigStore {
             put("selectedModel", gemPlan.selectedModel)
             put("cachedFetchedModels", buildJsonArray { gemPlan.cachedFetchedModels.forEach { add(JsonPrimitive(it)) } })
         }
+        val planCustomJson = buildJsonObject {
+            put("baseUrl", planCustom.baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL })
+            put("apiKeys", buildJsonArray { planCustom.apiKeys.forEach { add(JsonPrimitive(it)) } })
+            put("selectedKeyIndex", planCustom.selectedKeyIndex)
+            put("selectedModel", planCustom.selectedModel)
+            put("cachedFetchedModels", buildJsonArray { planCustom.cachedFetchedModels.forEach { add(JsonPrimitive(it)) } })
+        }
         val customJson = buildJsonObject {
             put("baseUrl", custom.baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL })
             put("apiKeys", buildJsonArray { custom.apiKeys.forEach { add(JsonPrimitive(it)) } })
@@ -874,9 +917,11 @@ object AiProviderConfigStore {
         }
         return buildJsonObject {
             put("mode", sanitized.mode.name)
+            put("planModeProviderType", sanitized.planModeProviderType.name)
             put("groqProfile", groqJson)
             put("geminiNormalProfile", geminiNormalJson)
             put("geminiPlanProfile", geminiPlanJson)
+            put("planCustomBaseUrlProfile", planCustomJson)
             put("customBaseUrlProfile", customJson)
             put("geminiTaskProfile", geminiJson)
         }.toString()
@@ -1001,6 +1046,34 @@ object AiProviderConfigStore {
                 else -> AiProviderMode.GROQ_API
             }
 
+            val planCustomObj = root["planCustomBaseUrlProfile"] as? JsonObject
+            val planCustomBaseUrl = (planCustomObj?.get("baseUrl") as? JsonPrimitive)?.contentOrNull?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { normalizeBaseUrl(it, fallback = AiProviderConfig.CUSTOM_BASE_URL) }
+                ?: AiProviderConfig.CUSTOM_BASE_URL
+            val planCustomKeys = (planCustomObj?.get("apiKeys") as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotBlank() } }
+                ?.distinct()
+                .orEmpty()
+            val planCustomSelIdx = (planCustomObj?.get("selectedKeyIndex") as? JsonPrimitive)?.intOrNull ?: 0
+            val clampedPlanCustomIdx = if (planCustomKeys.isEmpty()) 0 else planCustomSelIdx.coerceIn(0, planCustomKeys.lastIndex)
+            val planCustomCachedModels = (planCustomObj?.get("cachedFetchedModels") as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { m -> m.isNotBlank() } }
+                ?.distinct()
+                .orEmpty()
+            val planCustomRawModel = (planCustomObj?.get("selectedModel") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val planCustomResolvedModel = planCustomRawModel
+                .takeIf { it.isNotBlank() }
+                ?: planCustomCachedModels.firstOrNull()
+                ?: ""
+
+            val savedPlanProviderStr = (root["planModeProviderType"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val resolvedPlanProviderType = if (savedPlanProviderStr == PlanModeProviderType.CUSTOM_BASE_URL.name) {
+                PlanModeProviderType.CUSTOM_BASE_URL
+            } else {
+                PlanModeProviderType.GEMINI_FLASH
+            }
+
             AiProviderConfig(
                 mode = resolvedMode,
                 groqProfile = ProviderProfileConfig(
@@ -1036,6 +1109,14 @@ object AiProviderConfigStore {
                     selectedModel = gemPlanResolvedModel,
                     cachedFetchedModels = gemPlanCachedModels,
                     baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL
+                ),
+                planModeProviderType = resolvedPlanProviderType,
+                planCustomBaseUrlProfile = ProviderProfileConfig(
+                    apiKeys = planCustomKeys,
+                    selectedKeyIndex = clampedPlanCustomIdx,
+                    selectedModel = planCustomResolvedModel,
+                    cachedFetchedModels = planCustomCachedModels,
+                    baseUrl = planCustomBaseUrl
                 )
             )
         }.getOrNull()
@@ -1158,6 +1239,75 @@ object AiProviderConfigStore {
             apiKey = primaryKey,
             apiKeys = effectiveKeys,
             selectedKeyIndex = effectiveIdx,
+            selectedModel = chosenModel
+        )
+    }
+
+    /**
+     * Updates cached live models for Plan Mode's Custom Base URL without touching Normal Mode or Flash vault.
+     */
+    fun updatePlanCustomModelsCacheSafely(
+        context: Context,
+        fetchedModels: List<String>,
+        baseUrl: String? = null,
+        activeKeyIndex: Int? = null,
+        preferredSelectedModelIfBlank: String? = null
+    ) {
+        synchronized(this) {
+            appContext = context.applicationContext
+            val currentCfg = _config.value
+            val existingProfile = currentCfg.planCustomBaseUrlProfile
+            val cleanFetched = fetchedModels.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            val existingSelected = existingProfile.selectedModel.trim()
+            val resolvedSelected = existingSelected.takeIf { it.isNotBlank() && (cleanFetched.isEmpty() || cleanFetched.contains(it)) }
+                ?: preferredSelectedModelIfBlank?.trim()?.takeIf { it.isNotBlank() }
+                ?: cleanFetched.firstOrNull().orEmpty()
+            val mergedModels = if (resolvedSelected.isNotBlank() && cleanFetched.none { it == resolvedSelected }) {
+                listOf(resolvedSelected) + cleanFetched
+            } else {
+                cleanFetched.ifEmpty { existingProfile.cachedFetchedModels }
+            }
+            val updatedProfile = existingProfile.copy(
+                baseUrl = normalizeBaseUrl(
+                    baseUrl?.trim().takeUnless { it.isNullOrBlank() } ?: existingProfile.baseUrl,
+                    fallback = AiProviderConfig.CUSTOM_BASE_URL
+                ),
+                cachedFetchedModels = mergedModels,
+                selectedModel = resolvedSelected,
+                selectedKeyIndex = activeKeyIndex ?: existingProfile.selectedKeyIndex
+            )
+            updateAndSave(
+                context = context,
+                newConfig = currentCfg.copy(planCustomBaseUrlProfile = updatedProfile),
+                synchronousCommit = true
+            )
+        }
+    }
+
+    /**
+     * Resolves Plan Mode's dedicated OpenAI-compatible Custom Base URL endpoint (always preloaded with [AiProviderConfig.CUSTOM_BASE_URL]).
+     */
+    fun resolvePlanCustomBaseUrlEndpoint(cfg: AiProviderConfig = _config.value): ResolvedProviderEndpoint {
+        val raw = cfg.planCustomBaseUrlProfile.sanitizedForPersistence(
+            forGeminiTask = false,
+            allowGeminiModels = true
+        )
+        val baseUrl = normalizeBaseUrl(
+            raw.baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL },
+            fallback = AiProviderConfig.CUSTOM_BASE_URL
+        )
+        val orderedKeys = raw.orderedKeysForFailover()
+        val primaryKey = orderedKeys.firstOrNull().orEmpty()
+        val chosenModel = raw.selectedModel.trim()
+            .ifBlank { raw.cachedFetchedModels.firstOrNull().orEmpty().trim() }
+        return ResolvedProviderEndpoint(
+            mode = AiProviderMode.CUSTOM_BASE_URL,
+            useGroqApi = false,
+            providerLabel = "Plan URL ⚡ ${AiProviderConfig.shortModelDisplayName(chosenModel)}",
+            baseUrl = baseUrl,
+            apiKey = primaryKey,
+            apiKeys = raw.apiKeys,
+            selectedKeyIndex = raw.selectedKeyIndex,
             selectedModel = chosenModel
         )
     }

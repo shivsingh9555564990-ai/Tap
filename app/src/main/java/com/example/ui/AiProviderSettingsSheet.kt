@@ -71,6 +71,7 @@ import com.example.R
 import com.example.ai.AiProviderConfig
 import com.example.ai.AiProviderConfigStore
 import com.example.ai.AiProviderMode
+import com.example.ai.PlanModeProviderType
 import com.example.ai.ProviderProfileConfig
 import com.example.ai.TaskAgentGroqEngine
 import com.example.ui.theme.TapMindCyan
@@ -96,6 +97,8 @@ fun AiProviderSettingsSheet(
     onReloadPreloadedGeminiKey: () -> String?,
     onReloadPreloadedPlanGeminiKey: () -> String? = { null },
     onReloadPreloadedGeminiNormalKey: () -> String? = { null },
+    planCustomFetchedModels: List<String> = emptyList(),
+    onFetchPlanCustomModels: (AiProviderConfig) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -135,6 +138,23 @@ fun AiProviderSettingsSheet(
         mutableStateOf(currentConfig.geminiPlanProfile.selectedModel)
     }
     var userPickedPlanModel by remember { mutableStateOf(false) }
+
+    // Dedicated Plan Mode Custom Base URL state (preloaded with AiProviderConfig.CUSTOM_BASE_URL)
+    var planModeProviderType by remember {
+        mutableStateOf(currentConfig.planModeProviderType)
+    }
+    var planBaseUrlInput by remember {
+        mutableStateOf(
+            currentConfig.planCustomBaseUrlProfile.baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL }
+        )
+    }
+    var planCustomApiKeyInput by remember {
+        mutableStateOf(currentConfig.planCustomBaseUrlProfile.primaryApiKey())
+    }
+    var planCustomSelectedModelId by remember {
+        mutableStateOf(currentConfig.planCustomBaseUrlProfile.selectedModel)
+    }
+    var userPickedPlanCustomModel by remember { mutableStateOf(false) }
 
     // Dedicated Normal AI & Notes PDF Groq Key Vault state
     val groqKeys = remember {
@@ -269,6 +289,24 @@ fun AiProviderSettingsSheet(
         }.distinct()
     }
 
+    val availablePlanCustomModels = remember(
+        planCustomFetchedModels,
+        currentConfig.planCustomBaseUrlProfile.cachedFetchedModels,
+        planCustomSelectedModelId
+    ) {
+        val base = planCustomFetchedModels
+            .ifEmpty { currentConfig.planCustomBaseUrlProfile.cachedFetchedModels }
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        val cleanSel = planCustomSelectedModelId.trim()
+        buildList {
+            if (cleanSel.isNotBlank() && base.none { it == cleanSel }) {
+                add(cleanSel)
+            }
+            addAll(base)
+        }.distinct()
+    }
+
     val availableGeminiPlanModels = remember(
         fetchedModelsByProvider,
         currentConfig.geminiPlanProfile.cachedFetchedModels,
@@ -391,6 +429,26 @@ fun AiProviderSettingsSheet(
                 selectedModel = chosenGeminiPlan,
                 cachedFetchedModels = mergedGemPlanList,
                 baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL
+            ),
+            planModeProviderType = planModeProviderType,
+            planCustomBaseUrlProfile = ProviderProfileConfig(
+                apiKeys = listOfNotNull(planCustomApiKeyInput.trim().takeIf { it.isNotBlank() }),
+                selectedKeyIndex = 0,
+                selectedModel = planCustomSelectedModelId.trim()
+                    .ifBlank { availablePlanCustomModels.firstOrNull().orEmpty() },
+                cachedFetchedModels = run {
+                    val chosenPlanCustom = planCustomSelectedModelId.trim()
+                        .ifBlank { availablePlanCustomModels.firstOrNull().orEmpty() }
+                    if (chosenPlanCustom.isNotBlank() && availablePlanCustomModels.none { it == chosenPlanCustom }) {
+                        listOf(chosenPlanCustom) + availablePlanCustomModels
+                    } else {
+                        availablePlanCustomModels
+                    }
+                },
+                baseUrl = AiProviderConfigStore.normalizeBaseUrl(
+                    planBaseUrlInput,
+                    fallback = AiProviderConfig.CUSTOM_BASE_URL
+                )
             )
         )
     }
@@ -414,6 +472,12 @@ fun AiProviderSettingsSheet(
     LaunchedEffect(availableGeminiPlanModels) {
         if (!userPickedPlanModel && geminiPlanSelectedModelId.isBlank() && availableGeminiPlanModels.isNotEmpty()) {
             geminiPlanSelectedModelId = availableGeminiPlanModels.first()
+        }
+    }
+
+    LaunchedEffect(availablePlanCustomModels) {
+        if (!userPickedPlanCustomModel && planCustomSelectedModelId.isBlank() && availablePlanCustomModels.isNotEmpty()) {
+            planCustomSelectedModelId = availablePlanCustomModels.first()
         }
     }
 
@@ -730,7 +794,7 @@ fun AiProviderSettingsSheet(
                 }
             }
 
-            // Dedicated Plan Mode Route Box (Gemini Flash Pure TEXT • 0B Server Audio • Shared Memory)
+            // Dedicated Plan Mode Route Box (Gemini Flash or Custom Base URL • Pure TEXT • 0B Server Audio • Shared Memory)
             PlanModeProviderCard(
                 apiKeys = geminiPlanKeys,
                 selectedKeyIdx = geminiPlanSelectedKeyIdx,
@@ -745,7 +809,21 @@ fun AiProviderSettingsSheet(
                 showKeysPlaintext = showKeysPlaintext,
                 onToggleShowKeys = { showKeysPlaintext = !showKeysPlaintext },
                 onFetchPlanModels = { onFetchModels(buildDraftConfig(), AiProviderMode.GEMINI_PLAN_MODE) },
-                onReloadPreloadedPlanKey = onReloadPreloadedPlanGeminiKey
+                onReloadPreloadedPlanKey = onReloadPreloadedPlanGeminiKey,
+                planProviderType = planModeProviderType,
+                onSelectPlanProviderType = { planModeProviderType = it },
+                planBaseUrl = planBaseUrlInput,
+                onPlanBaseUrlChange = { planBaseUrlInput = it },
+                planCustomApiKey = planCustomApiKeyInput,
+                onPlanCustomApiKeyChange = { planCustomApiKeyInput = it },
+                planCustomSelectedModelId = planCustomSelectedModelId,
+                onSelectPlanCustomModelId = {
+                    planCustomSelectedModelId = it
+                    userPickedPlanCustomModel = true
+                },
+                availablePlanCustomModels = availablePlanCustomModels,
+                onFetchPlanCustomModels = { onFetchPlanCustomModels(buildDraftConfig()) },
+                onPreloadPlanBaseUrl = { planBaseUrlInput = AiProviderConfig.CUSTOM_BASE_URL }
             )
 
             // Floating Orb TTS Mode Toggle Card
