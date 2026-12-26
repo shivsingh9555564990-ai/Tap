@@ -2854,6 +2854,14 @@ class ExampleUnitTest {
         assertEquals("gpt-4o-mini", ep.selectedModel)
         assertEquals("sk-plan-optional-key", ep.apiKey)
         assertTrue(restored.planBadgeLabel().contains("URL"))
+
+        val lightPrompt = com.example.ai.GeminiTaskLiveWebSocketEngine.PLAN_MODE_LIGHTWEIGHT_SYSTEM_PROMPT
+        assertTrue(lightPrompt.length < 1200)
+        assertTrue(lightPrompt.contains("TapMind AI"))
+        assertTrue(lightPrompt.contains("Shiv Singh"))
+        assertTrue(lightPrompt.contains("save_task_plan"))
+        assertTrue(lightPrompt.contains("web_search_live"))
+        assertTrue(lightPrompt.contains("switch_to_execute_mode"))
     }
 }
 

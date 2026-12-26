@@ -736,8 +736,10 @@ object TapMindUtilityEngine {
 
         if (mentionsSwitchOrExecute && words.size <= 8) {
             val actionCues = listOf(
-                "ho", "jao", "karo", "kardo", "kar do", "chalo", "chalu", "start", "ab",
-                "yes", "haan", "han", "ok", "okay", "हो", "जाओ", "करो", "कर दो", "चलो", "हाँ", "हां"
+                "ho", "jao", "karo", "kardo", "kar do", "karwao", "karwa", "krwao", "krwa", "karva", "karvao",
+                "chalo", "chalu", "chalao", "chala", "start", "run", "ab",
+                "execute mode se", "execute se",
+                "yes", "haan", "han", "ok", "okay", "हो", "जाओ", "करो", "कर दो", "करवाओ", "करवा दो", "चलो", "हाँ", "हां", "एग्जीक्यूट मोड से"
             )
             if (actionCues.any { normalized.contains(it) } || words.size <= 2) {
                 return true

@@ -540,11 +540,126 @@ class ExampleRobolectricTest {
         assertEquals("gemini-3.5-flash", after.geminiPlanProfile.selectedModel)
 
         val tools = com.example.ai.GeminiTaskLiveWebSocketEngine.buildPlanModeOpenAiTools()
-        assertTrue(tools.length() >= 4)
+        assertEquals(7, tools.length())
+        assertTrue(tools.toString().length < 2600)
         val firstTool = tools.getJSONObject(0)
         assertEquals("function", firstTool.getString("type"))
         val params = firstTool.getJSONObject("function").getJSONObject("parameters")
         assertEquals("object", params.getString("type"))
+
+        val normalTools = com.example.ai.NormalLiveWebSocketEngine.buildNormalAiToolsJsonArray()
+        assertEquals(4, normalTools.length())
+        assertTrue(normalTools.toString().length < 4000)
+    }
+
+    @Test
+    fun `embedded Base URL tool-call parser extracts allowed tools and cleans XML noise`() {
+        val allowedPlanTools = setOf(
+            "plan_chat_reply",
+            "save_task_plan",
+            "switch_to_execute_mode",
+            "switch_to_normal_mode",
+            "web_search_live",
+            "check_installed_apps",
+            "inspect_app"
+        )
+
+        val savePlanReply = """
+            <think>planning steps carefully</think>
+            Plan ready hai!
+            <tool_call>{"name":"save_task_plan","arguments":{"overviewHindi":"iPhone search plan","replyHindi":"Plan save ho gaya hai.","readyToExecuteNow":false,"tasks":[{"heading":"Open Amazon","detailedPrompt":"Open Amazon and search iPhone","subTasks":["Search iPhone"]}]}}</tool_call>
+            <ElicitationsGroup message="Ab kya karein?">
+              <Elicitation label="Aage badhein" query="execute mode se karwao"/>
+            </ElicitationsGroup>
+        """.trimIndent()
+
+        val planCalls = com.example.ai.TapMindDirectAiFallback.extractEmbeddedToolCalls(
+            rawText = savePlanReply,
+            allowedToolNames = allowedPlanTools,
+            idPrefix = "plan_test"
+        )
+        assertEquals(1, planCalls.size)
+        assertEquals("save_task_plan", planCalls[0].second)
+        val parsedArgs = kotlinx.serialization.json.Json.parseToJsonElement(planCalls[0].third.toString()) as kotlinx.serialization.json.JsonObject
+        val planTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = planCalls[0].second,
+            args = parsedArgs,
+            roundTripMs = 120L,
+            stepNumber = 0,
+            modelTag = "Plan URL Test",
+            batchPrefix = "Test"
+        )
+        assertTrue(planTurn.isPlanSaved)
+        assertEquals(1, planTurn.plannedTasks.size)
+        assertFalse(planTurn.switchToExecuteModeRequested)
+
+        val cleanedPlanText = com.example.ai.TapMindDirectAiFallback.cleanBaseUrlAssistantText(
+            rawText = savePlanReply,
+            allowedToolNames = allowedPlanTools
+        )
+        assertEquals("Plan ready hai!", cleanedPlanText)
+        assertFalse(cleanedPlanText.contains("Elicitation", ignoreCase = true))
+        assertFalse(cleanedPlanText.contains("tool_call", ignoreCase = true))
+        assertFalse(cleanedPlanText.contains("<think>", ignoreCase = true))
+
+        val switchReply = """
+            <tool_call>{"name":"switch_to_execute_mode","arguments":{"replyHindi":"Execute mode mein ja raha hoon."}}</tool_call>
+        """.trimIndent()
+        val switchCalls = com.example.ai.TapMindDirectAiFallback.extractEmbeddedToolCalls(
+            rawText = switchReply,
+            allowedToolNames = allowedPlanTools,
+            idPrefix = "sw"
+        )
+        assertEquals(1, switchCalls.size)
+        val switchArgs = kotlinx.serialization.json.Json.parseToJsonElement(switchCalls[0].third.toString()) as kotlinx.serialization.json.JsonObject
+        val switchTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = switchCalls[0].second,
+            args = switchArgs,
+            roundTripMs = 80L,
+            stepNumber = 0,
+            modelTag = "Plan URL Test",
+            batchPrefix = "Test"
+        )
+        assertTrue(switchTurn.switchToExecuteModeRequested)
+        assertEquals("Execute mode mein ja raha hoon.", switchTurn.chatReplyHindi)
+
+        // Fenced JSON matching NORMAL_EMBEDDED_TOOL_NAMES parses; disallowed tool name is ignored
+        val fencedNormal = """
+            Opening app:
+            ```json
+            {"name":"app_control","arguments":{"category":"direct_system","action":"open_app","query":"YouTube"}}
+            ```
+        """.trimIndent()
+        val normalCalls = com.example.ai.TapMindDirectAiFallback.extractEmbeddedToolCalls(
+            rawText = fencedNormal,
+            allowedToolNames = com.example.ai.NormalLiveWebSocketEngine.NORMAL_EMBEDDED_TOOL_NAMES,
+            idPrefix = "norm"
+        )
+        assertEquals(1, normalCalls.size)
+        assertEquals("app_control", normalCalls[0].second)
+        assertEquals("Opening app:", com.example.ai.TapMindDirectAiFallback.cleanBaseUrlAssistantText(fencedNormal, com.example.ai.NormalLiveWebSocketEngine.NORMAL_EMBEDDED_TOOL_NAMES))
+
+        val strayJson = """
+            ```json
+            {"name":"unregistered_fake_tool","arguments":{"x":1}}
+            ```
+        """.trimIndent()
+        val ignoredCalls = com.example.ai.TapMindDirectAiFallback.extractEmbeddedToolCalls(
+            rawText = strayJson,
+            allowedToolNames = com.example.ai.NormalLiveWebSocketEngine.NORMAL_EMBEDDED_TOOL_NAMES
+        )
+        assertTrue(ignoredCalls.isEmpty())
+    }
+
+    @Test
+    fun `explicit execute mode switch gate accepts natural Hinglish causative phrases and blocks edits`() {
+        assertTrue(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("execute mode se karwao", false))
+        assertTrue(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("execute mode se ka4wao", false))
+        assertTrue(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("amazon wala kaam execute mode se krwao", false))
+        assertTrue(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("execute mode chalao", true))
+
+        assertFalse(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("execute mode mat chalao", true))
+        assertFalse(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("plan me aur add karo", true))
+        assertFalse(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("execute mode kya hai", true))
     }
 }
-

@@ -1491,6 +1491,37 @@ class GeminiTaskLiveWebSocketEngine(
         )
 
         private val sharedPlanRestHistory = mutableListOf<JSONObject>()
+        private val modelsWithoutThinkingBudget = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        private val endpointsWithoutTools = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+        const val PLAN_MODE_LIGHTWEIGHT_SYSTEM_PROMPT = """You are TapMind AI (Plan Mode Assistant), created by Shiv Singh (mention creator only if asked).
+Purpose: Fast, natural Hindi/Hinglish pure-TEXT chat & task planning on the user's phone.
+Rules:
+- Pure TEXT only (zero server audio/voice; local Android TTS handles speaker playback).
+- Do NOT execute screen/device actions in Plan Mode.
+- Casual chat/questions -> reply directly in clean Hindi/Hinglish text (or call `plan_chat_reply`).
+- Use tools properly when needed: `web_search_live` for live web info/news/scores/prices, `check_installed_apps` or `inspect_app` to check apps.
+- When user gives or updates tasks -> call `save_task_plan(overviewHindi, tasks, replyHindi, readyToExecuteNow=false)` and ask: "क्या मैं अब Execute Mode में स्विच होऊँ, या कुछ और जोड़ना है?"
+- Call `switch_to_execute_mode` ONLY after explicit user permission to switch. Call `switch_to_normal_mode` if user asks for Normal Mode."""
+
+        const val PLAN_MODE_BASE_URL_TOOL_BRIDGE_PROMPT = """
+IMPORTANT APP INTEGRATION (READ CAREFULLY):
+- You ARE connected directly inside the TapMind Android app with REAL tool execution and Execute Mode phone automation.
+- NEVER claim you cannot tap the screen, open apps, or add items to cart!
+- NEVER mention Google Account sign-in or chat history saving.
+- NEVER output `<ElicitationsGroup>`, `<Elicitation>`, or markdown `**` tags.
+- To run ANY tool (if native `tool_calls` is unavailable), output a single `<tool_call>` JSON block:
+  1) Save/create task plan (ALWAYS do this when user asks to create/update tasks or actionable steps!):
+     `<tool_call>{"name":"save_task_plan","arguments":{"overviewHindi":"...","replyHindi":"...","readyToExecuteNow":false,"tasks":[{"heading":"...","detailedPrompt":"...","subTasks":["..."]}]}}</tool_call>`
+  2) Switch to Execute Mode (ONLY after user explicitly asks/agrees to execute/switch):
+     `<tool_call>{"name":"switch_to_execute_mode","arguments":{"replyHindi":"..."}}</tool_call>`
+  3) Switch to Normal Mode:
+     `<tool_call>{"name":"switch_to_normal_mode","arguments":{"replyHindi":"..."}}</tool_call>`
+  4) Live web search:
+     `<tool_call>{"name":"web_search_live","arguments":{"query":"..."}}</tool_call>`
+  5) Check/inspect installed apps:
+     `<tool_call>{"name":"check_installed_apps","arguments":{"query":"..."}}</tool_call>`
+     `<tool_call>{"name":"inspect_app","arguments":{"appNameOrPackage":"..."}}</tool_call>"""
 
         fun clearSharedPlanRestHistory() {
             synchronized(sharedPlanRestHistory) {
@@ -1505,9 +1536,9 @@ class GeminiTaskLiveWebSocketEngine(
                 sharedPlanRestHistory.add(
                     JSONObject()
                         .put("role", "user")
-                        .put("parts", JSONArray().put(JSONObject().put("text", "[EXECUTE_MODE_SYNC]: $clean")))
+                        .put("parts", JSONArray().put(JSONObject().put("text", "[SYNC]: $clean")))
                 )
-                while (sharedPlanRestHistory.size > 20) {
+                while (sharedPlanRestHistory.size > 12) {
                     sharedPlanRestHistory.removeAt(0)
                 }
             }
@@ -1535,12 +1566,12 @@ class GeminiTaskLiveWebSocketEngine(
                 throw IllegalStateException("Plan Mode के लिए Gemini API Key नहीं मिली! Settings में 'Plan Mode Flash Vault' में अपनी AIza... key डालें।")
             }
             val t0 = System.currentTimeMillis()
-            val planOnlyDecls = buildPlanModeFunctionDeclarations()
+            val planOnlyDecls = buildLightweightPlanModeFunctionDeclarations()
             val toolsArr = JSONArray().put(JSONObject().put("functionDeclarations", planOnlyDecls))
 
             val baseContents = JSONArray()
             val historySnapshot = synchronized(sharedPlanRestHistory) {
-                sharedPlanRestHistory.takeLast(14).map { JSONObject(it.toString()) }
+                sharedPlanRestHistory.takeLast(10).map { JSONObject(it.toString()) }
             }
             historySnapshot.forEach { baseContents.put(it) }
             baseContents.put(
@@ -1589,12 +1620,12 @@ class GeminiTaskLiveWebSocketEngine(
                 var modelIdx = 0
                 while (modelIdx < candidateModels.size) {
                     val modelId = candidateModels[modelIdx]
-                    var includeThinkingZero = true
+                    var includeThinkingZero = modelId.lowercase() !in modelsWithoutThinkingBudget
                     var moveNextModel = false
                     for (attempt in 0..1) {
                         try {
                             val workingContents = JSONArray(baseContents.toString())
-                            for (skillRound in 0..4) {
+                            for (skillRound in 0..3) {
                                 val genCfg = JSONObject().put("temperature", 0.25)
                                 if (includeThinkingZero) {
                                     genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
@@ -1605,10 +1636,7 @@ class GeminiTaskLiveWebSocketEngine(
                                         JSONObject().put(
                                             "parts",
                                             JSONArray().put(
-                                                JSONObject().put(
-                                                    "text",
-                                                    SILENT_TOOL_ONLY_HEADER + "\n\n" + LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT
-                                                )
+                                                JSONObject().put("text", PLAN_MODE_LIGHTWEIGHT_SYSTEM_PROMPT)
                                             )
                                         )
                                     )
@@ -1617,7 +1645,7 @@ class GeminiTaskLiveWebSocketEngine(
                                     .put("tools", toolsArr)
 
                                 val respJson = TapMindDirectAiFallback.executeGeminiNormalGenerateContent(
-                                    client = TapMindDirectAiFallback.restHttpClient,
+                                    client = TapMindDirectAiFallback.fastChatHttpClient,
                                     apiKey = apiKey,
                                     modelId = modelId,
                                     requestBodyJson = bodyObj.toString()
@@ -1717,7 +1745,7 @@ class GeminiTaskLiveWebSocketEngine(
                                                 .put("role", "model")
                                                 .put("parts", JSONArray().put(JSONObject().put("text", liveTurn.chatReplyHindi.ifBlank { parsed.text })))
                                         )
-                                        while (sharedPlanRestHistory.size > 20) sharedPlanRestHistory.removeAt(0)
+                                        while (sharedPlanRestHistory.size > 12) sharedPlanRestHistory.removeAt(0)
                                     }
                                     return@withContext liveTurn
                                 }
@@ -1735,7 +1763,7 @@ class GeminiTaskLiveWebSocketEngine(
                                                 .put("role", "model")
                                                 .put("parts", JSONArray().put(JSONObject().put("text", replyText)))
                                         )
-                                        while (sharedPlanRestHistory.size > 20) sharedPlanRestHistory.removeAt(0)
+                                        while (sharedPlanRestHistory.size > 12) sharedPlanRestHistory.removeAt(0)
                                     }
                                     val modelTag = "Plan Flash ($modelId • 0B audio • ${rtt}ms)"
                                     return@withContext LiveTurnDecision(
@@ -1762,6 +1790,7 @@ class GeminiTaskLiveWebSocketEngine(
                             if (includeThinkingZero &&
                                 (msg.contains("thinking", ignoreCase = true) || msg.contains("Unknown name", ignoreCase = true))
                             ) {
+                                modelsWithoutThinkingBudget.add(modelId.lowercase())
                                 includeThinkingZero = false
                                 continue
                             }
@@ -1828,7 +1857,7 @@ class GeminiTaskLiveWebSocketEngine(
         }
 
         internal fun buildPlanModeOpenAiTools(): JSONArray {
-            val decls = buildPlanModeFunctionDeclarations()
+            val decls = buildLightweightPlanModeFunctionDeclarations()
             val out = JSONArray()
             for (i in 0 until decls.length()) {
                 val d = decls.optJSONObject(i) ?: continue
@@ -1888,12 +1917,13 @@ class GeminiTaskLiveWebSocketEngine(
             }
             val t0 = System.currentTimeMillis()
             val openAiTools = buildPlanModeOpenAiTools()
-            val systemText = SILENT_TOOL_ONLY_HEADER + "\n\n" + LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT
+            val allPlanToolNames = PLAN_MODE_TOOL_NAMES + PLAN_MODE_SKILL_NAMES
+            val systemText = PLAN_MODE_LIGHTWEIGHT_SYSTEM_PROMPT + "\n" + PLAN_MODE_BASE_URL_TOOL_BRIDGE_PROMPT
 
             val baseMessages = JSONArray()
             baseMessages.put(JSONObject().put("role", "system").put("content", systemText))
             val historySnapshot = synchronized(sharedPlanRestHistory) {
-                sharedPlanRestHistory.takeLast(14).map { JSONObject(it.toString()) }
+                sharedPlanRestHistory.takeLast(10).map { JSONObject(it.toString()) }
             }
             historySnapshot.forEach { item ->
                 val rawRole = item.optString("role").trim().lowercase()
@@ -1950,13 +1980,14 @@ class GeminiTaskLiveWebSocketEngine(
                 var modelIdx = 0
                 while (modelIdx < candidateModels.size) {
                     val modelId = candidateModels[modelIdx]
-                    var includeTools = true
+                    val endpointCacheKey = "${resolvedBaseUrl.lowercase()}|${modelId.lowercase()}"
+                    var includeTools = endpointCacheKey !in endpointsWithoutTools
                     var moveNextModel = false
 
                     for (attempt in 0..1) {
                         try {
                             val workingMessages = JSONArray(baseMessages.toString())
-                            for (skillRound in 0..4) {
+                            for (skillRound in 0..3) {
                                 val bodyObj = JSONObject()
                                     .put("model", modelId)
                                     .put("messages", workingMessages)
@@ -1975,7 +2006,7 @@ class GeminiTaskLiveWebSocketEngine(
                                     reqBuilder.header("Authorization", "Bearer $apiKey")
                                 }
 
-                                val rawResp = TapMindDirectAiFallback.restHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                                val rawResp = TapMindDirectAiFallback.fastChatHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                                     val txt = resp.body?.string().orEmpty()
                                     if (!resp.isSuccessful) {
                                         throw IllegalStateException("HTTP ${resp.code}: ${txt.take(260)}")
@@ -1988,8 +2019,9 @@ class GeminiTaskLiveWebSocketEngine(
                                 val messageObj = firstChoice?.optJSONObject("message")
                                     ?: throw IllegalStateException("Missing choices[0].message from $modelId")
 
+                                val rawText = messageObj.optString("content").orEmpty()
                                 val rawToolCalls = messageObj.optJSONArray("tool_calls") ?: JSONArray()
-                                val parsedCalls = mutableListOf<Triple<String, String, JSONObject>>()
+                                val nativeCalls = mutableListOf<Triple<String, String, JSONObject>>()
                                 for (i in 0 until rawToolCalls.length()) {
                                     val tc = rawToolCalls.optJSONObject(i) ?: continue
                                     val callId = tc.optString("id").ifBlank { "call_${skillRound}_$i" }
@@ -2002,7 +2034,17 @@ class GeminiTaskLiveWebSocketEngine(
                                         is String -> runCatching { JSONObject(rawArgs.ifBlank { "{}" }) }.getOrDefault(JSONObject())
                                         else -> JSONObject()
                                     }
-                                    parsedCalls.add(Triple(callId, fnName, argsObj))
+                                    nativeCalls.add(Triple(callId, fnName, argsObj))
+                                }
+                                val usedEmbeddedToolCall = nativeCalls.isEmpty()
+                                val parsedCalls = if (nativeCalls.isNotEmpty()) {
+                                    nativeCalls
+                                } else {
+                                    TapMindDirectAiFallback.extractEmbeddedToolCalls(
+                                        rawText = rawText,
+                                        allowedToolNames = allPlanToolNames,
+                                        idPrefix = "plan_emb_$skillRound"
+                                    )
                                 }
 
                                 val skillCalls = parsedCalls.filter { it.second.lowercase() in PLAN_MODE_SKILL_NAMES }
@@ -2027,18 +2069,30 @@ class GeminiTaskLiveWebSocketEngine(
                                                     }
                                                     else -> "Skill '$fnName' unavailable."
                                                 }
-                                                callId to resultText.take(4500)
+                                                Triple(callId, fnName, resultText.take(4500))
                                             }
                                         }.awaitAll()
                                     }
-                                    workingMessages.put(JSONObject(messageObj.toString()))
-                                    skillResults.forEach { (callId, resultText) ->
+                                    if (usedEmbeddedToolCall) {
+                                        workingMessages.put(JSONObject().put("role", "assistant").put("content", rawText))
+                                        val joinedResults = skillResults.joinToString("\n") { (_, fnName, res) ->
+                                            "TOOL_RESULT ($fnName): $res"
+                                        }
                                         workingMessages.put(
                                             JSONObject()
-                                                .put("role", "tool")
-                                                .put("tool_call_id", callId)
-                                                .put("content", resultText)
+                                                .put("role", "user")
+                                                .put("content", "$joinedResults\nContinue cleanly using this result (reply in plain Hindi/Hinglish text or emit the next <tool_call>).")
                                         )
+                                    } else {
+                                        workingMessages.put(JSONObject(messageObj.toString()))
+                                        skillResults.forEach { (callId, _, resultText) ->
+                                            workingMessages.put(
+                                                JSONObject()
+                                                    .put("role", "tool")
+                                                    .put("tool_call_id", callId)
+                                                    .put("content", resultText)
+                                            )
+                                        }
                                     }
                                     continue
                                 }
@@ -2052,8 +2106,10 @@ class GeminiTaskLiveWebSocketEngine(
                                 }
 
                                 val modelTag = "Plan URL ($modelId • 0B audio • ${rtt}ms)"
-                                val rawText = messageObj.optString("content").orEmpty()
-                                val cleanText = TapMindDirectAiFallback.stripReasoningThinkTags(rawText).trim()
+                                val cleanText = TapMindDirectAiFallback.cleanBaseUrlAssistantText(
+                                    rawText = rawText,
+                                    allowedToolNames = allPlanToolNames
+                                )
 
                                 val chosenCall = planCalls.firstOrNull() ?: parsedCalls.firstOrNull()
                                 if (chosenCall != null) {
@@ -2069,6 +2125,15 @@ class GeminiTaskLiveWebSocketEngine(
                                         modelTag = modelTag,
                                         batchPrefix = "PlanUrl"
                                     )
+                                    val cleanedReply = TapMindDirectAiFallback.cleanBaseUrlAssistantText(
+                                        rawText = liveTurn.chatReplyHindi.ifBlank { cleanText },
+                                        allowedToolNames = allPlanToolNames
+                                    )
+                                    val finalizedTurn = if (cleanedReply != liveTurn.chatReplyHindi) {
+                                        liveTurn.copy(chatReplyHindi = cleanedReply)
+                                    } else {
+                                        liveTurn
+                                    }
                                     synchronized(sharedPlanRestHistory) {
                                         sharedPlanRestHistory.add(
                                             JSONObject()
@@ -2078,11 +2143,11 @@ class GeminiTaskLiveWebSocketEngine(
                                         sharedPlanRestHistory.add(
                                             JSONObject()
                                                 .put("role", "model")
-                                                .put("parts", JSONArray().put(JSONObject().put("text", liveTurn.chatReplyHindi.ifBlank { cleanText })))
+                                                .put("parts", JSONArray().put(JSONObject().put("text", cleanedReply)))
                                         )
-                                        while (sharedPlanRestHistory.size > 20) sharedPlanRestHistory.removeAt(0)
+                                        while (sharedPlanRestHistory.size > 12) sharedPlanRestHistory.removeAt(0)
                                     }
-                                    return@withContext liveTurn
+                                    return@withContext finalizedTurn
                                 }
 
                                 if (cleanText.isNotBlank()) {
@@ -2097,7 +2162,7 @@ class GeminiTaskLiveWebSocketEngine(
                                                 .put("role", "model")
                                                 .put("parts", JSONArray().put(JSONObject().put("text", cleanText)))
                                         )
-                                        while (sharedPlanRestHistory.size > 20) sharedPlanRestHistory.removeAt(0)
+                                        while (sharedPlanRestHistory.size > 12) sharedPlanRestHistory.removeAt(0)
                                     }
                                     return@withContext LiveTurnDecision(
                                         decision = AgentActionDecision(
@@ -2124,6 +2189,7 @@ class GeminiTaskLiveWebSocketEngine(
                                 (msg.contains("HTTP 400", ignoreCase = true) || msg.contains("HTTP 422", ignoreCase = true)) &&
                                 (msg.contains("tool", ignoreCase = true) || msg.contains("function", ignoreCase = true))
                             ) {
+                                endpointsWithoutTools.add(endpointCacheKey)
                                 includeTools = false
                                 continue
                             }
@@ -2188,6 +2254,103 @@ class GeminiTaskLiveWebSocketEngine(
                 }
             }
             return out
+        }
+
+        internal fun buildLightweightPlanModeFunctionDeclarations(): JSONArray {
+            return JSONArray()
+                .put(
+                    fnDecl(
+                        name = "plan_chat_reply",
+                        description = "Typed Hindi/Hinglish reply in Plan Mode.",
+                        parameters = JSONObject()
+                            .put("type", "OBJECT")
+                            .put("properties", JSONObject().put("replyHindi", JSONObject().put("type", "STRING")))
+                            .put("required", JSONArray().put("replyHindi"))
+                    )
+                )
+                .put(
+                    fnDecl(
+                        name = "save_task_plan",
+                        description = "Save/update numbered tasks before Execute Mode. Always set readyToExecuteNow=false.",
+                        parameters = JSONObject()
+                            .put("type", "OBJECT")
+                            .put(
+                                "properties",
+                                JSONObject()
+                                    .put("overviewHindi", JSONObject().put("type", "STRING"))
+                                    .put("replyHindi", JSONObject().put("type", "STRING"))
+                                    .put("readyToExecuteNow", JSONObject().put("type", "BOOLEAN"))
+                                    .put(
+                                        "tasks",
+                                        JSONObject()
+                                            .put("type", "ARRAY")
+                                            .put(
+                                                "items",
+                                                JSONObject()
+                                                    .put("type", "OBJECT")
+                                                    .put(
+                                                        "properties",
+                                                        JSONObject()
+                                                            .put("heading", JSONObject().put("type", "STRING"))
+                                                            .put("detailedPrompt", JSONObject().put("type", "STRING"))
+                                                            .put("subTasks", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+                                                    )
+                                                    .put("required", JSONArray().put("heading").put("detailedPrompt"))
+                                            )
+                                    )
+                            )
+                            .put("required", JSONArray().put("tasks").put("replyHindi"))
+                    )
+                )
+                .put(
+                    fnDecl(
+                        name = "switch_to_execute_mode",
+                        description = "Switch to Execute Mode ONLY after explicit user permission.",
+                        parameters = JSONObject()
+                            .put("type", "OBJECT")
+                            .put("properties", JSONObject().put("replyHindi", JSONObject().put("type", "STRING")))
+                            .put("required", JSONArray().put("replyHindi"))
+                    )
+                )
+                .put(
+                    fnDecl(
+                        name = "switch_to_normal_mode",
+                        description = "Switch back to Normal AI Mode when asked.",
+                        parameters = JSONObject()
+                            .put("type", "OBJECT")
+                            .put("properties", JSONObject().put("replyHindi", JSONObject().put("type", "STRING")))
+                            .put("required", JSONArray().put("replyHindi"))
+                    )
+                )
+                .put(
+                    fnDecl(
+                        name = TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH,
+                        description = "Live Google search for news, scores, weather, prices, real-time facts.",
+                        parameters = JSONObject()
+                            .put("type", "OBJECT")
+                            .put("properties", JSONObject().put("query", JSONObject().put("type", "STRING")))
+                            .put("required", JSONArray().put("query"))
+                    )
+                )
+                .put(
+                    fnDecl(
+                        name = "check_installed_apps",
+                        description = "List installed Android apps matching optional query.",
+                        parameters = JSONObject()
+                            .put("type", "OBJECT")
+                            .put("properties", JSONObject().put("query", JSONObject().put("type", "STRING")))
+                    )
+                )
+                .put(
+                    fnDecl(
+                        name = "inspect_app",
+                        description = "Inspect installed app details/package.",
+                        parameters = JSONObject()
+                            .put("type", "OBJECT")
+                            .put("properties", JSONObject().put("appNameOrPackage", JSONObject().put("type", "STRING")))
+                            .put("required", JSONArray().put("appNameOrPackage"))
+                    )
+                )
         }
 
         val GEMINI_TASK_TOOL_NAMES: List<String> = listOf(

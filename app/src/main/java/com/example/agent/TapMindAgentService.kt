@@ -3565,35 +3565,21 @@ class TapMindAgentService : Service() {
             }
             try {
                 val stNow = AgentRuntimeState.state.value
-                val currentPlanSummary = buildString {
-                    if (stNow.taskPlanOverview.isNotBlank()) {
-                        appendLine("Overview: ${stNow.taskPlanOverview}")
-                    }
-                    stNow.taskPlanItems.forEachIndexed { idx, item ->
-                        appendLine("${idx + 1}. [${item.status.name}] ${item.heading}")
-                        item.subTasks.forEach { sub -> appendLine("   - ${sub.title}") }
-                    }
-                }.trim()
+                val currentPlanSummary = stNow.taskPlanItems.mapIndexed { idx, item ->
+                    "${idx + 1}. [${item.status.name}] ${item.heading}"
+                }.joinToString("\n")
                 val bgExecStatus = if (executionJob?.isActive == true && activeLoopSession != null) {
                     val sess = activeLoopSession
-                    "RUNNING IN BACKGROUND: '${sess?.activeUserCommand?.take(90)}' (Step ${sess?.stepNum ?: 1})"
+                    "RUNNING: '${sess?.activeUserCommand?.take(70)}' (Step ${sess?.stepNum ?: 1})"
                 } else {
-                    "IDLE"
+                    ""
                 }
-                val syncNotes = AgentRuntimeState.getPlanExecuteSyncNotesFormatted(maxNotes = 8)
-                val errorMem = TapMindErrorMemoryStore.formatMemorySummaryForAi(applicationContext)
-                val engineLabel = if (useCustomBaseUrl) "Custom Base URL" else "Gemini Flash"
+                val syncNotes = AgentRuntimeState.getPlanExecuteSyncNotesFormatted(maxNotes = 3)
                 val planPrompt = buildString {
-                    appendLine("MODE: PLAN_MODE (Pure-TEXT $engineLabel • 0B server audio • NO device actions)")
-                    appendLine("[SHARED_PLAN_AND_EXECUTE_MEMORY]:")
                     if (currentPlanSummary.isNotBlank()) appendLine("SAVED_PLAN:\n$currentPlanSummary")
-                    val savedFields = AgentRuntimeState.getSavedUserFieldsFormatted()
-                    if (savedFields.isNotBlank()) appendLine("SAVED_USER_DETAILS:\n$savedFields")
-                    if (syncNotes.isNotBlank()) appendLine("RECENT_SYNC_NOTES:\n$syncNotes")
-                    if (errorMem.isNotBlank()) appendLine("PERSISTENT_ERROR_MEMORY:\n$errorMem")
-                    appendLine("BACKGROUND_EXECUTION: $bgExecStatus")
-                    appendLine()
-                    appendLine("USER_MESSAGE: $clean")
+                    if (syncNotes.isNotBlank()) appendLine("SYNC_NOTES:\n$syncNotes")
+                    if (bgExecStatus.isNotBlank()) appendLine("BG_TASK: $bgExecStatus")
+                    append("USER: $clean")
                 }.trim()
 
                 val planSkillExecutor: suspend (String, kotlinx.serialization.json.JsonObject) -> String = { fnName, kArgs ->

@@ -792,16 +792,16 @@ fun TapMindChatScreen(
                 }
 
                 TapMindNavTab.TASK_AGENT, TapMindNavTab.NORMAL_AI -> {
-                    // Sleek, unobstructed Quick Control Dock (gives 75%+ of the screen to chat!)
-                    TapMindQuickControlDock(
-                        isNormalTab = activeTab == TapMindNavTab.NORMAL_AI,
-                        liveState = liveState,
-                        isLockedByBand = activeTab == TapMindNavTab.NORMAL_AI && !bandState.isAppUnlockedForBand,
-                        missingPermissionsCount = permissionStatus.missingRequiredPermissionsCount,
-                        isPermissionsExpanded = showPermissionsPanelExpanded,
-                        onTogglePermissionsExpanded = { showPermissionsPanelExpanded = !showPermissionsPanelExpanded },
-                        onToggleLiveSession = {
-                            if (activeTab == TapMindNavTab.NORMAL_AI) {
+                    // Keep Quick Control Dock fixed on Normal AI tab; on Task Mode tab it scrolls inside LazyColumn for max chat space!
+                    if (activeTab == TapMindNavTab.NORMAL_AI) {
+                        TapMindQuickControlDock(
+                            isNormalTab = true,
+                            liveState = liveState,
+                            isLockedByBand = !bandState.isAppUnlockedForBand,
+                            missingPermissionsCount = permissionStatus.missingRequiredPermissionsCount,
+                            isPermissionsExpanded = showPermissionsPanelExpanded,
+                            onTogglePermissionsExpanded = { showPermissionsPanelExpanded = !showPermissionsPanelExpanded },
+                            onToggleLiveSession = {
                                 if (liveState.isNormalLiveWsConnected) {
                                     viewModel.disconnectNormalLiveVoiceSession()
                                 } else if (!permissionStatus.isMicrophoneEnabled) {
@@ -810,29 +810,20 @@ fun TapMindChatScreen(
                                 } else {
                                     viewModel.connectNormalLiveVoiceSession(startVoiceLoop = true)
                                 }
-                            } else {
-                                if (liveState.isTaskLiveWsConnected) {
-                                    viewModel.disconnectTaskLiveVoiceSession()
-                                } else if (!permissionStatus.isMicrophoneEnabled) {
-                                    pendingConnectLiveModeAfterMicGrant = TapMindNavTab.TASK_AGENT
+                            },
+                            onToggleHeyRemind = {
+                                if (!permissionStatus.isMicrophoneEnabled) {
+                                    pendingEnableWakeWordAfterMicGrant = true
                                     micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 } else {
-                                    viewModel.connectTaskLiveVoiceSession(startVoiceLoop = true)
+                                    viewModel.toggleHeyMindWakeWord()
                                 }
+                            },
+                            onToggleDemoMax = {
+                                viewModel.setDemoMaxStreamingEnabled(!liveState.isDemoMaxStreamingEnabled)
                             }
-                        },
-                        onToggleHeyRemind = {
-                            if (!permissionStatus.isMicrophoneEnabled) {
-                                pendingEnableWakeWordAfterMicGrant = true
-                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            } else {
-                                viewModel.toggleHeyMindWakeWord()
-                            }
-                        },
-                        onToggleDemoMax = {
-                            viewModel.setDemoMaxStreamingEnabled(!liveState.isDemoMaxStreamingEnabled)
-                        }
-                    )
+                        )
+                    }
 
                     // Collapsible Permission Setup Card (expands cleanly only when user taps Setup)
                     AnimatedVisibility(
@@ -934,63 +925,8 @@ fun TapMindChatScreen(
                         }
                     }
 
-                    // Task Mode: Band-Free Testing Card + Plan/Execute Mode Switcher + Sequential Checklist
-                    if (activeTab == TapMindNavTab.TASK_AGENT) {
-                        if (!bandState.isAppUnlockedForBand) {
-                            TaskModeTestingBypassCard(
-                                enabled = liveState.isTaskModeTestingBypassEnabled,
-                                onToggle = { viewModel.setTaskModeTestingBypass(it) }
-                            )
-                        }
-
-                        TaskSubModeSwitcherBar(
-                            currentSubMode = liveState.taskSubMode,
-                            hasPlannedTasks = liveState.taskPlanItems.isNotEmpty(),
-                            isExecuting = liveState.isActiveOrPaused,
-                            onSelectSubMode = { viewModel.setTaskSubMode(it) },
-                            onStartPlannedExecution = { viewModel.startPlannedExecution() }
-                        )
-
-                        AnimatedVisibility(
-                            visible = liveState.taskPlanItems.isNotEmpty() || liveState.queuedPlanBatchesCount > 0,
-                            enter = expandVertically() + fadeIn(),
-                            exit = shrinkVertically() + fadeOut()
-                        ) {
-                            TaskPlanChecklistCard(
-                                overview = liveState.taskPlanOverview,
-                                items = liveState.taskPlanItems,
-                                queuedBatchesCount = liveState.queuedPlanBatchesCount
-                            )
-                        }
-                    }
-
-                    // In-chat LiveExecutionBanner removed per user request for clean chat UX:
-                    // Send button now spins like modern AI bots while running, and OS Notification/HUD Bar
-                    // continues handling Pause/Resume/Stop/Mic while the bot automates apps like YouTube/Chrome!
-
-                    // 2b. Upfront Required User Inputs Card
-                    AnimatedVisibility(
-                        visible = liveState.pendingUpfrontInputs != null,
-                        enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut()
-                    ) {
-                        val prompt = liveState.pendingUpfrontInputs
-                        if (prompt != null) {
-                            UpfrontTaskInputsBanner(
-                                promptTitleHindi = prompt.promptTitleHindi,
-                                fields = prompt.fields,
-                                onAttachDocumentUri = { key, labelHindi, uri ->
-                                    val saved = viewModel.saveDocumentToVault(key, labelHindi, uri)
-                                    saved?.let { "SAVED_DOCUMENT: ${it.displayName} (${it.mimeType}) | file=${it.localFilePath}" }
-                                },
-                                onSubmitFields = { filledMap ->
-                                    viewModel.submitUpfrontInputs(filledMap)
-                                }
-                            )
-                        }
-                    }
-
                     // 3. Strictly Isolated Chat Area (Task Agent History vs Normal AI History)
+                    // In Task Mode, all top control cards scroll cleanly inside the LazyColumn so chat always gets maximum space!
                     val showLivePartialCard = liveState.normalLivePartialTranscript.isNotBlank() &&
                         (isNormalTab || liveState.isListeningVoice)
                     Box(
@@ -998,12 +934,12 @@ fun TapMindChatScreen(
                             .weight(1f)
                             .fillMaxWidth()
                     ) {
-                        if (displayedMessages.isEmpty() && !showLivePartialCard) {
+                        if (isNormalTab && displayedMessages.isEmpty() && !showLivePartialCard) {
                             EmptyChatWelcomeState(
                                 onQuickPromptClick = { quickCommand ->
                                     viewModel.sendUnifiedCommand(
                                         customCommand = quickCommand,
-                                        preferNormalMode = isNormalTab
+                                        preferNormalMode = true
                                     )
                                 }
                             )
@@ -1016,6 +952,99 @@ fun TapMindChatScreen(
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
+                                if (!isNormalTab) {
+                                    item(key = "task_quick_control_dock") {
+                                        TapMindQuickControlDock(
+                                            isNormalTab = false,
+                                            liveState = liveState,
+                                            isLockedByBand = false,
+                                            missingPermissionsCount = permissionStatus.missingRequiredPermissionsCount,
+                                            isPermissionsExpanded = showPermissionsPanelExpanded,
+                                            onTogglePermissionsExpanded = { showPermissionsPanelExpanded = !showPermissionsPanelExpanded },
+                                            onToggleLiveSession = {
+                                                if (liveState.isTaskLiveWsConnected) {
+                                                    viewModel.disconnectTaskLiveVoiceSession()
+                                                } else if (!permissionStatus.isMicrophoneEnabled) {
+                                                    pendingConnectLiveModeAfterMicGrant = TapMindNavTab.TASK_AGENT
+                                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                                } else {
+                                                    viewModel.connectTaskLiveVoiceSession(startVoiceLoop = true)
+                                                }
+                                            },
+                                            onToggleHeyRemind = {
+                                                if (!permissionStatus.isMicrophoneEnabled) {
+                                                    pendingEnableWakeWordAfterMicGrant = true
+                                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                                } else {
+                                                    viewModel.toggleHeyMindWakeWord()
+                                                }
+                                            },
+                                            onToggleDemoMax = {
+                                                viewModel.setDemoMaxStreamingEnabled(!liveState.isDemoMaxStreamingEnabled)
+                                            }
+                                        )
+                                    }
+
+                                    if (!bandState.isAppUnlockedForBand) {
+                                        item(key = "task_testing_bypass_card") {
+                                            TaskModeTestingBypassCard(
+                                                enabled = liveState.isTaskModeTestingBypassEnabled,
+                                                onToggle = { viewModel.setTaskModeTestingBypass(it) }
+                                            )
+                                        }
+                                    }
+
+                                    item(key = "task_submode_switcher") {
+                                        TaskSubModeSwitcherBar(
+                                            currentSubMode = liveState.taskSubMode,
+                                            hasPlannedTasks = liveState.taskPlanItems.isNotEmpty(),
+                                            isExecuting = liveState.isActiveOrPaused,
+                                            onSelectSubMode = { viewModel.setTaskSubMode(it) },
+                                            onStartPlannedExecution = { viewModel.startPlannedExecution() }
+                                        )
+                                    }
+
+                                    if (liveState.taskPlanItems.isNotEmpty() || liveState.queuedPlanBatchesCount > 0) {
+                                        item(key = "task_plan_checklist_card") {
+                                            TaskPlanChecklistCard(
+                                                overview = liveState.taskPlanOverview,
+                                                items = liveState.taskPlanItems,
+                                                queuedBatchesCount = liveState.queuedPlanBatchesCount
+                                            )
+                                        }
+                                    }
+                                }
+
+                                val prompt = liveState.pendingUpfrontInputs
+                                if (prompt != null) {
+                                    item(key = "pending_upfront_inputs") {
+                                        UpfrontTaskInputsBanner(
+                                            promptTitleHindi = prompt.promptTitleHindi,
+                                            fields = prompt.fields,
+                                            onAttachDocumentUri = { key, labelHindi, uri ->
+                                                val saved = viewModel.saveDocumentToVault(key, labelHindi, uri)
+                                                saved?.let { "SAVED_DOCUMENT: ${it.displayName} (${it.mimeType}) | file=${it.localFilePath}" }
+                                            },
+                                            onSubmitFields = { filledMap ->
+                                                viewModel.submitUpfrontInputs(filledMap)
+                                            }
+                                        )
+                                    }
+                                }
+
+                                if (displayedMessages.isEmpty() && !showLivePartialCard) {
+                                    item(key = "task_empty_welcome_state") {
+                                        EmptyChatWelcomeState(
+                                            onQuickPromptClick = { quickCommand ->
+                                                viewModel.sendUnifiedCommand(
+                                                    customCommand = quickCommand,
+                                                    preferNormalMode = false
+                                                )
+                                            }
+                                        )
+                                    }
+                                }
+
                                 items(displayedMessages, key = { it.id }) { msg ->
                                     ChatMessageItem(
                                         message = msg,

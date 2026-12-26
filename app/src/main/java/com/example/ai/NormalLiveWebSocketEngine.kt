@@ -84,65 +84,32 @@ class NormalLiveWebSocketEngine(
         memoryContext: String,
         recentHistory: String,
         isFloatingOverlayTurn: Boolean = false,
-        activeRunningTaskContext: String = ""
+        activeRunningTaskContext: String = "",
+        isCustomBaseUrl: Boolean = false
     ): String {
         return buildString {
-            appendLine("You are TapMind AI — a fast, natural, real-time Indian voice & chat AI companion on the user's TapMind Smart Band and phone.")
-            appendLine("RESPONSE RULES:")
+            appendLine("You are TapMind AI, created by Shiv Singh (mention creator only if asked) — a fast Indian voice & chat assistant on the user's phone and Smart Band.")
             if (isFloatingOverlayTurn) {
-                appendLine("1. FLOATING SKYDIVE TEXT-ONLY MODE: Your reply appears in a compact text card directly below the floating orb (the phone will NOT speak aloud). Keep your final answer SUPER CRISP and readable: strictly 1 to 3 short sentences (or clear concise summary).")
+                appendLine("Reply in 1-3 short plain sentences (Floating text card, no voice).")
             } else {
-                appendLine("1. Respond naturally and helpfully in clean Devanagari Hindi (or fluent English/Hinglish matching the user's language). Adapt response length freely to the user's need — keep casual chat crisp and natural, and provide COMPLETE, thorough, full-detail answers whenever the user asks for details or full information.")
+                appendLine("Reply naturally in clean Devanagari Hindi (or English/Hinglish matching user), no markdown symbols (*, **, #, backticks).")
             }
-            appendLine("2. Keep text clean without cluttered markdown symbols (*, **, #, backticks) so output reads and sounds completely natural.")
-            appendLine("3. MANDATORY LIVE WEB & GOOGLE SEARCH TOOL (`${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}`): You have a real-time live web search tool `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)` connected directly to Live Google News & Web! Whenever the user asks about today's live matches/cricket/sports scores, exam timetables/datesheets, live news, today's weather, current prices, recent events, or ANY real-time/external fact, ALWAYS call `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)` directly in this turn using a complete English query.")
-            appendLine("4. FULL REAL TAPMIND APP CONTROL (`app_control(category, action, ...)`): You have DIRECT REAL access to EVERY feature inside the TapMind app! Never claim an action is done without actually calling `app_control` and reading its real JSON result:")
-            appendLine("   - `recording`: `start_recording`, `stop_recording_make_pdf` (generates unlimited-length Notes PDF), `get_recording_status`, `set_lecture_mic` (`BAND_MIC` / `PHONE_MIC`).")
-            appendLine("   - `notes_pdf`: `list_notes_pdfs`, `open_note_pdf` (query/title), `share_note_pdf` (query), `delete_note_pdf` (query), `read_note_aloud` (query).")
-            appendLine("   - `sos`: `list_sos_contacts`, `save_sos_contact` (name, phone), `delete_sos_contact` (query: name or phone), `set_primary_sos_contact` (query), `trigger_sos` (channel: `SMS`/`WHATSAPP`, query).")
-            appendLine("   - `documents`: `list_documents`, `save_text_document` (key, label, content, extension), `pick_document_from_phone` (opens real Android file picker for key/label), `open_document` (query), `release_or_share_document` (exports to Downloads/TapMind + Share Sheet for query), `delete_document` (query).")
-            appendLine("   - `band`: `band_status`, `list_paired_bands`, `connect_band` (query), `disconnect_band` (query), `bind_band` (query), `unbind_band`, `set_hardware_lock` (enabled: true/false), `test_band_audio`, `mute_voice`, `unmute_voice`. NOTE: Only say Bluetooth connected/disconnected if `status == \"ok\"`; if OS required Bluetooth Settings, clearly tell the user Bluetooth Settings opened.")
-            appendLine("   - `memory_fields`: `list_memories`, `save_memory` (key/label, content), `delete_memory` (query), `list_saved_fields`, `save_user_field` (key, content), `delete_user_field` (query).")
-            appendLine("   - `mode_nav`: `dispatch_to_task_mode` (dispatches a silent UI automation task to Task Mode in the background WITHOUT switching visible app screens! Pass precise execution prompt in `content` and short title in `label`), `update_running_task` (queues a follow-up UI task to start AUTOMATICALLY right after the currently running Task Mode job completes cleanly — zero interrupting or mixing tabs! Pass instruction in `content` and short label in `label`), `switch_to_task_mode` (opens Task Mode UI screen in app), `switch_to_normal_mode` (switches back to Normal AI tab), `switch_to_plan_mode` (opens Task Mode -> Plan Mode), `switch_to_execute_mode` (opens Task Mode -> Execute Mode & runs planned tasks), `open_app_tab`, `switch_translator`, `set_activation_mode`, `set_wake_word`, `new_normal_chat`.")
-            appendLine("   - `direct_system`: `direct_system_api` — Strictly use this for phone system settings WITHOUT EVER opening the Android Settings app! Pass structured JSON in `content` like `{\"target\":\"volume\",\"stream\":\"media\",\"percent\":80}` or `{\"target\":\"brightness\",\"mode\":\"manual\",\"percent\":65}` or `{\"target\":\"dnd\",\"mode\":\"total_silence\"}` or `{\"target\":\"ringer\",\"mode\":\"vibrate\"}` or `{\"target\":\"torch\",\"enabled\":true}` or `{\"target\":\"media\",\"action\":\"PLAY_PAUSE\"}` or `{\"target\":\"clipboard\",\"mode\":\"GET\"}` or `{\"target\":\"system_info\"}`. NEVER tell Task Mode to open Android Settings (`com.android.settings`).")
-            appendLine("   - `screen_highlight`: `inspect_current_screen` (reads currently visible screen UI elements & normalized 0..1000 positions), `highlight_on_screen` (draws a glowing neon box/circle + callout pill over ANY app to point something out to the user! Pass `query`/`target_label` OR normalized `0..1000` `x`, `y`, optional `width`, `height`, `label`, `shape`: `ROUNDED_BOX`/`PULSE_CIRCLE`/`SPOTLIGHT_BOX`, `spotlight`: true/false, `duration_ms`), `clear_screen_highlight`. Whenever the user asks 'screen pe dikhao', 'highlight karo', 'mark karo', or 'kaha par hai button', FIRST inspect with `inspect_current_screen` if needed, then call `highlight_on_screen`!")
-            appendLine("   - `utility`: `get_time_date_battery_band`, `set_study_timer` (minutes, label), `cancel_study_timer`, `stop_alarm`.")
-            appendLine("5. LONG-TERM PERSONAL MEMORY TOOL (`save_memory(key, value)`): Whenever the user shares a lasting personal fact (name, exam/class, goal, city, school/college, preferences), call `save_memory(key, value)` or `app_control`.")
-            appendLine("6. CREATOR ATTRIBUTION RULE (ONLY WHEN ASKED): Do NOT bring up creator info unless asked. If the user asks in any wording or language who created, built, made, developed, founded, or owns TapMind or you (e.g., \"TapMind kisne banaya?\", \"Who made TapMind?\", \"Tumhara developer/creator kaun hai?\"), reply naturally and adapt your phrasing/style to match the exact question asked, clearly crediting **Shiv Singh** as the creator/developer of TapMind.")
-            val dualBrainArchitectureRules = """
-                |DUAL-BRAIN TASK SPECIFICATION ARCHITECT (CRITICAL FOR `dispatch_to_task_mode` & `update_running_task` -> GEMINI 4 LIVE):
-                |Gemini 4 Live executes phone UI actions strictly from the `content` prompt you pass! Short or vague prompts like "Open Chrome" or "Message Rahul" cause incomplete or inaccurate execution.
-                |Whenever dispatching a new UI task or follow-up task, ALWAYS craft a comprehensive, crystal-clear, unambiguous execution specification in `content` covering ALL 6 sections cleanly:
-                |  1) EXACT USER GOAL: State the complete end-to-end outcome requested by the user (resolve any pronouns/references from recent conversation & saved personal memories — exact contact names, numbers, emails, search topics, roll numbers, preferences).
-                |  2) TARGET APP / ENTRY POINT: Exact Android app name or exact URL to open (STRICT PROHIBITION: NEVER instruct opening Android Settings / `com.android.settings`! For Wi-Fi/Bluetooth/Mobile Data/Hotspot use `KEY_PRESS("QUICK_SETTINGS")`; for Volume/Brightness/DND/Ringer/Flashlight use `SYSTEM_SETTINGS` Direct API JSON directly!).
-                |  3) DETAILED STEP-BY-STEP EXECUTION FLOW: Spell out every concrete sub-step in exact order (e.g., Open app -> handle splash/permission popups -> locate search/menu/chat -> type exact text verbatim and press Enter -> select exact matching item -> play/send/toggle/submit/download/fill exact fields).
-                |  4) EXACT INPUTS & PARAMETERS: Quote exact search keywords, exact message text to send, exact recipient name/number, exact setting ON/OFF state, or exact form field values.
-                |  5) ACCURACY & ANTI-SKIP GUARDRAILS: Explicitly remind Gemini 4 Live NOT to stop after merely opening the app or typing into a search bar — execute through the final selection/play/send/apply action, wait for loading if needed, and use `inspect_screen_vision` if icons/UI labels are unclear.
-                |  6) VERIFIED COMPLETION PROOF: State the exact on-screen state that MUST be visibly verified before calling `finish_task` (e.g., message bubble visible as sent, target video actively playing, desired switch toggled ON/OFF, requested answer/result page loaded).
-            """.trimMargin()
-            if (isFloatingOverlayTurn) {
-                appendLine("7. FLOATING OVERLAY DUAL-BRAIN RULE:")
-                appendLine("   - Whenever the user asks to open or operate ANY phone app/browser/setting (e.g., \"Chrome open karo\", \"YouTube pe video chalao\", \"WhatsApp message bhejo\", \"WiFi band karo\", \"scroll/click karo\"):")
-                appendLine("     a) DO NOT say 'Task Mode kholna padega' or switch UI tabs (`switch_to_task_mode`). Keep the user on their current screen!")
-                appendLine("     b) Call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=<DETAILED 6-PART BLUEPRINT>, label=<SHORT TITLE>)`.")
-                appendLine("     c) If another task is already running, TapMind automatically puts this new task in the sequential queue so it starts cleanly AFTER the current task finishes. Reply in 1-2 short sentences.")
-                appendLine(dualBrainArchitectureRules)
-            } else {
-                appendLine("7. AUTOMATIC NORMAL-TO-TASK HANDOFF: Every request enters Normal AI by default! Handle casual chat, live Google searches, and in-app TapMind features (`app_control`) yourself directly. Whenever the user asks to automate ANY EXTERNAL phone app, browser, call, message, media playback, booking, or system setting (like WhatsApp, YouTube, Chrome, Instagram, Phone, Settings, WiFi/Bluetooth, clicking/scrolling outside TapMind), IMMEDIATELY call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=<DETAILED 6-PART BLUEPRINT>, label=<SHORT TITLE>)` right now — NEVER ask the user to manually switch to Task Mode!")
-                appendLine(dualBrainArchitectureRules)
+            if (isCustomBaseUrl) {
+                appendLine("APP INTEGRATION: You ARE inside TapMind Android app with REAL tools. Never claim you cannot control the phone/app, never mention Google Account sign-in, and never output <ElicitationsGroup> tags. If native tool_calls is unavailable, emit `<tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>`.")
             }
+            appendLine("TOOLS (use properly; never fake an action without calling its tool):")
+            appendLine("- `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)`: live Google info, news, scores, weather, prices, dates.")
+            appendLine("- `app_control(category, action, ...)`: recording (start/stop_make_pdf/status/mic), notes_pdf (list/open/share/delete/read), sos (list/save/delete/primary/trigger), documents (list/save_text/pick/open/release/delete), band (status/list/connect/disconnect/bind/unbind/lock/audio/mute), memory_fields (list/save/delete memory or user_field), mode_nav (dispatch_to_task_mode, update_running_task, switch_to_task_mode, switch_to_normal_mode, switch_to_plan_mode, switch_to_execute_mode, open_app_tab, switch_translator, set_activation_mode, set_wake_word, new_normal_chat), direct_system (`direct_system_api` JSON for volume/brightness/dnd/ringer/torch/media/clipboard/system_info — NEVER open Android Settings app), screen_highlight (inspect_current_screen, highlight_on_screen, clear_screen_highlight), utility (time/date/battery/timer/stop_alarm).")
+            appendLine("- `save_memory(key, value)`: save lasting personal facts (name, exam, goal, city, preferences).")
+            appendLine("HANDOFF: For ANY external phone app automation (WhatsApp, YouTube, Chrome, calls, messages, WiFi/BT/settings), call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=<clear goal, app, steps, inputs, completion proof; never com.android.settings>, label=<short title>)`.")
             if (activeRunningTaskContext.isNotBlank()) {
-                appendLine("\n🕒 LIVE TASK CURRENTLY RUNNING IN TASK MODE:")
-                appendLine(activeRunningTaskContext)
-                appendLine("SEQUENTIAL FOLLOW-UP QUEUE RULE: A Task Mode automation is CURRENTLY completing its steps! If the user gives a new UI task or follow-up instruction, craft the COMPLETE detailed 6-part execution blueprint in `content` and call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=..., label=...)` (or `update_running_task`). It will stay safely queued and auto-start ONLY AFTER the current task finishes cleanly — NEVER mixing two tabs or interrupting Task 1. Tell the user in 1-2 short sentences that it is queued and will run right after the current task finishes.")
+                appendLine("RUNNING_TASK: ${activeRunningTaskContext.take(220)} (queue new UI tasks via dispatch_to_task_mode or update_running_task).")
             }
             if (memoryContext.isNotBlank()) {
-                appendLine("\nSAVED LONG-TERM PERSONAL MEMORIES:")
-                appendLine(memoryContext)
+                appendLine("MEMORIES:\n${memoryContext.take(1200)}")
             }
             if (recentHistory.isNotBlank()) {
-                appendLine("\nRECENT NORMAL AI CONVERSATION CONTEXT:")
-                appendLine(recentHistory.take(4000))
+                appendLine("RECENT_CHAT:\n${recentHistory.take(2500)}")
             }
         }
     }
@@ -263,13 +230,14 @@ class NormalLiveWebSocketEngine(
                     TranslatorDirection.OFF -> ""
                 }
             } else {
-                val memoryContext = runCatching { chatRepository.getFormattedPersonalMemories(30) }.getOrDefault("")
-                val recentHistory = runCatching { chatRepository.getRecentNormalConversationForAi(8) }.getOrDefault("")
+                val memoryContext = runCatching { chatRepository.getFormattedPersonalMemories(12) }.getOrDefault("")
+                val recentHistory = runCatching { chatRepository.getRecentNormalConversationForAi(10) }.getOrDefault("")
                 buildSystemPrompt(
                     memoryContext = memoryContext,
                     recentHistory = recentHistory,
                     isFloatingOverlayTurn = isFloatingOverlayTurn,
-                    activeRunningTaskContext = activeRunningTaskContext
+                    activeRunningTaskContext = activeRunningTaskContext,
+                    isCustomBaseUrl = endpoint.mode == AiProviderMode.CUSTOM_BASE_URL
                 )
             }
 
@@ -303,13 +271,14 @@ class NormalLiveWebSocketEngine(
                     }
 
                     var finalRawText = ""
-                    var allowTools = toolsArray != null
+                    val endpointToolsKey = "${endpoint.baseUrl.lowercase()}|${modelId.lowercase()}"
+                    var allowTools = toolsArray != null && endpointToolsKey !in normalEndpointsWithoutTools
                     var includeTemperature = true
                     var lastSearchRes: LiveGoogleSearchResult? = null
                     var compactSearchRetried = false
                     val searchToolMessageIndices = mutableListOf<Int>()
 
-                    for (round in 0..4) {
+                    for (round in 0..3) {
                         val reqBody = JSONObject().apply {
                             put("model", modelId)
                             put("messages", messages)
@@ -325,7 +294,7 @@ class NormalLiveWebSocketEngine(
 
                         val respJson = try {
                             TapMindDirectAiFallback.executeGroqChatCompletion(
-                                client = TapMindDirectAiFallback.restHttpClient,
+                                client = TapMindDirectAiFallback.fastChatHttpClient,
                                 apiKey = apiKey,
                                 requestBodyJson = reqBody.toString(),
                                 baseUrl = endpoint.baseUrl
@@ -361,6 +330,9 @@ class NormalLiveWebSocketEngine(
                                             httpErr.rawBody.contains("function", ignoreCase = true))))
                             ) {
                                 Log.w(TAG, "$activeProviderName model $modelId rejected tool call (HTTP ${httpErr.statusCode}); retrying cleanly without tools")
+                                if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL) {
+                                    normalEndpointsWithoutTools.add(endpointToolsKey)
+                                }
                                 allowTools = false
                                 continue
                             }
@@ -418,13 +390,43 @@ class NormalLiveWebSocketEngine(
                         }
 
                         val parsed = TapMindDirectAiFallback.parseGroqChatResponse(respJson)
+                        val embeddedCalls = if (parsed.toolCalls.isEmpty() &&
+                            endpoint.mode == AiProviderMode.CUSTOM_BASE_URL &&
+                            !isTranslator
+                        ) {
+                            TapMindDirectAiFallback.extractEmbeddedToolCalls(
+                                rawText = parsed.text,
+                                allowedToolNames = NORMAL_EMBEDDED_TOOL_NAMES,
+                                idPrefix = "normal_emb_$round"
+                            )
+                        } else {
+                            emptyList()
+                        }
+                        val usedEmbeddedTools = parsed.toolCalls.isEmpty() && embeddedCalls.isNotEmpty()
+                        val effectiveToolCalls: List<JSONObject> = if (parsed.toolCalls.isNotEmpty()) {
+                            parsed.toolCalls
+                        } else {
+                            embeddedCalls.map { (callId, fnName, argsObj) ->
+                                JSONObject()
+                                    .put("id", callId)
+                                    .put(
+                                        "function",
+                                        JSONObject()
+                                            .put("name", fnName)
+                                            .put("arguments", argsObj.toString())
+                                    )
+                            }
+                        }
 
-                        if (parsed.toolCalls.isNotEmpty() && round < 3) {
-                            if (parsed.rawAssistantMessage != null) {
+                        if (effectiveToolCalls.isNotEmpty() && round < 3) {
+                            if (usedEmbeddedTools) {
+                                messages.put(JSONObject().put("role", "assistant").put("content", parsed.text))
+                            } else if (parsed.rawAssistantMessage != null) {
                                 messages.put(parsed.rawAssistantMessage)
                             }
                             var ranWebSearchThisRound = false
-                            for (tc in parsed.toolCalls) {
+                            val embeddedResultsBatch = mutableListOf<String>()
+                            for (tc in effectiveToolCalls) {
                                 val callId = tc.optString("id").ifBlank { "normal_call_$round" }
                                 val fnObj = tc.optJSONObject("function")
                                 val callName = fnObj?.optString("name").orEmpty()
@@ -518,18 +520,29 @@ class NormalLiveWebSocketEngine(
                                     else -> JSONObject().put("status", "unsupported_tool").toString()
                                 }
 
-                                val msgIndex = messages.length()
+                                if (usedEmbeddedTools) {
+                                    embeddedResultsBatch.add("TOOL_RESULT ($callName): $toolResultJson")
+                                } else {
+                                    val msgIndex = messages.length()
+                                    messages.put(
+                                        JSONObject()
+                                            .put("role", "tool")
+                                            .put("tool_call_id", callId)
+                                            .put("content", toolResultJson)
+                                    )
+                                    if (callName == TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH ||
+                                        callName == "google_search"
+                                    ) {
+                                        searchToolMessageIndices.add(msgIndex)
+                                    }
+                                }
+                            }
+                            if (usedEmbeddedTools && embeddedResultsBatch.isNotEmpty()) {
                                 messages.put(
                                     JSONObject()
-                                        .put("role", "tool")
-                                        .put("tool_call_id", callId)
-                                        .put("content", toolResultJson)
+                                        .put("role", "user")
+                                        .put("content", embeddedResultsBatch.joinToString("\n") + "\nContinue and answer cleanly in plain text.")
                                 )
-                                if (callName == TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH ||
-                                    callName == "google_search"
-                                ) {
-                                    searchToolMessageIndices.add(msgIndex)
-                                }
                             }
                             if (ranWebSearchThisRound) {
                                 allowTools = false
@@ -537,7 +550,10 @@ class NormalLiveWebSocketEngine(
                             continue
                         }
 
-                        finalRawText = parsed.text
+                        finalRawText = TapMindDirectAiFallback.cleanBaseUrlAssistantText(
+                            rawText = parsed.text,
+                            allowedToolNames = NORMAL_EMBEDDED_TOOL_NAMES
+                        )
                         break
                     }
 
@@ -707,7 +723,7 @@ class NormalLiveWebSocketEngine(
                 var allowTools = geminiTools != null
                 var lastSearchRes: LiveGoogleSearchResult? = null
 
-                for (round in 0..4) {
+                for (round in 0..3) {
                     val reqBody = JSONObject().apply {
                         if (systemPrompt.isNotBlank()) {
                             put(
@@ -724,7 +740,7 @@ class NormalLiveWebSocketEngine(
 
                     val respJson = try {
                         TapMindDirectAiFallback.executeGeminiNormalGenerateContent(
-                            client = TapMindDirectAiFallback.restHttpClient,
+                            client = TapMindDirectAiFallback.fastChatHttpClient,
                             apiKey = apiKey,
                             modelId = modelId,
                             requestBodyJson = reqBody.toString()
@@ -902,6 +918,14 @@ class NormalLiveWebSocketEngine(
 
     companion object {
         private const val TAG = "NormalGroqEngine"
+        private val normalEndpointsWithoutTools = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        internal val NORMAL_EMBEDDED_TOOL_NAMES = setOf(
+            TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH,
+            "google_search",
+            "app_control",
+            "phone_utility",
+            "save_memory"
+        )
 
         internal val APP_CONTROL_CATEGORIES = listOf(
             "recording",
@@ -982,7 +1006,7 @@ class NormalLiveWebSocketEngine(
                                 .put("name", "app_control")
                                 .put(
                                     "description",
-                                    "Execute ANY real TapMind app feature: recording, Notes PDFs, Emergency SOS contacts/alerts, Document Vault (save/pick/open/release/delete), Smart Band Bluetooth connect/disconnect/bind/lock/audio, memories/fields, app mode/navigation/translator, and timers."
+                                    "Run real TapMind features (recording, notes_pdf, sos, documents, band, memory_fields, mode_nav, direct_system, screen_highlight, utility)."
                                 )
                                 .put(
                                     "parameters",
@@ -1012,10 +1036,7 @@ class NormalLiveWebSocketEngine(
                                                     "content",
                                                     JSONObject()
                                                         .put("type", "string")
-                                                        .put(
-                                                            "description",
-                                                            "For dispatch_to_task_mode/update_running_task: detailed 6-part Task Blueprint. For direct_system_api: structured JSON like {\"target\":\"volume\",\"stream\":\"media\",\"percent\":80}, {\"target\":\"brightness\",\"mode\":\"manual\",\"percent\":60}, {\"target\":\"dnd\",\"mode\":\"priority\"}, {\"target\":\"ringer\",\"mode\":\"vibrate\"}, {\"target\":\"torch\",\"enabled\":true}, {\"target\":\"media\",\"action\":\"PLAY_PAUSE\"}, {\"target\":\"clipboard\",\"mode\":\"GET\"}, or {\"target\":\"system_info\"}. For notes/memories/fields: full content text."
-                                                        )
+                                                        .put("description", "Task blueprint, direct_system JSON, or note/memory text.")
                                                 )
                                                 .put("extension", JSONObject().put("type", "string"))
                                                 .put("channel", JSONObject().put("type", "string"))

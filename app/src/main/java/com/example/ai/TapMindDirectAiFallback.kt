@@ -50,6 +50,10 @@ object TapMindDirectAiFallback {
     private const val TAG = "TapMindGroqRunner"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val THINK_TAG_REGEX = Regex("<think>[\\s\\S]*?</think>\\s*", RegexOption.IGNORE_CASE)
+    private val ELICITATIONS_GROUP_REGEX = Regex("<ElicitationsGroup\\b[\\s\\S]*?</ElicitationsGroup>\\s*", RegexOption.IGNORE_CASE)
+    private val STRAY_ELICITATION_TAG_REGEX = Regex("</?Elicitations?(?:Group)?\\b[^>]*>\\s*", RegexOption.IGNORE_CASE)
+    private val TOOL_CALL_BLOCK_REGEX = Regex("<tool_call>\\s*([\\s\\S]*?)\\s*</tool_call>", RegexOption.IGNORE_CASE)
+    private val FENCED_JSON_BLOCK_REGEX = Regex("```(?:json)?\\s*(\\{[\\s\\S]*?\\})\\s*```", RegexOption.IGNORE_CASE)
 
     internal val restHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -59,6 +63,18 @@ object TapMindDirectAiFallback {
             .readTimeout(65, TimeUnit.SECONDS)
             .writeTimeout(25, TimeUnit.SECONDS)
             .callTimeout(75, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    internal val fastChatHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(28, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(38, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -119,8 +135,101 @@ object TapMindDirectAiFallback {
 
     internal fun buildAudioTranscriptionsUrl(): String = "${AiProviderConfig.GROQ_BASE_URL}/audio/transcriptions"
 
-    internal fun stripReasoningThinkTags(raw: String): String =
-        THINK_TAG_REGEX.replace(raw, "").trim()
+    internal fun stripReasoningThinkTags(raw: String): String {
+        var cleaned = THINK_TAG_REGEX.replace(raw, "")
+        cleaned = ELICITATIONS_GROUP_REGEX.replace(cleaned, "")
+        cleaned = STRAY_ELICITATION_TAG_REGEX.replace(cleaned, "")
+        return cleaned.trim()
+    }
+
+    internal fun extractEmbeddedToolCalls(
+        rawText: String,
+        allowedToolNames: Set<String>,
+        idPrefix: String = "embedded"
+    ): List<Triple<String, String, JSONObject>> {
+        if (rawText.isBlank() || allowedToolNames.isEmpty()) return emptyList()
+        val allowedLower = allowedToolNames.map { it.trim().lowercase() }.toSet()
+        val results = mutableListOf<Triple<String, String, JSONObject>>()
+
+        fun tryParseToolJson(jsonCandidate: String, idx: Int): Boolean {
+            val trimmed = jsonCandidate.trim()
+            if (!trimmed.startsWith("{")) return false
+            val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return false
+            val rawName = obj.optString("name")
+                .ifBlank { obj.optString("tool") }
+                .ifBlank { obj.optString("function") }
+                .trim()
+            if (rawName.isBlank() || rawName.lowercase() !in allowedLower) return false
+            val rawArgs = when {
+                obj.has("arguments") -> obj.opt("arguments")
+                obj.has("args") -> obj.opt("args")
+                obj.has("parameters") -> obj.opt("parameters")
+                else -> JSONObject()
+            }
+            val argsObj = when (rawArgs) {
+                is JSONObject -> rawArgs
+                is String -> runCatching { JSONObject(rawArgs.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+                else -> JSONObject()
+            }
+            results.add(Triple("${idPrefix}_$idx", rawName, argsObj))
+            return true
+        }
+
+        // 1) Explicit <tool_call>{...}</tool_call> tags
+        var matchIdx = 0
+        for (match in TOOL_CALL_BLOCK_REGEX.findAll(rawText)) {
+            if (tryParseToolJson(match.groupValues[1], matchIdx)) matchIdx++
+        }
+        if (results.isNotEmpty()) return results
+
+        // 2) Fenced ```json { ... } ``` blocks matching an allowed tool name
+        for (match in FENCED_JSON_BLOCK_REGEX.findAll(rawText)) {
+            if (tryParseToolJson(match.groupValues[1], matchIdx)) matchIdx++
+        }
+        if (results.isNotEmpty()) return results
+
+        // 3) Bare JSON object when entire cleaned reply is just a tool call JSON
+        val stripped = stripReasoningThinkTags(rawText)
+        if (stripped.startsWith("{") && stripped.endsWith("}")) {
+            tryParseToolJson(stripped, 0)
+        }
+        return results
+    }
+
+    internal fun cleanBaseUrlAssistantText(
+        rawText: String,
+        allowedToolNames: Set<String> = emptySet()
+    ): String {
+        var cleaned = stripReasoningThinkTags(rawText)
+        cleaned = TOOL_CALL_BLOCK_REGEX.replace(cleaned, "")
+        if (allowedToolNames.isNotEmpty()) {
+            val allowedLower = allowedToolNames.map { it.trim().lowercase() }.toSet()
+            cleaned = FENCED_JSON_BLOCK_REGEX.replace(cleaned) { match ->
+                val obj = runCatching { JSONObject(match.groupValues[1].trim()) }.getOrNull()
+                val rawName = obj?.let {
+                    it.optString("name")
+                        .ifBlank { it.optString("tool") }
+                        .ifBlank { it.optString("function") }
+                        .trim()
+                        .lowercase()
+                }.orEmpty()
+                if (rawName in allowedLower) "" else match.value
+            }
+            val trimmedNow = cleaned.trim()
+            if (trimmedNow.startsWith("{") && trimmedNow.endsWith("}")) {
+                val obj = runCatching { JSONObject(trimmedNow) }.getOrNull()
+                val rawName = obj?.let {
+                    it.optString("name")
+                        .ifBlank { it.optString("tool") }
+                        .ifBlank { it.optString("function") }
+                        .trim()
+                        .lowercase()
+                }.orEmpty()
+                if (rawName in allowedLower) cleaned = ""
+            }
+        }
+        return cleaned.replace(Regex("\n{3,}"), "\n\n").trim()
+    }
 
     private val pureJson = Json { ignoreUnknownKeys = true; isLenient = true }
 
