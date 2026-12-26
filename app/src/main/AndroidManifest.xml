@@ -222,7 +222,7 @@
         <receiver
             android:name=".band.TapMindMediaButtonReceiver"
             android:exported="true">
-            <intent-filter android:priority="2147483647">
+            <intent-filter android:priority="999">
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
         </receiver>

@@ -83,6 +83,7 @@ import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -427,19 +428,47 @@ fun TapMindChatScreen(
 
     val coroutineScope = rememberCoroutineScope()
 
-    // Safe auto-scroll to latest message without colliding with manual down-arrow taps
+    val isPlanThinkingNow = !isNormalTab &&
+        liveState.taskSubMode == TaskSubMode.PLAN_MODE &&
+        liveState.activeActionBadge.startsWith("PLANNING", ignoreCase = true)
+    val hasPlanCardAtBottom = !isNormalTab && (
+        liveState.taskPlanItems.isNotEmpty() ||
+            liveState.queuedPlanBatchesCount > 0 ||
+            isPlanThinkingNow
+        )
+
+    fun computeEstimatedLastListIndex(): Int {
+        val hasPartialPreview = liveState.normalLivePartialTranscript.isNotBlank() &&
+            (isNormalTab || liveState.isListeningVoice)
+        var count = displayedMessages.size
+        if (!isNormalTab) {
+            count += 2 // quick control dock + submode switcher
+            if (!bandState.isAppUnlockedForBand) count += 1 // testing bypass card
+        }
+        if (liveState.pendingUpfrontInputs != null) count += 1
+        if (displayedMessages.isEmpty() && !hasPartialPreview) count += 1 // empty welcome state
+        if (hasPartialPreview) count += 1
+        if (hasPlanCardAtBottom) count += 1
+        return (count - 1).coerceAtLeast(0)
+    }
+
+    // Safe auto-scroll to latest message + inline task checklist card without colliding with manual down-arrow taps
     LaunchedEffect(displayedSessionId, activeTab) {
         scrollToBottomJob?.cancel()
-        if (displayedMessages.isNotEmpty()) {
-            val targetIdx = (displayedMessages.size - 1).coerceAtLeast(0)
-            runCatching { activeListState.scrollToItem(targetIdx) }
+        if (displayedMessages.isNotEmpty() || hasPlanCardAtBottom) {
+            runCatching { activeListState.scrollToItem(computeEstimatedLastListIndex()) }
         }
     }
 
-    LaunchedEffect(displayedMessages.size, displayedMessages.lastOrNull()?.id) {
-        if (displayedMessages.isNotEmpty() && scrollToBottomJob?.isActive != true) {
-            val targetIdx = (displayedMessages.size - 1).coerceAtLeast(0)
-            runCatching { activeListState.scrollToItem(targetIdx) }
+    LaunchedEffect(
+        displayedMessages.size,
+        displayedMessages.lastOrNull()?.id,
+        liveState.taskPlanItems.size,
+        liveState.taskPlanOverview,
+        isPlanThinkingNow
+    ) {
+        if ((displayedMessages.isNotEmpty() || hasPlanCardAtBottom) && scrollToBottomJob?.isActive != true) {
+            runCatching { activeListState.scrollToItem(computeEstimatedLastListIndex()) }
         }
     }
 
@@ -1003,16 +1032,6 @@ fun TapMindChatScreen(
                                             onStartPlannedExecution = { viewModel.startPlannedExecution() }
                                         )
                                     }
-
-                                    if (liveState.taskPlanItems.isNotEmpty() || liveState.queuedPlanBatchesCount > 0) {
-                                        item(key = "task_plan_checklist_card") {
-                                            TaskPlanChecklistCard(
-                                                overview = liveState.taskPlanOverview,
-                                                items = liveState.taskPlanItems,
-                                                queuedBatchesCount = liveState.queuedPlanBatchesCount
-                                            )
-                                        }
-                                    }
                                 }
 
                                 val prompt = liveState.pendingUpfrontInputs
@@ -1092,6 +1111,25 @@ fun TapMindChatScreen(
                                                 )
                                             }
                                         }
+                                    }
+                                }
+
+                                if (hasPlanCardAtBottom) {
+                                    item(key = "task_plan_checklist_card") {
+                                        TaskPlanChecklistCard(
+                                            overview = liveState.taskPlanOverview,
+                                            items = liveState.taskPlanItems,
+                                            queuedBatchesCount = liveState.queuedPlanBatchesCount,
+                                            isPlanThinking = isPlanThinkingNow,
+                                            isExecuting = liveState.status == AgentRunStatus.RUNNING ||
+                                                liveState.status == AgentRunStatus.PLANNING,
+                                            statusDetail = liveState.liveStatusLine,
+                                            showStartExecuteButton = liveState.taskSubMode == TaskSubMode.PLAN_MODE &&
+                                                liveState.taskPlanItems.any { it.status == TaskPlanStatus.PENDING } &&
+                                                !liveState.isActiveOrPaused &&
+                                                !isPlanThinkingNow,
+                                            onStartExecuteClick = { viewModel.startPlannedExecution() }
+                                        )
                                     }
                                 }
                             }
@@ -1767,69 +1805,196 @@ private fun TaskSubModeSwitcherBar(
 private fun TaskPlanChecklistCard(
     overview: String,
     items: List<TaskPlanHeadingItem>,
-    queuedBatchesCount: Int
+    queuedBatchesCount: Int,
+    isPlanThinking: Boolean = false,
+    isExecuting: Boolean = false,
+    statusDetail: String = "",
+    showStartExecuteButton: Boolean = false,
+    onStartExecuteClick: () -> Unit = {}
 ) {
+    val completedCount = items.count { it.status == TaskPlanStatus.COMPLETED }
+    val hasRunningItem = items.any { it.status == TaskPlanStatus.RUNNING }
+    val allCompleted = items.isNotEmpty() && completedCount == items.size
+    val showHeaderSpinner = isPlanThinking || hasRunningItem || (isExecuting && items.isNotEmpty() && !allCompleted)
+    val accentColor = when {
+        allCompleted && !showHeaderSpinner -> TapMindSuccessGreen
+        else -> TapMindCyan
+    }
+
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .padding(vertical = 2.dp)
             .testTag("task_plan_checklist_card"),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)),
-        border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.4f))
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.82f)
+        ),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = if (showHeaderSpinner) 0.7f else 0.42f))
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = overview.ifBlank { stringResource(R.string.task_plan_overview_header) },
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (queuedBatchesCount > 0) {
-                    Surface(
-                        color = TapMindWarningAmber.copy(alpha = 0.2f),
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(accentColor.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    when {
+                        showHeaderSpinner -> {
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .testTag("task_plan_header_spinner"),
+                                strokeWidth = 2.2.dp,
+                                color = accentColor,
+                                trackColor = accentColor.copy(alpha = 0.22f)
+                            )
+                        }
+                        allCompleted -> {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = stringResource(R.string.task_step_completed_desc),
+                                tint = TapMindSuccessGreen,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        else -> {
+                            Icon(
+                                imageVector = Icons.Default.TouchApp,
+                                contentDescription = stringResource(R.string.task_plan_overview_header),
+                                tint = accentColor,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                ) {
+                    Text(
+                        text = when {
+                            items.isEmpty() && isPlanThinking -> stringResource(R.string.task_plan_creating_title)
+                            else -> overview.ifBlank { stringResource(R.string.task_plan_overview_header) }
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (items.isEmpty() && isPlanThinking) {
                         Text(
-                            text = stringResource(R.string.task_queued_batches_fmt, queuedBatchesCount),
+                            text = statusDetail.ifBlank { stringResource(R.string.task_plan_creating_subtitle) },
                             style = MaterialTheme.typography.labelSmall,
-                            color = TapMindWarningAmber,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            color = TapMindCyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (items.isNotEmpty()) {
+                        Surface(
+                            color = accentColor.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.task_plan_progress_fmt, completedCount, items.size),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = accentColor,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    if (queuedBatchesCount > 0) {
+                        Surface(
+                            color = TapMindWarningAmber.copy(alpha = 0.2f),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.task_queued_batches_fmt, queuedBatchesCount),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TapMindWarningAmber,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
                     }
                 }
             }
 
-            items.forEach { item ->
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            if (items.isNotEmpty()) {
+                val progressFraction = (completedCount.toFloat() / items.size.toFloat()).coerceIn(0f, 1f)
+                LinearProgressIndicator(
+                    progress = { progressFraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = accentColor,
+                    trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                )
+            } else if (isPlanThinking) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = TapMindCyan,
+                    trackColor = TapMindCyan.copy(alpha = 0.18f)
+                )
+            }
+
+            items.forEachIndexed { idx, item ->
+                val isItemSpinning = item.status == TaskPlanStatus.RUNNING ||
+                    (isExecuting && !hasRunningItem && item.status == TaskPlanStatus.PENDING &&
+                        idx == items.indexOfFirst { it.status == TaskPlanStatus.PENDING })
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (isItemSpinning) TapMindCyan.copy(alpha = 0.09f) else Color.Transparent
+                        )
+                        .padding(
+                            horizontal = if (isItemSpinning) 8.dp else 2.dp,
+                            vertical = if (isItemSpinning) 6.dp else 2.dp
+                        ),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        when (item.status) {
-                            TaskPlanStatus.RUNNING -> {
+                        when {
+                            isItemSpinning -> {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp,
-                                    color = TapMindCyan
+                                    color = TapMindCyan,
+                                    trackColor = TapMindCyan.copy(alpha = 0.22f)
                                 )
                             }
-                            TaskPlanStatus.COMPLETED -> {
+                            item.status == TaskPlanStatus.COMPLETED -> {
                                 Icon(
                                     imageVector = Icons.Default.CheckCircle,
                                     contentDescription = stringResource(R.string.task_step_completed_desc),
@@ -1837,7 +2002,7 @@ private fun TaskPlanChecklistCard(
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
-                            TaskPlanStatus.FAILED -> {
+                            item.status == TaskPlanStatus.FAILED -> {
                                 Icon(
                                     imageVector = Icons.Default.ErrorOutline,
                                     contentDescription = stringResource(R.string.task_step_failed_desc),
@@ -1845,10 +2010,10 @@ private fun TaskPlanChecklistCard(
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
-                            TaskPlanStatus.PENDING -> {
+                            else -> {
                                 Box(
                                     modifier = Modifier
-                                        .size(14.dp)
+                                        .size(15.dp)
                                         .padding(2.dp)
                                         .border(1.5.dp, MaterialTheme.colorScheme.onSurfaceVariant, CircleShape)
                                 )
@@ -1857,12 +2022,12 @@ private fun TaskPlanChecklistCard(
                         Text(
                             text = "${item.id}. ${item.heading}",
                             style = MaterialTheme.typography.bodySmall,
-                            fontWeight = if (item.status == TaskPlanStatus.RUNNING) FontWeight.Bold else FontWeight.SemiBold,
-                            color = when (item.status) {
-                                TaskPlanStatus.COMPLETED -> TapMindSuccessGreen
-                                TaskPlanStatus.RUNNING -> TapMindCyan
-                                TaskPlanStatus.FAILED -> TapMindErrorRose
-                                TaskPlanStatus.PENDING -> MaterialTheme.colorScheme.onSurface
+                            fontWeight = if (isItemSpinning) FontWeight.Bold else FontWeight.SemiBold,
+                            color = when {
+                                isItemSpinning -> TapMindCyan
+                                item.status == TaskPlanStatus.COMPLETED -> TapMindSuccessGreen
+                                item.status == TaskPlanStatus.FAILED -> TapMindErrorRose
+                                else -> MaterialTheme.colorScheme.onSurface
                             },
                             modifier = Modifier.weight(1f)
                         )
@@ -1906,6 +2071,27 @@ private fun TaskPlanChecklistCard(
                             }
                         }
                     }
+                }
+            }
+
+            if (showStartExecuteButton) {
+                Button(
+                    onClick = onStartExecuteClick,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("task_plan_card_start_execute_button"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TapMindSuccessGreen,
+                        contentColor = Color(0xFF080D1A)
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.task_start_execute_cta),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }

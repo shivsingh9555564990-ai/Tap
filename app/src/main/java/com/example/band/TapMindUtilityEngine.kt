@@ -751,6 +751,7 @@ object TapMindUtilityEngine {
         }
 
         val shortConfirmations = setOf(
+            "ha", "ha ji", "ha karo", "ha kardo", "ha chala do", "ha shuru karo",
             "haan", "han", "hanji", "haan ji", "haan karo", "haan kardo", "haan chala do", "haan shuru karo",
             "yes", "yep", "yeah", "ok", "okay", "ok karo", "ok start", "go ahead", "proceed",
             "start", "start karo", "shuru karo", "chalo", "chala do", "chalao", "kar do", "kardo",

@@ -657,9 +657,21 @@ class ExampleRobolectricTest {
         assertTrue(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("execute mode se ka4wao", false))
         assertTrue(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("amazon wala kaam execute mode se krwao", false))
         assertTrue(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("execute mode chalao", true))
+        assertTrue(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("ha", true))
+        assertTrue(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("ha ji", true))
+        assertFalse(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("ha", false))
 
         assertFalse(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("execute mode mat chalao", true))
         assertFalse(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("plan me aur add karo", true))
         assertFalse(com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute("execute mode kya hai", true))
+
+        assertTrue(
+            com.example.ai.GeminiTaskLiveWebSocketEngine.PLAN_MODE_BASE_URL_TOOL_BRIDGE_PROMPT
+                .contains("STRICT PLAN CARD RULE")
+        )
+        assertTrue(
+            com.example.ai.GeminiTaskLiveWebSocketEngine.PLAN_MODE_LIGHTWEIGHT_SYSTEM_PROMPT
+                .contains("NEVER type numbered/bulleted plan steps")
+        )
     }
 }
