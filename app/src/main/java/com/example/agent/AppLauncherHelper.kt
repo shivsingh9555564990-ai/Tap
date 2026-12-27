@@ -699,7 +699,16 @@ object AppLauncherHelper {
             }
         }
 
-        // 2. Search REAL installed launcher activities by EXACT label or package match BEFORE checking any alias map!
+        // 2. Check exact canonical alias map (instant O(1) package launch before full launcher scan)
+        val mappedPkg = resolveExpectedPackage(rawQuery)
+        if (mappedPkg != null && mappedPkg != context.packageName && mappedPkg != explicitPkg) {
+            if (launchPackageDirectOrByComponent(context, mappedPkg)) {
+                Log.i(TAG, "Launched canonical package '$mappedPkg' directly for query '$rawQuery'")
+                return true
+            }
+        }
+
+        // 3. Search REAL installed launcher activities by EXACT label or package match
         val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
             addCategory(Intent.CATEGORY_LAUNCHER)
         }
@@ -718,15 +727,6 @@ object AppLauncherHelper {
             val activityName = exactInstalledMatch.activityInfo.name
             if (launchPackageDirectOrByComponent(context, pkg, activityName)) {
                 Log.i(TAG, "Launched exact installed app '$pkg/$activityName' for query '$rawQuery'")
-                return true
-            }
-        }
-
-        // 3. Check exact canonical alias map (e.g., Hindi/Hinglish aliases or standard Google packages)
-        val mappedPkg = resolveExpectedPackage(rawQuery)
-        if (mappedPkg != null && mappedPkg != context.packageName) {
-            if (launchPackageDirectOrByComponent(context, mappedPkg)) {
-                Log.i(TAG, "Launched alias package '$mappedPkg' for query '$rawQuery'")
                 return true
             }
         }

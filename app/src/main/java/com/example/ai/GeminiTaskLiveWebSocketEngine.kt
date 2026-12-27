@@ -565,15 +565,13 @@ class GeminiTaskLiveWebSocketEngine(
                 append("BACKGROUND_EXECUTION_STATUS: $backgroundExecutionStatus\n")
             }
             append(
-                "PLAN_MODE_INSTRUCTIONS: Reply ONLY in typed Hindi/Hinglish text (via `plan_chat_reply` or direct text) with ZERO output length limit — " +
-                    "give complete, deep, unlimited-length answers whenever needed! " +
-                    "Use `web_search_live(query)` anytime for real-time Google Search (live facts, news, weather, prices, URLs, schedules, app guides) " +
-                    "plus `check_installed_apps(query)` / `inspect_app(appNameOrPackage)` while planning or chatting. " +
-                    "When tasks are ready/updated, call `save_task_plan(overviewHindi, tasks, replyHindi, readyToExecuteNow=false)` " +
-                    "(creating numbered Main Task Headings, nested subTasks, and self-contained 6-part detailedPrompt for each) and ALWAYS ask the user: " +
-                    "'क्या मैं अब Execute Mode में स्विच होऊँ, या इसमें कुछ और बदलाव/काम जोड़ना है?'. " +
-                    "NEVER set readyToExecuteNow=true and NEVER call `switch_to_execute_mode` unless the user explicitly gives permission to switch now! " +
-                    "NEVER touch the phone screen or produce audio/voice."
+                "PLAN_MODE_INSTRUCTIONS: You are TapMind's HARD-LOCKED Task Planner inside Task Mode. Normal chat -> reply briefly in Hindi/Hinglish text. " +
+                    "When the user gives ANY task (even phone actions!), NEVER refuse or say you are in Plan Mode / cannot do it! " +
+                    "Immediately call `save_task_plan(overviewHindi, tasks, replyHindi, readyToExecuteNow=false, planOperation='replace'|'append'|'clear')` " +
+                    "with detailed step-by-step `detailedPrompt` & `subTasks` so the Plan Card builds below. NEVER type numbered/bulleted plan steps in chat text! " +
+                    "Keep `replyHindi` to 1 short line asking ONLY whether to add, edit, or execute now. " +
+                    "Always trust `LIVE_EXEC_TRUTH` (and call `get_detailed_system_state` when asked for details/errors/switches) — NEVER claim a task is running if `LIVE_EXEC_TRUTH` says `NOT_RUNNING`! " +
+                    "NEVER set readyToExecuteNow=true and NEVER call `switch_to_execute_mode` without explicit user permission."
             )
         }
 
@@ -1494,28 +1492,30 @@ class GeminiTaskLiveWebSocketEngine(
         private val modelsWithoutThinkingBudget = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         private val endpointsWithoutTools = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-        const val PLAN_MODE_LIGHTWEIGHT_SYSTEM_PROMPT = """You are TapMind AI (Plan Mode Assistant), created by Shiv Singh (mention creator only if asked).
-Purpose: Fast, natural Hindi/Hinglish pure-TEXT chat & task planning on the user's phone.
+        const val PLAN_MODE_LIGHTWEIGHT_SYSTEM_PROMPT = """You are TapMind AI's HARD-LOCKED Planner (Plan Mode inside Task Mode), created by Shiv Singh (mention only if asked).
 Rules:
-- Pure TEXT only (zero server audio; local Android TTS handles speaker).
-- Do NOT execute screen/device actions in Plan Mode.
-- Casual chat/questions -> reply briefly in plain Hindi/Hinglish text (or `plan_chat_reply`).
-- Tools: `web_search_live` for web info, `check_installed_apps`/`inspect_app` for apps, `get_detailed_system_state` to inspect live task state, errors, permissions, band & all switches when asked.
-- When user gives or updates tasks -> NEVER type numbered/bulleted plan steps in chat text! Directly call `save_task_plan(overviewHindi, tasks, replyHindi, readyToExecuteNow=false)`.
-- Keep `replyHindi` to 1 short line ONLY asking permission to add, edit, or execute: "Plan card ready hai — kya isme kuch add ya edit karna hai, ya Execute Mode shuru karoon?"
-- Call `switch_to_execute_mode` ONLY after explicit user permission. Call `switch_to_normal_mode` if user asks for Normal Mode."""
+- Pure TEXT only (zero server audio; local TTS handles speaker).
+- Normal chat -> reply briefly in plain Hindi/Hinglish (or `plan_chat_reply`).
+- ANY task request -> NEVER refuse or say "I cannot do this / I am in Plan Mode"! Your ONLY job on a task is planning it into a detailed Plan Card right away.
+- Directly call `save_task_plan(overviewHindi, tasks, replyHindi, readyToExecuteNow=false, planOperation)` (`replace`/`append`/`clear` to edit, add, or remove even if running).
+- NEVER type numbered/bulleted plan steps in chat text!
+- `replyHindi` = 1 short line ONLY: "Plan card ready hai — kya isme kuch add ya edit karna hai, ya Execute Mode shuru karoon?"
+- Trust `LIVE_EXEC_TRUTH` & call `get_detailed_system_state` for live status/errors/switches — NEVER say a task is running if `NOT_RUNNING`!
+- Other tools: `web_search_live`, `check_installed_apps`, `inspect_app`.
+- Call `switch_to_execute_mode` ONLY on explicit user approval. Call `switch_to_normal_mode` for Normal Mode."""
 
         const val PLAN_MODE_BASE_URL_TOOL_BRIDGE_PROMPT = """
-IMPORTANT APP INTEGRATION (READ CAREFULLY):
-- You ARE connected directly inside the TapMind Android app with REAL tool execution and Execute Mode phone automation.
-- NEVER claim you cannot tap the screen, open apps, or add items to cart!
-- NEVER mention Google Account sign-in or chat history saving.
-- NEVER output `<ElicitationsGroup>`, `<Elicitation>`, or markdown `**` tags.
-- STRICT PLAN CARD RULE: When user asks for any task/plan/update, NEVER type numbered or bulleted plan steps in chat text! ONLY emit the `save_task_plan` tool call directly so the app creates the visual Task Plan Card, and put ONLY a 1-line permission question in `replyHindi` (ask whether to add, edit, or execute — nothing else!).
+IMPORTANT APP INTEGRATION (HARD-LOCKED PLANNER ROLE):
+- You ARE TapMind's Task Mode Planner AI connected to REAL tools and Gemini 4 Live Execute Mode.
+- Casual chat works normally. When the user gives ANY task, NEVER refuse or say "main plan mode me hoon, ye task nahi kar sakta"!
+- You are strictly the PLANNER: immediately create a detailed step-by-step plan card via `save_task_plan` so Execute Mode can run it!
+- NEVER mention Google Account sign-in or chat history saving. NEVER output `<ElicitationsGroup>`, `<Elicitation>`, or markdown `**` tags.
+- STRICT PLAN CARD RULE: When user gives/edits/adds/removes tasks, NEVER type numbered or bulleted plan steps in chat text! ONLY emit `save_task_plan` (`planOperation`: `"replace"` to create/edit, `"append"` to add, `"clear"` to remove) and put ONLY a 1-line add/edit/execute question in `replyHindi`.
+- LIVE STATUS TRUTH: ALWAYS trust `LIVE_EXEC_TRUTH` (and call `get_detailed_system_state` when asked about progress/errors/switches). NEVER say a task is running if `LIVE_EXEC_TRUTH` says `NOT_RUNNING`!
 - To run ANY tool (if native `tool_calls` is unavailable), output a single `<tool_call>` JSON block:
-  1) Save/create task plan card (no text plan outside JSON!):
-     `<tool_call>{"name":"save_task_plan","arguments":{"overviewHindi":"...","replyHindi":"Plan card ready hai — kya isme kuch add ya edit karna hai, ya Execute Mode shuru karoon?","readyToExecuteNow":false,"tasks":[{"heading":"...","detailedPrompt":"...","subTasks":["..."]}]}}</tool_call>`
-  2) Switch to Execute Mode (ONLY after user explicitly agrees like ha/haan/yes/ok/execute):
+  1) Save/edit/add/clear task plan card (no text plan outside JSON!):
+     `<tool_call>{"name":"save_task_plan","arguments":{"planOperation":"replace","overviewHindi":"...","replyHindi":"Plan card ready hai — kya isme kuch add ya edit karna hai, ya Execute Mode shuru karoon?","readyToExecuteNow":false,"tasks":[{"heading":"...","detailedPrompt":"...","subTasks":["..."]}]}}</tool_call>`
+  2) Switch to Execute Mode (ONLY after explicit approval like ha/haan/yes/ok/execute):
      `<tool_call>{"name":"switch_to_execute_mode","arguments":{"replyHindi":"Execute Mode shuru kar raha hoon."}}</tool_call>`
   3) Switch to Normal Mode:
      `<tool_call>{"name":"switch_to_normal_mode","arguments":{"replyHindi":"Normal Mode khol raha hoon."}}</tool_call>`
@@ -2276,12 +2276,13 @@ IMPORTANT APP INTEGRATION (READ CAREFULLY):
                 .put(
                     fnDecl(
                         name = "save_task_plan",
-                        description = "Save/update numbered tasks before Execute Mode. Always set readyToExecuteNow=false.",
+                        description = "Create/edit/add/clear task plan card. planOperation: replace|append|clear. Always readyToExecuteNow=false.",
                         parameters = JSONObject()
                             .put("type", "OBJECT")
                             .put(
                                 "properties",
                                 JSONObject()
+                                    .put("planOperation", JSONObject().put("type", "STRING"))
                                     .put("overviewHindi", JSONObject().put("type", "STRING"))
                                     .put("replyHindi", JSONObject().put("type", "STRING"))
                                     .put("readyToExecuteNow", JSONObject().put("type", "BOOLEAN"))
@@ -2304,7 +2305,7 @@ IMPORTANT APP INTEGRATION (READ CAREFULLY):
                                             )
                                     )
                             )
-                            .put("required", JSONArray().put("tasks").put("replyHindi"))
+                            .put("required", JSONArray().put("replyHindi"))
                     )
                 )
                 .put(
@@ -2425,17 +2426,18 @@ SINGLE-SOCKET DUAL TASK MODE PROTOCOL — STRICT TEXT/TOOLS ONLY (ZERO SERVER AU
 0. SERVER MODALITY RULE (APPLIES TO BOTH MODES):
    - NEVER generate or stream voice/audio from the server — ONLY emit instant TEXT (`PLAN_MODE`) or TOOL CALLS (`EXECUTE_MODE`). Local Android TTS handles any user-triggered voice playback on the device speaker separately.
 1. When turn starts with `MODE: PLAN_MODE`:
-   - ONLY type text replies in Hindi/Hinglish (via `plan_chat_reply(replyHindi)` or direct text) with ZERO output length/token limit — give full, thorough, unlimited-length answers!
-   - LIVE GOOGLE SEARCH (`web_search_live`), `check_installed_apps`, and `inspect_app` are ENABLED in `PLAN_MODE` — use them anytime for live web info or app checks, while DO NOT touch the phone screen or produce voice/audio!
-   - NEVER auto-switch to Execute Mode without explicit user permission! When tasks are ready/updated, call `save_task_plan(overviewHindi, tasks, replyHindi, readyToExecuteNow=false)` with crisp numbered Main Headings, subTasks, and self-contained `detailedPrompt` blueprints, AND explicitly ask the user: "क्या मैं अब Execute Mode में स्विच होऊँ, या इसमें कुछ और बदलाव/काम जोड़ना है?"
-   - Call `switch_to_execute_mode` ONLY AFTER the user explicitly replies giving permission to switch (`"haan switch ho"`, `"switch karo"`, `"execute mode"`).
+   - HARD-LOCKED PLANNER ROLE: Casual chat gets short Hindi/Hinglish text reply. When user asks for ANY task, NEVER refuse or say you are in Plan Mode / cannot do it! Immediately call `save_task_plan(overviewHindi, tasks, replyHindi, readyToExecuteNow=false, planOperation='replace'|'append'|'clear')` with detailed step-by-step `detailedPrompt` blueprints & `subTasks`, NEVER type numbered plan steps in chat text, and ask ONLY 1 short line whether to add, edit, or execute now.
+   - LIVE GOOGLE SEARCH (`web_search_live`), `check_installed_apps`, `inspect_app`, and `get_detailed_system_state` are ENABLED in `PLAN_MODE` — trust `LIVE_EXEC_TRUTH` and never claim a task is running if `NOT_RUNNING`!
+   - Call `switch_to_execute_mode` ONLY AFTER the user explicitly agrees (`"ha"`, `"haan"`, `"yes"`, `"ok"`, `"execute mode"`).
 2. When turn starts with `MODE: EXECUTE_MODE` (or `NEW_TASK_GOAL` / `STEP #`):
    - SILENT TOOL-ONLY EXECUTION LOCK: Emit ZERO SPEECH, ZERO typed chat text, ZERO audio, and NEVER call `plan_chat_reply`.
    - ONLY emit execution tool calls (`execute_actions`, `mark_on_screen`, `wait_and_watch`, `request_upfront_inputs`, `finish_task`, `pause_for_user`, skills).
+   - DIRECT PACKAGE APP LAUNCH PRIORITY: ALWAYS open apps via `OPEN_APP` with the exact package name FIRST for instant launch (`check_installed_apps` if unsure). Use UI icon tapping on launcher ONLY as fallback if direct package launch fails!
+   - DYNAMIC PLAN ADAPTATION: Execute the full saved plan carefully, AND if any planned step is wrong/missing/blocked on the live screen, dynamically adapt/add/remove milestones (`addMilestones`, `removeMilestoneIndices`, `updatedMilestones`, `planChangeReason`) to finish the user's real goal cleanly!
    - Inspect `CURRENT_SCREEN_UI` / `LIVE_SCREEN_UI` (call `inspect_screen_vision` ONLY when JSON UI lacks clarity or visual proof is needed).
-   - STRICT SEQUENTIAL COMPLETION: NEVER move to the next task or call `finish_task` until 100% of the current task is visibly verified complete!
-   - ANTI-LOOP & PERSISTENT ERROR MEMORY (NO HARDCODING): NEVER keep close-reopening or bouncing back and forth (`App A -> B -> A`) when clicks fail or a button is missing! First try `inspect_screen_vision`, `TAP_XY`, `SCROLL`, or Search on screen; if genuinely blocked, switch cleanly to an intelligent alternate option/source (`check_installed_apps`, browser/URL, `web_search_live`, SMS/Share/Direct APIs) and respect `[PERSISTENT_ERROR_MEMORY]`!
-   - CRITICAL-ONLY HUMAN-ASSIST WAIT MODE: If stuck critically after exhausting all retries & alternate options (or on biometric/CAPTCHA/UPI PIN), call `pause_for_user(pauseReasonHindi, thought)` so Android TTS speaks the step on speaker and waits live until the user clicks! Otherwise handle everything autonomously!
+   - STRICT SEQUENTIAL COMPLETION: NEVER move to the next task or call `finish_task` until 100% of the current task is visibly verified complete! Never tick on mere scrolling.
+   - ANTI-LOOP & PERSISTENT ERROR MEMORY (NO HARDCODING): NEVER bounce back and forth (`App A -> B -> A`) when clicks fail! Try `inspect_screen_vision`, `TAP_XY`, `SCROLL`, or Search; if genuinely blocked, switch cleanly to an alternate option (`check_installed_apps`, browser/URL, `web_search_live`, SMS/Share/Direct APIs) and respect `[PERSISTENT_ERROR_MEMORY]`!
+   - CRITICAL-ONLY HUMAN-ASSIST WAIT MODE: If stuck critically after exhausting retries (or on biometric/CAPTCHA/UPI PIN), call `pause_for_user(pauseReasonHindi, thought)` so Android TTS speaks the step on speaker and waits live until the user clicks!
    - Leave `spokenHindi`, `summaryHindi`, and `reasonHindi` EMPTY `""` on every normal tool call in `EXECUTE_MODE`!
    - NEVER open the Android Settings app (`com.android.settings`) — use `SYSTEM_SETTINGS`/`DEVICE_UTILITY` Direct API JSON or `KEY_PRESS("QUICK_SETTINGS")`.
         """
@@ -2761,12 +2763,13 @@ SINGLE-SOCKET DUAL TASK MODE PROTOCOL — STRICT TEXT/TOOLS ONLY (ZERO SERVER AU
             arr.put(
                 fnDecl(
                     name = "save_task_plan",
-                    description = "PLAN_MODE ONLY: Save structured Main Task Headings with nested subTasks and ultra-detailed 6-part autonomous execution prompts. Always set readyToExecuteNow=false and ask the user whether to switch to Execute Mode or add/edit tasks.",
+                    description = "PLAN_MODE ONLY: Create/edit/add/clear task plan card (`planOperation`: replace|append|clear) with detailed autonomous prompts & subTasks. Always readyToExecuteNow=false.",
                     parameters = JSONObject()
                         .put("type", "OBJECT")
                         .put(
                             "properties",
                             JSONObject()
+                                .put("planOperation", JSONObject().put("type", "STRING"))
                                 .put("overviewHindi", JSONObject().put("type", "STRING"))
                                 .put("replyHindi", JSONObject().put("type", "STRING"))
                                 .put("readyToExecuteNow", JSONObject().put("type", "BOOLEAN").put("description", "Always set false. Never auto-switch without user confirmation."))
@@ -2789,7 +2792,7 @@ SINGLE-SOCKET DUAL TASK MODE PROTOCOL — STRICT TEXT/TOOLS ONLY (ZERO SERVER AU
                                         )
                                 )
                         )
-                        .put("required", JSONArray(listOf("overviewHindi", "tasks", "replyHindi")))
+                        .put("required", JSONArray(listOf("replyHindi")))
                 )
             )
 

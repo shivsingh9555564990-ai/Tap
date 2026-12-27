@@ -234,7 +234,11 @@ class GeminiMaleVoiceTtsEngine private constructor(
         speakMessage(messageId, rawText)
     }
 
-    fun speakMessage(messageId: Long, rawText: String) {
+    fun speakMessage(
+        messageId: Long,
+        rawText: String,
+        allowPhoneSpeakerFallback: Boolean = false
+    ) {
         val cleaned = cleanTextForNaturalSpeech(rawText)
         if (cleaned.isBlank()) return
 
@@ -243,7 +247,7 @@ class GeminiMaleVoiceTtsEngine private constructor(
 
         val bandSnapshot = bandManager.refreshState()
         val preferredBtDevice = bandManager.findAuthorizedBluetoothOutputDevice()
-        if (bandSnapshot.hardwareLockEnabled && preferredBtDevice == null) {
+        if (!allowPhoneSpeakerFallback && bandSnapshot.hardwareLockEnabled && preferredBtDevice == null) {
             _state.value = MaleVoicePlaybackState(
                 activeMessageId = messageId,
                 isLoading = false,
@@ -307,7 +311,8 @@ class GeminiMaleVoiceTtsEngine private constructor(
                             engine = engine,
                             messageId = messageId,
                             chunkText = chunk,
-                            myEpoch = myEpoch
+                            myEpoch = myEpoch,
+                            allowDefaultFallbackVoice = allowPhoneSpeakerFallback
                         )
                     }
 

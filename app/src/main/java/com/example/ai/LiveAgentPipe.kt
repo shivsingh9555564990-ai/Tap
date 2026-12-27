@@ -37,7 +37,8 @@ data class LiveTurnDecision(
     val switchToExecuteModeRequested: Boolean = false,
     val switchToNormalModeRequested: Boolean = false,
     val switchToPlanModeRequested: Boolean = false,
-    val readyToExecuteNow: Boolean = false
+    val readyToExecuteNow: Boolean = false,
+    val planOperation: String = "replace"
 )
 
 /**
@@ -346,23 +347,35 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
             }
 
             "save_task_plan" -> {
-                val overview = args.strArg("overviewHindi").ifBlank { "Task Plan Ready" }
+                val rawOp = args.strArg("planOperation").trim().lowercase()
+                val planOp = when (rawOp) {
+                    "append", "add" -> "append"
+                    "clear", "remove", "delete" -> "clear"
+                    else -> "replace"
+                }
+                val overview = args.strArg("overviewHindi").ifBlank {
+                    if (planOp == "clear") "" else "Task Plan Ready"
+                }
                 val rawReply = args.strArg("replyHindi").ifBlank {
-                    "मैंने आपके सारे टास्क और सब-टास्क का प्लान तैयार कर लिया है।"
+                    if (planOp == "clear") {
+                        "प्लान हटा दिया गया है। कोई नया टास्क जोड़ना हो तो बताइए!"
+                    } else {
+                        "Plan card ready hai — kya isme kuch add ya edit karna hai, ya Execute Mode shuru karoon?"
+                    }
                 }
                 val asksConfirmationAlready = rawReply.contains("स्विच", ignoreCase = true) ||
                     rawReply.contains("switch", ignoreCase = true) ||
                     rawReply.contains("execute", ignoreCase = true) ||
                     rawReply.contains("एग्जीक्यूट", ignoreCase = true) ||
                     rawReply.contains("?", ignoreCase = true)
-                val reply = if (asksConfirmationAlready) {
+                val reply = if (planOp == "clear" || asksConfirmationAlready) {
                     rawReply
                 } else {
                     "$rawReply\n\nक्या मैं अब Execute Mode में स्विच होऊँ, या इसमें कुछ और बदलाव/काम जोड़ना है?"
                 }
                 val rawTasks = args["tasks"] as? JsonArray
                 val parsedItems = mutableListOf<TaskPlanHeadingItem>()
-                if (rawTasks != null) {
+                if (planOp != "clear" && rawTasks != null) {
                     for (idx in 0 until rawTasks.size) {
                         val obj = rawTasks[idx] as? JsonObject ?: continue
                         val heading = obj.strArg("heading").ifBlank { "Task ${idx + 1}" }
@@ -384,7 +397,7 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
                 // STRICT PERMISSION LOCK: Saving a plan NEVER auto-switches to Execute Mode without explicit user permission.
                 LiveTurnDecision(
                     decision = AgentActionDecision(
-                        thought = "Saved structured task plan (${parsedItems.size} main task headings); awaiting explicit user confirmation to switch",
+                        thought = "Plan op=$planOp (${parsedItems.size} main task headings); awaiting explicit user confirmation to switch",
                         action = AgentActionType.WAIT,
                         spokenHindi = "",
                         modelUsed = modelTag
@@ -392,12 +405,13 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
                     roundTripMs = roundTripMs,
                     isConversationalChatOnly = true,
                     chatReplyHindi = reply,
-                    isPlanSaved = parsedItems.isNotEmpty(),
+                    isPlanSaved = planOp == "clear" || parsedItems.isNotEmpty(),
                     planOverviewHindi = overview,
                     plannedTasks = parsedItems,
                     readyToExecuteNow = false,
                     switchToExecuteModeRequested = false,
-                    modelUsed = modelTag
+                    modelUsed = modelTag,
+                    planOperation = planOp
                 )
             }
 

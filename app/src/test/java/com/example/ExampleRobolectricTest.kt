@@ -736,4 +736,43 @@ class ExampleRobolectricTest {
         assertEquals("", validOutcome.blockedReason)
         assertEquals(setOf(0), completed)
     }
+
+    @Test
+    fun `save_task_plan supports append and clear planOperation with hard-locked planner prompt`() {
+        val appendArgs = kotlinx.serialization.json.Json.parseToJsonElement(
+            """{"planOperation":"append","overviewHindi":"Extra task","replyHindi":"Add ho gaya — aur kuch add ya edit karna hai ya Execute shuru karoon?","readyToExecuteNow":false,"tasks":[{"heading":"Check Cart","detailedPrompt":"Open cart and verify items","subTasks":["Open cart"]}]}"""
+        ) as kotlinx.serialization.json.JsonObject
+        val appendTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "save_task_plan",
+            args = appendArgs,
+            roundTripMs = 50L,
+            stepNumber = 0,
+            modelTag = "Test",
+            batchPrefix = "Test"
+        )
+        assertTrue(appendTurn.isPlanSaved)
+        assertEquals("append", appendTurn.planOperation)
+        assertEquals(1, appendTurn.plannedTasks.size)
+        assertFalse(appendTurn.switchToExecuteModeRequested)
+
+        val clearArgs = kotlinx.serialization.json.Json.parseToJsonElement(
+            """{"planOperation":"clear","replyHindi":"Plan hata diya hai."}"""
+        ) as kotlinx.serialization.json.JsonObject
+        val clearTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "save_task_plan",
+            args = clearArgs,
+            roundTripMs = 40L,
+            stepNumber = 0,
+            modelTag = "Test",
+            batchPrefix = "Test"
+        )
+        assertTrue(clearTurn.isPlanSaved)
+        assertEquals("clear", clearTurn.planOperation)
+        assertTrue(clearTurn.plannedTasks.isEmpty())
+
+        val light = com.example.ai.GeminiTaskLiveWebSocketEngine.PLAN_MODE_LIGHTWEIGHT_SYSTEM_PROMPT
+        assertTrue(light.length < 1200)
+        assertTrue(light.contains("HARD-LOCKED Planner"))
+        assertTrue(light.contains("LIVE_EXEC_TRUTH"))
+    }
 }

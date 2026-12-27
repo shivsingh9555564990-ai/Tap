@@ -194,7 +194,8 @@ data class AgentLiveState(
     val taskPlanItems: List<TaskPlanHeadingItem> = emptyList(),
     val activePlanItemIndex: Int = -1,
     val queuedPlanBatchesCount: Int = 0,
-    val isTaskModeTestingBypassEnabled: Boolean = false
+    val isTaskModeTestingBypassEnabled: Boolean = false,
+    val lastTaskError: String = ""
 ) {
     val isActiveOrPaused: Boolean
         get() = status == AgentRunStatus.PLANNING ||
@@ -640,12 +641,37 @@ object AgentRuntimeState {
         _state.value = _state.value.copy(taskPlanItems = updated)
     }
 
+    fun appendTaskPlanItems(overviewIfBlank: String, extraItems: List<TaskPlanHeadingItem>): List<TaskPlanHeadingItem> {
+        if (extraItems.isEmpty()) return _state.value.taskPlanItems
+        val existing = _state.value.taskPlanItems
+        val combined = (existing + extraItems).mapIndexed { idx, item ->
+            item.copy(id = idx + 1)
+        }
+        val nextOverview = _state.value.taskPlanOverview.ifBlank { overviewIfBlank.trim() }
+        val nextActive = if (_state.value.activePlanItemIndex in combined.indices) {
+            _state.value.activePlanItemIndex
+        } else {
+            combined.indexOfFirst { it.status == TaskPlanStatus.RUNNING || it.status == TaskPlanStatus.PENDING }
+                .takeIf { it >= 0 } ?: 0
+        }
+        _state.value = _state.value.copy(
+            taskPlanOverview = nextOverview,
+            taskPlanItems = combined,
+            activePlanItemIndex = nextActive
+        )
+        return combined
+    }
+
     fun clearTaskPlanItems() {
         _state.value = _state.value.copy(
             taskPlanOverview = "",
             taskPlanItems = emptyList(),
             activePlanItemIndex = -1
         )
+    }
+
+    fun setLastTaskError(errorText: String) {
+        _state.value = _state.value.copy(lastTaskError = errorText.trim().take(280))
     }
 
     fun setQueuedPlanBatchesCount(count: Int) {
