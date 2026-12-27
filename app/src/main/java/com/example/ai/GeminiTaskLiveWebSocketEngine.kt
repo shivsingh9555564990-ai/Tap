@@ -1505,27 +1505,19 @@ Rules:
 - Call `switch_to_execute_mode` ONLY on explicit user approval. Call `switch_to_normal_mode` for Normal Mode."""
 
         const val PLAN_MODE_BASE_URL_TOOL_BRIDGE_PROMPT = """
-IMPORTANT APP INTEGRATION (HARD-LOCKED PLANNER ROLE):
-- You ARE TapMind's Task Mode Planner AI connected to REAL tools and Gemini 4 Live Execute Mode.
-- Casual chat works normally. When the user gives ANY task, NEVER refuse or say "main plan mode me hoon, ye task nahi kar sakta"!
-- You are strictly the PLANNER: immediately create a detailed step-by-step plan card via `save_task_plan` so Execute Mode can run it!
-- NEVER mention Google Account sign-in or chat history saving. NEVER output `<ElicitationsGroup>`, `<Elicitation>`, or markdown `**` tags.
-- STRICT PLAN CARD RULE: When user gives/edits/adds/removes tasks, NEVER type numbered or bulleted plan steps in chat text! ONLY emit `save_task_plan` (`planOperation`: `"replace"` to create/edit, `"append"` to add, `"clear"` to remove) and put ONLY a 1-line add/edit/execute question in `replyHindi`.
-- LIVE STATUS TRUTH: ALWAYS trust `LIVE_EXEC_TRUTH` (and call `get_detailed_system_state` when asked about progress/errors/switches). NEVER say a task is running if `LIVE_EXEC_TRUTH` says `NOT_RUNNING`!
-- To run ANY tool (if native `tool_calls` is unavailable), output a single `<tool_call>` JSON block:
-  1) Save/edit/add/clear task plan card (no text plan outside JSON!):
-     `<tool_call>{"name":"save_task_plan","arguments":{"planOperation":"replace","overviewHindi":"...","replyHindi":"Plan card ready hai — kya isme kuch add ya edit karna hai, ya Execute Mode shuru karoon?","readyToExecuteNow":false,"tasks":[{"heading":"...","detailedPrompt":"...","subTasks":["..."]}]}}</tool_call>`
-  2) Switch to Execute Mode (ONLY after explicit approval like ha/haan/yes/ok/execute):
-     `<tool_call>{"name":"switch_to_execute_mode","arguments":{"replyHindi":"Execute Mode shuru kar raha hoon."}}</tool_call>`
-  3) Switch to Normal Mode:
-     `<tool_call>{"name":"switch_to_normal_mode","arguments":{"replyHindi":"Normal Mode khol raha hoon."}}</tool_call>`
-  4) Live web search:
-     `<tool_call>{"name":"web_search_live","arguments":{"query":"..."}}</tool_call>`
-  5) Check/inspect installed apps:
-     `<tool_call>{"name":"check_installed_apps","arguments":{"query":"..."}}</tool_call>`
-     `<tool_call>{"name":"inspect_app","arguments":{"appNameOrPackage":"..."}}</tool_call>`
-  6) Inspect live task state, all errors, permissions, band & switches:
-     `<tool_call>{"name":"get_detailed_system_state","arguments":{}}</tool_call>"""
+IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
+- You are TapMind's Task Mode Planner AI. You do NOT need to tap the phone yourself — the TapMind app reads your plain-text reply and executes everything via Gemini 4 Live Execute Mode!
+- NEVER say "I cannot edit contacts/settings/apps" or "external plan tools aren't available"! Just write the detailed steps as normal text and put ONE marker tag on the very last line!
+- STRICT PLAN CARD RULE (BASE URL OVERRIDE — if native `tool_calls` are unsupported, follow this over the prompt above!):
+  * Normal casual chat / Q&A -> reply naturally in Hindi/Hinglish with NO marker tag at the bottom.
+  * When the user gives a NEW task or EDITS the plan -> write clear, detailed numbered steps (`1. Heading`, indented `- detailed sub-steps`) and put ONLY `[[SAVE_PLAN_CARD]]` on the very last line. TapMind automatically strips the raw steps from chat, creates the visual Plan Card, and asks the user to add/edit/execute!
+  * When the user wants to ADD extra step(s) to the existing plan -> write the new numbered step(s) and put `[[APPEND_PLAN_CARD]]` on the last line.
+  * When the user wants to DELETE/CLEAR the plan -> write 1 short confirmation line and put `[[CLEAR_PLAN_CARD]]` on the last line.
+  * When the user explicitly approves running Execute Mode (`ha`/`haan`/`yes`/`ok`/`execute`/`shuru karo`) -> write 1 short line and put `[[EXECUTE_NOW]]` on the last line.
+  * When the user asks to switch to Normal Mode -> write 1 short line and put `[[NORMAL_MODE]]` on the last line.
+- LIVE STATUS TRUTH: Trust `LIVE_EXEC_TRUTH` and never claim a task is running when it says `NOT_RUNNING`!
+- NEVER output `<ElicitationsGroup>` or `<Elicitation>` tags. NEVER mention Google sign-in or chat history saving.
+- If native `tool_calls` ARE supported by your endpoint, you may also use `<tool_call>` JSON blocks for `web_search_live`, `check_installed_apps`, `inspect_app`, or `get_detailed_system_state`."""
 
         fun clearSharedPlanRestHistory() {
             synchronized(sharedPlanRestHistory) {
@@ -1755,6 +1747,28 @@ IMPORTANT APP INTEGRATION (HARD-LOCKED PLANNER ROLE):
                                 }
 
                                 val replyText = parsed.text.trim()
+                                val modelTag = "Plan Flash ($modelId • 0B audio • ${rtt}ms)"
+                                val taggedTurn = TapMindDirectAiFallback.parsePlainTextPlanCommandTag(
+                                    rawText = replyText,
+                                    roundTripMs = rtt,
+                                    modelTag = modelTag
+                                )
+                                if (taggedTurn != null) {
+                                    synchronized(sharedPlanRestHistory) {
+                                        sharedPlanRestHistory.add(
+                                            JSONObject()
+                                                .put("role", "user")
+                                                .put("parts", JSONArray().put(JSONObject().put("text", userMessage.trim())))
+                                        )
+                                        sharedPlanRestHistory.add(
+                                            JSONObject()
+                                                .put("role", "model")
+                                                .put("parts", JSONArray().put(JSONObject().put("text", taggedTurn.chatReplyHindi)))
+                                        )
+                                        while (sharedPlanRestHistory.size > 12) sharedPlanRestHistory.removeAt(0)
+                                    }
+                                    return@withContext taggedTurn
+                                }
                                 if (replyText.isNotBlank()) {
                                     synchronized(sharedPlanRestHistory) {
                                         sharedPlanRestHistory.add(
@@ -1769,7 +1783,6 @@ IMPORTANT APP INTEGRATION (HARD-LOCKED PLANNER ROLE):
                                         )
                                         while (sharedPlanRestHistory.size > 12) sharedPlanRestHistory.removeAt(0)
                                     }
-                                    val modelTag = "Plan Flash ($modelId • 0B audio • ${rtt}ms)"
                                     return@withContext LiveTurnDecision(
                                         decision = AgentActionDecision(
                                             thought = "Plan Mode Flash pure-TEXT reply",
@@ -2152,6 +2165,28 @@ IMPORTANT APP INTEGRATION (HARD-LOCKED PLANNER ROLE):
                                         while (sharedPlanRestHistory.size > 12) sharedPlanRestHistory.removeAt(0)
                                     }
                                     return@withContext finalizedTurn
+                                }
+
+                                val taggedTurn = TapMindDirectAiFallback.parsePlainTextPlanCommandTag(
+                                    rawText = rawText,
+                                    roundTripMs = rtt,
+                                    modelTag = modelTag
+                                )
+                                if (taggedTurn != null) {
+                                    synchronized(sharedPlanRestHistory) {
+                                        sharedPlanRestHistory.add(
+                                            JSONObject()
+                                                .put("role", "user")
+                                                .put("parts", JSONArray().put(JSONObject().put("text", userMessage.trim())))
+                                        )
+                                        sharedPlanRestHistory.add(
+                                            JSONObject()
+                                                .put("role", "model")
+                                                .put("parts", JSONArray().put(JSONObject().put("text", taggedTurn.chatReplyHindi)))
+                                        )
+                                        while (sharedPlanRestHistory.size > 12) sharedPlanRestHistory.removeAt(0)
+                                    }
+                                    return@withContext taggedTurn
                                 }
 
                                 if (cleanText.isNotBlank()) {

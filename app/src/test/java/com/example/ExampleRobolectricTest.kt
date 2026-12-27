@@ -775,4 +775,78 @@ class ExampleRobolectricTest {
         assertTrue(light.contains("HARD-LOCKED Planner"))
         assertTrue(light.contains("LIVE_EXEC_TRUTH"))
     }
+
+    @Test
+    fun `plain-text bottom command tags convert detailed steps to Plan Card and leave untagged chat untouched`() {
+        val rawTaskReply = """
+            ### Quick Steps to Update "Shiv" to "Shiv Singh"
+            1. **Open Contacts App:**
+               - Launch Contacts (`com.google.android.contacts`)
+               - Search for Shiv
+            2. **Edit & Save Contact:**
+               - Tap Edit button
+               - Change name to Shiv Singh and tap Save
+            [[SAVE_PLAN_CARD]]
+        """.trimIndent()
+
+        val saveTurn = com.example.ai.TapMindDirectAiFallback.parsePlainTextPlanCommandTag(
+            rawText = rawTaskReply,
+            roundTripMs = 310L,
+            modelTag = "Plan URL Test"
+        )
+        org.junit.Assert.assertNotNull(saveTurn)
+        assertTrue(saveTurn!!.isPlanSaved)
+        assertEquals("replace", saveTurn.planOperation)
+        assertEquals(2, saveTurn.plannedTasks.size)
+        assertEquals("Open Contacts App", saveTurn.plannedTasks[0].heading)
+        assertEquals(2, saveTurn.plannedTasks[0].subTasks.size)
+        assertTrue(saveTurn.plannedTasks[1].detailedPrompt.contains("Shiv Singh"))
+        assertFalse(saveTurn.chatReplyHindi.contains("[[SAVE_PLAN_CARD]]"))
+        assertFalse(saveTurn.chatReplyHindi.contains("Open Contacts App"))
+        assertFalse(saveTurn.switchToExecuteModeRequested)
+
+        val appendTurn = com.example.ai.TapMindDirectAiFallback.parsePlainTextPlanCommandTag(
+            rawText = "1. Open WhatsApp\n- Check synced contact name\n[[APPEND_PLAN_CARD]]",
+            roundTripMs = 120L,
+            modelTag = "Plan URL Test"
+        )
+        org.junit.Assert.assertNotNull(appendTurn)
+        assertEquals("append", appendTurn!!.planOperation)
+        assertEquals(1, appendTurn.plannedTasks.size)
+
+        val clearTurn = com.example.ai.TapMindDirectAiFallback.parsePlainTextPlanCommandTag(
+            rawText = "Plan cleared.\n[[CLEAR_PLAN_CARD]]",
+            roundTripMs = 90L,
+            modelTag = "Plan URL Test"
+        )
+        org.junit.Assert.assertNotNull(clearTurn)
+        assertEquals("clear", clearTurn!!.planOperation)
+        assertTrue(clearTurn.plannedTasks.isEmpty())
+
+        val execTurn = com.example.ai.TapMindDirectAiFallback.parsePlainTextPlanCommandTag(
+            rawText = "Starting now.\n[[EXECUTE_NOW]]",
+            roundTripMs = 70L,
+            modelTag = "Plan URL Test"
+        )
+        org.junit.Assert.assertNotNull(execTurn)
+        assertTrue(execTurn!!.switchToExecuteModeRequested)
+        assertFalse(execTurn.chatReplyHindi.contains("[[EXECUTE_NOW]]"))
+
+        val normalTurn = com.example.ai.TapMindDirectAiFallback.parsePlainTextPlanCommandTag(
+            rawText = "Normal mode khol raha hoon.\n[[NORMAL_MODE]]",
+            roundTripMs = 60L,
+            modelTag = "Plan URL Test"
+        )
+        org.junit.Assert.assertNotNull(normalTurn)
+        assertTrue(normalTurn!!.switchToNormalModeRequested)
+
+        // Untagged normal chat or plain text MUST return null (zero forced parsing / zero hardcoding!)
+        org.junit.Assert.assertNull(
+            com.example.ai.TapMindDirectAiFallback.parsePlainTextPlanCommandTag(
+                rawText = "Namaste! Main theek hoon. 1. Chai peeyo 2. Khush raho",
+                roundTripMs = 50L,
+                modelTag = "Plan URL Test"
+            )
+        )
+    }
 }

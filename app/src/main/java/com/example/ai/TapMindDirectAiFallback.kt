@@ -54,6 +54,17 @@ object TapMindDirectAiFallback {
     private val STRAY_ELICITATION_TAG_REGEX = Regex("</?Elicitations?(?:Group)?\\b[^>]*>\\s*", RegexOption.IGNORE_CASE)
     private val TOOL_CALL_BLOCK_REGEX = Regex("<tool_call>\\s*([\\s\\S]*?)\\s*</tool_call>", RegexOption.IGNORE_CASE)
     private val FENCED_JSON_BLOCK_REGEX = Regex("```(?:json)?\\s*(\\{[\\s\\S]*?\\})\\s*```", RegexOption.IGNORE_CASE)
+    private val PLAN_COMMAND_TAG_REGEX = Regex(
+        "`?\\[\\[\\s*(SAVE_PLAN_CARD|APPEND_PLAN_CARD|CLEAR_PLAN_CARD|EXECUTE_NOW|NORMAL_MODE)\\s*\\]\\]`?",
+        RegexOption.IGNORE_CASE
+    )
+    private val MAIN_STEP_LINE_REGEX = Regex(
+        "^\\s*(?:#{1,4}\\s*)?(?:\\*\\*)?(?:(?:task|step)\\s*)?(\\d{1,2})[\\.)\\]:-]+\\s*(.+?)\\s*$",
+        RegexOption.IGNORE_CASE
+    )
+    private val SUB_BULLET_LINE_REGEX = Regex(
+        "^\\s*(?:[-*•–—]|\\d+\\.\\d+[\\.)]?)\\s+(.+?)\\s*$"
+    )
 
     internal val restHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -228,7 +239,212 @@ object TapMindDirectAiFallback {
                 if (rawName in allowedLower) cleaned = ""
             }
         }
+        cleaned = PLAN_COMMAND_TAG_REGEX.replace(cleaned, "")
         return cleaned.replace(Regex("\n{3,}"), "\n\n").trim()
+    }
+
+    private fun cleanPlanLineMarkdown(raw: String): String {
+        return raw
+            .replace(Regex("^#{1,6}\\s*"), "")
+            .replace("**", "")
+            .replace("__", "")
+            .replace("`", "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trimEnd(':', '-')
+            .trim()
+    }
+
+    private fun parsePlainTextStepsIntoPlanItems(bodyText: String): List<com.example.agent.TaskPlanHeadingItem> {
+        val lines = bodyText.lines()
+        val parsed = mutableListOf<com.example.agent.TaskPlanHeadingItem>()
+
+        var currentHeading = ""
+        val currentDetails = mutableListOf<String>()
+        val currentSubs = mutableListOf<String>()
+
+        fun flushCurrent() {
+            val h = cleanPlanLineMarkdown(currentHeading)
+            if (h.isBlank()) return
+            val detailCombined = buildString {
+                append(h)
+                val extraLines = currentDetails.map { cleanPlanLineMarkdown(it) }.filter { it.isNotBlank() }
+                if (extraLines.isNotEmpty()) {
+                    append(": ")
+                    append(extraLines.joinToString(". "))
+                } else if (currentSubs.isNotEmpty()) {
+                    append(": ")
+                    append(currentSubs.joinToString(" -> "))
+                }
+            }.trim()
+            parsed.add(
+                com.example.agent.TaskPlanHeadingItem(
+                    id = parsed.size + 1,
+                    heading = h.take(120),
+                    detailedPrompt = detailCombined.ifBlank { h },
+                    subTasks = currentSubs
+                        .map { cleanPlanLineMarkdown(it) }
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                        .map { com.example.agent.TaskSubStepItem(title = it.take(140), isCompleted = false) }
+                )
+            )
+            currentHeading = ""
+            currentDetails.clear()
+            currentSubs.clear()
+        }
+
+        for (rawLine in lines) {
+            val line = rawLine.trim()
+            if (line.isBlank()) continue
+            val mainMatch = MAIN_STEP_LINE_REGEX.matchEntire(rawLine)
+            if (mainMatch != null) {
+                flushCurrent()
+                currentHeading = mainMatch.groupValues[2]
+                continue
+            }
+            val subMatch = SUB_BULLET_LINE_REGEX.matchEntire(rawLine)
+            if (subMatch != null) {
+                val bulletText = cleanPlanLineMarkdown(subMatch.groupValues[1])
+                if (bulletText.isNotBlank()) {
+                    if (currentHeading.isBlank()) {
+                        currentHeading = bulletText
+                    } else {
+                        currentSubs.add(bulletText)
+                        currentDetails.add(bulletText)
+                    }
+                }
+                continue
+            }
+            val cleanedLine = cleanPlanLineMarkdown(line)
+            if (cleanedLine.isBlank()) continue
+            // If no numbered heading has started yet, skip short preamble headers like "### Plan:" and keep real content
+            if (currentHeading.isBlank()) {
+                val isShortHeader = line.startsWith("#") || cleanedLine.length <= 40 && rawLine.trimEnd().endsWith(":")
+                if (!isShortHeader) {
+                    currentHeading = cleanedLine
+                }
+            } else {
+                currentDetails.add(cleanedLine)
+                if (currentSubs.size < 6 && cleanedLine.length in 6..120) {
+                    currentSubs.add(cleanedLine)
+                }
+            }
+        }
+        flushCurrent()
+
+        if (parsed.isEmpty()) {
+            val fallbackText = cleanPlanLineMarkdown(bodyText)
+            if (fallbackText.isNotBlank()) {
+                val firstSentence = fallbackText.substringBefore('\n').substringBefore('.').trim()
+                parsed.add(
+                    com.example.agent.TaskPlanHeadingItem(
+                        id = 1,
+                        heading = firstSentence.ifBlank { fallbackText }.take(90),
+                        detailedPrompt = fallbackText,
+                        subTasks = emptyList()
+                    )
+                )
+            }
+        }
+        return parsed
+    }
+
+    /**
+     * Converts a Base URL / plain-text AI reply containing an explicit bottom command marker tag
+     * (`[[SAVE_PLAN_CARD]]`, `[[APPEND_PLAN_CARD]]`, `[[CLEAR_PLAN_CARD]]`, `[[EXECUTE_NOW]]`, `[[NORMAL_MODE]]`)
+     * into a structured [LiveTurnDecision] with ZERO hardcoding.
+     * Returns `null` when NO marker tag is present so normal chat messages pass through untouched.
+     */
+    internal fun parsePlainTextPlanCommandTag(
+        rawText: String,
+        roundTripMs: Long,
+        modelTag: String
+    ): LiveTurnDecision? {
+        val stripped = stripReasoningThinkTags(rawText)
+        val tagMatches = PLAN_COMMAND_TAG_REGEX.findAll(stripped).toList()
+        if (tagMatches.isEmpty()) return null
+
+        val lastTag = tagMatches.last().groupValues[1].uppercase()
+        val bodyWithoutTags = PLAN_COMMAND_TAG_REGEX.replace(stripped, "")
+            .let { TOOL_CALL_BLOCK_REGEX.replace(it, "") }
+            .replace(Regex("\n{3,}"), "\n\n")
+            .trim()
+
+        return when (lastTag) {
+            "EXECUTE_NOW" -> LiveTurnDecision(
+                decision = AgentActionDecision(
+                    thought = "Bottom command tag [[EXECUTE_NOW]] received",
+                    action = AgentActionType.WAIT,
+                    spokenHindi = "",
+                    modelUsed = modelTag
+                ),
+                roundTripMs = roundTripMs,
+                isConversationalChatOnly = true,
+                chatReplyHindi = cleanPlanLineMarkdown(bodyWithoutTags).ifBlank { "Execute Mode shuru kar raha hoon." },
+                switchToExecuteModeRequested = true,
+                modelUsed = modelTag
+            )
+            "NORMAL_MODE" -> LiveTurnDecision(
+                decision = AgentActionDecision(
+                    thought = "Bottom command tag [[NORMAL_MODE]] received",
+                    action = AgentActionType.WAIT,
+                    spokenHindi = "",
+                    modelUsed = modelTag
+                ),
+                roundTripMs = roundTripMs,
+                isConversationalChatOnly = true,
+                chatReplyHindi = cleanPlanLineMarkdown(bodyWithoutTags).ifBlank { "Normal Mode khol raha hoon." },
+                switchToNormalModeRequested = true,
+                modelUsed = modelTag
+            )
+            "CLEAR_PLAN_CARD" -> LiveTurnDecision(
+                decision = AgentActionDecision(
+                    thought = "Bottom command tag [[CLEAR_PLAN_CARD]] received",
+                    action = AgentActionType.WAIT,
+                    spokenHindi = "",
+                    modelUsed = modelTag
+                ),
+                roundTripMs = roundTripMs,
+                isConversationalChatOnly = true,
+                chatReplyHindi = cleanPlanLineMarkdown(bodyWithoutTags).ifBlank { "Plan card hata diya hai. Naya task batana ho to boliye!" },
+                isPlanSaved = true,
+                planOverviewHindi = "",
+                plannedTasks = emptyList(),
+                planOperation = "clear",
+                modelUsed = modelTag
+            )
+            "APPEND_PLAN_CARD", "SAVE_PLAN_CARD" -> {
+                val items = parsePlainTextStepsIntoPlanItems(bodyWithoutTags)
+                if (items.isEmpty()) return null
+                val isAppend = lastTag == "APPEND_PLAN_CARD"
+                val overview = items.first().heading.take(70)
+                val shortAsk = if (isAppend) {
+                    "Plan card mein ${items.size} task add ho gaye — kya aur kuch add ya edit karna hai, ya Execute Mode shuru karoon?"
+                } else {
+                    "Plan card ready hai (${items.size} steps) — kya isme kuch add ya edit karna hai, ya Execute Mode shuru karoon?"
+                }
+                LiveTurnDecision(
+                    decision = AgentActionDecision(
+                        thought = "Bottom command tag [[$lastTag]] converted ${items.size} AI steps into Plan Card",
+                        action = AgentActionType.WAIT,
+                        spokenHindi = "",
+                        modelUsed = modelTag
+                    ),
+                    roundTripMs = roundTripMs,
+                    isConversationalChatOnly = true,
+                    chatReplyHindi = shortAsk,
+                    isPlanSaved = true,
+                    planOverviewHindi = overview,
+                    plannedTasks = items,
+                    readyToExecuteNow = false,
+                    switchToExecuteModeRequested = false,
+                    planOperation = if (isAppend) "append" else "replace",
+                    modelUsed = modelTag
+                )
+            }
+            else -> null
+        }
     }
 
     private val pureJson = Json { ignoreUnknownKeys = true; isLenient = true }
