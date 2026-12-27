@@ -625,11 +625,41 @@ class TapMindBandAudioEngine(
                 if (written <= 0) break
                 cursor += written
             }
-            // Minimal tail drain only so playback releases instantaneously
-            if (cancelEpoch.get() == startEpoch && bandManager.findAuthorizedBluetoothOutputDevice() != null) {
-                Thread.sleep(35L)
+            // Wait cleanly until AudioTrack finishes playing all written frames (abort immediately on cancel/mute/disconnect).
+            val bytesPerFrame = (if (wavInfo.channels >= 2) 2 else 1) * (if (wavInfo.bitsPerSample == 8) 1 else 2)
+            val totalFramesWritten = ((endOffset - wavInfo.dataOffset) / bytesPerFrame.coerceAtLeast(1)).coerceAtLeast(0)
+            val drainStartMs = android.os.SystemClock.uptimeMillis()
+            val maxDrainMs = ((totalFramesWritten * 1000L) / wavInfo.sampleRate.coerceAtLeast(8000) + 600L)
+                .coerceIn(250L, 12_000L)
+            var abortedMidDrain = false
+            while (cancelEpoch.get() == startEpoch &&
+                !AgentRuntimeState.state.value.isVoiceMuted &&
+                bandManager.findAuthorizedBluetoothOutputDevice() != null &&
+                (android.os.SystemClock.uptimeMillis() - drainStartMs) < maxDrainMs
+            ) {
+                val playedFrames = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(totalFramesWritten.toLong())
+                if (playedFrames >= totalFramesWritten.toLong()) {
+                    break
+                }
+                Thread.sleep(30L)
             }
-            true
+            if (cancelEpoch.get() != startEpoch ||
+                AgentRuntimeState.state.value.isVoiceMuted ||
+                bandManager.findAuthorizedBluetoothOutputDevice() == null
+            ) {
+                abortedMidDrain = true
+            } else {
+                // Brief Bluetooth A2DP tail settle so last syllable is never clipped
+                Thread.sleep(160L)
+            }
+            if (!abortedMidDrain) {
+                runCatching {
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.stop()
+                    }
+                }
+            }
+            !abortedMidDrain
         } catch (e: Throwable) {
             Log.w(TAG, "Band AudioTrack playback interrupted: ${e.message}")
             false

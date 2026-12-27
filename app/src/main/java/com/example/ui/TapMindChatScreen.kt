@@ -73,6 +73,7 @@ import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -94,6 +95,7 @@ import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -428,6 +430,7 @@ fun TapMindChatScreen(
 
     val coroutineScope = rememberCoroutineScope()
 
+    var showStopTaskConfirmDialog by remember { mutableStateOf(false) }
     val isPlanThinkingNow = false
     val hasPlanCardAtBottom = !isNormalTab && (
         liveState.taskPlanItems.isNotEmpty() ||
@@ -612,7 +615,11 @@ fun TapMindChatScreen(
                             viewModel.sendUnifiedCommand(preferNormalMode = isNormalTab)
                         },
                         onStopAiClick = {
-                            viewModel.stopActiveAiAndDisconnect(isNormalTab = activeTab == TapMindNavTab.NORMAL_AI)
+                            if (activeTab == TapMindNavTab.TASK_AGENT) {
+                                showStopTaskConfirmDialog = true
+                            } else {
+                                viewModel.stopActiveAiAndDisconnect(isNormalTab = true)
+                            }
                         },
                         onMicClick = {
                             if (!permissionStatus.isMicrophoneEnabled) {
@@ -1165,6 +1172,45 @@ fun TapMindChatScreen(
                 }
             }
         }
+    }
+
+    if (showStopTaskConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showStopTaskConfirmDialog = false },
+            title = {
+                Text(
+                    text = "टास्क बंद करें?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "क्या आप श्योर हैं कि आप चल रहा टास्क पूरी तरह बंद करना चाहते हैं? बंद करने के बाद नया मैसेज भेजने पर AI पिछले 10 मैसेज की मेमोरी के साथ नए सिरे से शुरू करेगा।",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showStopTaskConfirmDialog = false
+                        viewModel.stopActiveAiAndDisconnect(isNormalTab = false)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TapMindErrorRose),
+                    modifier = Modifier.testTag("confirm_stop_task_button")
+                ) {
+                    Text("हाँ, बंद करें", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showStopTaskConfirmDialog = false },
+                    modifier = Modifier.testTag("cancel_stop_task_button")
+                ) {
+                    Text("नहीं, चलने दें")
+                }
+            }
+        )
     }
 
     if (showProviderSheet) {
@@ -2955,7 +3001,7 @@ private fun ChatMessageItem(
                         extractImageUrlsFromText(message.text)
                     }
                     val displayText = remember(message.text, extractedImages) {
-                        if (extractedImages.any { it.isMarkdownImage }) {
+                        if (extractedImages.any { it.isMarkdownImage || it.isHtmlImageTag }) {
                             stripRenderedMarkdownImages(message.text)
                         } else {
                             message.text
@@ -2963,8 +3009,11 @@ private fun ChatMessageItem(
                     }
 
                     if (displayText.isNotBlank()) {
+                        val highlighted = remember(displayText) {
+                            buildHighlightedReplyAnnotatedString(displayText)
+                        }
                         Text(
-                            text = displayText,
+                            text = highlighted,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )

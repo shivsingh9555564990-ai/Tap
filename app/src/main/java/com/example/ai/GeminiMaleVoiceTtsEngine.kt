@@ -886,13 +886,7 @@ class GeminiMaleVoiceTtsEngine private constructor(
         }
 
         internal fun cleanTextForNaturalSpeech(raw: String): String {
-            return raw
-                .replace(Regex("```[\\s\\S]*?```"), " ")
-                .replace(Regex("[*_`#~]+"), "")
-                .replace(Regex("^[\\s•\\-]+", RegexOption.MULTILINE), "")
-                .replace(Regex("[ \\t]+"), " ")
-                .replace(Regex("\\n{3,}"), "\n\n")
-                .trim()
+            return com.example.ui.sanitizeTextForCleanSpeech(raw)
         }
 
         internal fun chunkTextForSeamlessSpeech(

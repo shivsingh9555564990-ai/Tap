@@ -410,6 +410,30 @@ class ChatRepository(private val chatDao: ChatDao) {
     }
 
     /**
+     * Returns the top [limit] latest messages from the active TASK session (in chronological order),
+     * including user goals, plans, executed step logs, errors, and system updates so Gemini 4 Live
+     * always has accurate recent task memory on every fresh start or retry.
+     */
+    suspend fun getRecentTaskHistoryForGeminiLive(limit: Int = 10): String {
+        val sessionId = ensureActiveSessionForMode(ChatSessionEntity.MODE_TASK)
+        val latest = chatDao.getRecentMessagesForSession(sessionId, limit)
+            .filter { it.text.isNotBlank() }
+            .reversed()
+        if (latest.isEmpty()) return ""
+        return latest.joinToString("\n") { msg ->
+            val role = when (msg.sender) {
+                "USER" -> "User"
+                "PLAN" -> "PreviousPlan"
+                "STEP" -> "PreviousStep"
+                "ERROR" -> "PreviousError"
+                "NORMAL_AI" -> "TapMind"
+                else -> msg.actionBadge?.takeIf { it.isNotBlank() }?.let { "System[$it]" } ?: "System"
+            }
+            "$role: ${msg.text.replace(Regex("\\s+"), " ").trim().take(280)}"
+        }
+    }
+
+    /**
      * Returns recent conversational messages ONLY from the active NORMAL AI session.
      */
     suspend fun getRecentNormalConversationForAi(limit: Int = 10): String {

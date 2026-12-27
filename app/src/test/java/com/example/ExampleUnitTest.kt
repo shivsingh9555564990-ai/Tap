@@ -2402,22 +2402,48 @@ class ExampleUnitTest {
             ![Sunset view](https://cdn.example.org/photos/sunset.jpg?w=1080)
             Aur ek direct image: https://assets.myhost.dev/output/cat_image.webp.
             Format hint link: https://api.customserver.ai/render?id=42&format=png
+            <Image alt="Shiny red apples" caption="Red Apples" src="image_agent_tag_7200925669203039055"/>
+            <img alt="Mountain" src="https://photos.example.net/mountain.png"/>
             Normal webpage (ignore): https://example.com/articles/hello-world
             Duplicate link (dedupe): https://assets.myhost.dev/output/cat_image.webp
         """.trimIndent()
 
         val extracted = com.example.ui.extractImageUrlsFromText(sample)
-        assertEquals(3, extracted.size)
+        assertEquals(5, extracted.size)
         assertEquals("https://cdn.example.org/photos/sunset.jpg?w=1080", extracted[0].url)
         assertEquals("Sunset view", extracted[0].altText)
         assertTrue(extracted[0].isMarkdownImage)
-        assertEquals("https://assets.myhost.dev/output/cat_image.webp", extracted[1].url)
-        assertEquals("https://api.customserver.ai/render?id=42&format=png", extracted[2].url)
+        assertTrue(extracted[0].isRenderableUrl)
+        assertEquals("image_agent_tag_7200925669203039055", extracted[1].url)
+        assertEquals("Red Apples", extracted[1].caption)
+        assertFalse(extracted[1].isRenderableUrl)
+        assertEquals("https://photos.example.net/mountain.png", extracted[2].url)
+        assertTrue(extracted[2].isRenderableUrl)
+        assertEquals("https://assets.myhost.dev/output/cat_image.webp", extracted[3].url)
+        assertEquals("https://api.customserver.ai/render?id=42&format=png", extracted[4].url)
 
         val stripped = com.example.ui.stripRenderedMarkdownImages(sample)
         assertFalse(stripped.contains("![Sunset view]"))
+        assertFalse(stripped.contains("<Image"))
+        assertFalse(stripped.contains("<img"))
         assertTrue(stripped.contains("Ye raha tumhara photo:"))
         assertTrue(stripped.contains("https://example.com/articles/hello-world"))
+
+        val spoken = com.example.ui.sanitizeTextForCleanSpeech(
+            "Yeh rahi photo 🔥! <Image alt=\"Red apple\" src=\"image_agent_tag_12345\"/> Check https://example.com/a.jpg ,, **Mast** hai!"
+        )
+        assertFalse(spoken.contains("http"))
+        assertFalse(spoken.contains("Image"))
+        assertFalse(spoken.contains("image_agent_tag"))
+        assertFalse(spoken.contains("🔥"))
+        assertFalse(spoken.contains("**"))
+        assertFalse(spoken.contains(",,"))
+        assertTrue(spoken.contains("Yeh rahi photo"))
+        assertTrue(spoken.contains("Mast hai!"))
+
+        val highlighted = com.example.ui.buildHighlightedReplyAnnotatedString("Yeh **Red Apple** hai, price ₹500 at 10:56 AM")
+        assertFalse(highlighted.text.contains("**"))
+        assertTrue(highlighted.spanStyles.isNotEmpty())
 
         // Plain text without links returns empty list cleanly
         assertTrue(com.example.ui.extractImageUrlsFromText("Namaste, kaise ho?").isEmpty())

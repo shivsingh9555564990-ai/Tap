@@ -1320,9 +1320,7 @@ class TapMindVoiceController(private val context: Context) {
          * Cleans and normalizes spoken text into crystal-clear Devanagari Hindi for the Band TTS engine.
          */
         fun normalizeToClearDevanagariSpeech(rawText: String): String {
-            var text = rawText.trim()
-                .replace(Regex("[*_`~#\\[\\]<>]"), " ")
-                .replace(Regex("https?://\\S+"), "लिंक")
+            var text = com.example.ui.sanitizeTextForCleanSpeech(rawText)
             if (text.isBlank()) return ""
 
             for ((eng, dev) in romanToDevanagariPhoneticMap) {

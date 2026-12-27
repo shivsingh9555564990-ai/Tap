@@ -620,6 +620,7 @@ class GeminiTaskLiveWebSocketEngine(
             append("NEW_TASK_GOAL: \"$goal\"\n")
             append("CURRENT_APP: $currentPackage | PLAY_STORE: $isPlayStoreInstalled\n")
             if (savedFieldsSummary.isNotBlank()) append("SAVED_USER_FIELDS:\n${savedFieldsSummary.take(6000)}\n")
+            if (recentChatContext.isNotBlank()) append("RECENT_CONVERSATION_AND_TASK_MEMORY (Top 10 latest messages — know what tasks/steps already happened):\n${recentChatContext.take(4500)}\n")
             if (liveOtpsAndNotifs.isNotBlank()) append("NOTIFS_OTP:\n${liveOtpsAndNotifs.take(3000)}\n")
             if (compactApps.isNotBlank()) append("INSTALLED_APPS:\n$compactApps\n")
             append("CURRENT_SCREEN_UI:\n$compactUi\n")

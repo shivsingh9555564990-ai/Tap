@@ -739,9 +739,9 @@ class OnScreenHudOverlay(
             card?.visibility = View.GONE
             return
         }
-        val isSameActiveReply = replyClean == activeReplySourceText &&
-            (replySeq == 0L || replySeq == activeReplySeq)
+        val isSameActiveReply = replyClean == activeReplySourceText
         if (isSameActiveReply) {
+            if (replySeq > 0L) activeReplySeq = replySeq
             if (card?.visibility == View.VISIBLE) {
                 // Same reply is actively typing, holding, or fading out — keep animation smooth without resetting.
                 return

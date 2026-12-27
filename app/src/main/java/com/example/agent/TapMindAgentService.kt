@@ -2690,10 +2690,10 @@ class TapMindAgentService : Service() {
                             temporaryPauseOnly = true
                         )
                     }
-                    // Route strictly via Bluetooth speaker ONLY (never phone speaker!)
+                    // Route strictly via Bluetooth speaker ONLY (never flush mid-utterance ack/reply!)
                     voiceController.speakDevanagariAndWait(
                         devanagariText = result.spokenText.ifBlank { cleanReply },
-                        flushQueue = true,
+                        flushQueue = false,
                         languageTag = result.spokenLanguageTag
                     )
                 }
@@ -2713,7 +2713,7 @@ class TapMindAgentService : Service() {
                 refreshFloatingOrbOverlayState()
             } finally {
                 if (isSkydiveContinuousVoiceArmed && !isHardKilledByUser) {
-                    restoreWakeWordStandbyIfEnabled(delayMs = 400L)
+                    restoreWakeWordStandbyIfEnabled(delayMs = 900L)
                 }
             }
         }
@@ -5355,7 +5355,9 @@ class TapMindAgentService : Service() {
         // Do NOT auto-dump installed apps on Turn 1 — AI calls `check_installed_apps(query)` on demand (or in parallel)!
         val appsSummary = ""
         val isPlayStoreOnPhone = AppLauncherHelper.isPlayStoreInstalled(applicationContext)
-        val currentSessionChatContext = ""
+        val currentSessionChatContext = runCatching {
+            chatRepository.getRecentTaskHistoryForGeminiLive(limit = 10)
+        }.getOrDefault("")
 
         // Acquire or reuse Task Mode's dedicated Gemini 4 Live WebSocket Engine!
         val livePipe: LiveAgentPipe = acquireOrReusePersistentTaskPipe(
