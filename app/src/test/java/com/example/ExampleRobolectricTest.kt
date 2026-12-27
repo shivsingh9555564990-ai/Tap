@@ -540,8 +540,9 @@ class ExampleRobolectricTest {
         assertEquals("gemini-3.5-flash", after.geminiPlanProfile.selectedModel)
 
         val tools = com.example.ai.GeminiTaskLiveWebSocketEngine.buildPlanModeOpenAiTools()
-        assertEquals(7, tools.length())
-        assertTrue(tools.toString().length < 2600)
+        assertEquals(8, tools.length())
+        assertTrue(tools.toString().length < 3500)
+        assertTrue(tools.toString().contains("get_detailed_system_state"))
         val firstTool = tools.getJSONObject(0)
         assertEquals("function", firstTool.getString("type"))
         val params = firstTool.getJSONObject("function").getJSONObject("parameters")
@@ -561,7 +562,8 @@ class ExampleRobolectricTest {
             "switch_to_normal_mode",
             "web_search_live",
             "check_installed_apps",
-            "inspect_app"
+            "inspect_app",
+            "get_detailed_system_state"
         )
 
         val savePlanReply = """
@@ -673,5 +675,65 @@ class ExampleRobolectricTest {
             com.example.ai.GeminiTaskLiveWebSocketEngine.PLAN_MODE_LIGHTWEIGHT_SYSTEM_PROMPT
                 .contains("NEVER type numbered/bulleted plan steps")
         )
+    }
+
+    @Test
+    fun `sequential milestone verification blocks scroll and null lastStepVerified`() {
+        val milestones = listOf("Open Settings", "Enable Dark Mode", "Confirm change")
+        val completed = mutableSetOf<Int>()
+
+        // SCROLL must NEVER tick a milestone even if both flags are true
+        val scrollOutcome = com.example.agent.TapMindAgentService.verifyAndAdvanceSequentialMilestone(
+            milestones = milestones,
+            completedMilestones = completed,
+            stepNum = 2,
+            lastStepConfirmedSuccess = true,
+            decision = com.example.ai.AgentActionDecision(
+                thought = "Scrolling screen",
+                action = com.example.ai.AgentActionType.SCROLL,
+                lastStepVerified = true,
+                verificationNote = "Scrolled down",
+                completedMilestoneIndex = 0
+            )
+        )
+        org.junit.Assert.assertNull(scrollOutcome.advancedMilestoneIndex)
+        assertTrue(scrollOutcome.blockedReason.isNotBlank())
+        assertTrue(completed.isEmpty())
+
+        // Null lastStepVerified must NEVER tick a non-DONE milestone even with verificationNote
+        val nullVerifiedOutcome = com.example.agent.TapMindAgentService.verifyAndAdvanceSequentialMilestone(
+            milestones = milestones,
+            completedMilestones = completed,
+            stepNum = 2,
+            lastStepConfirmedSuccess = true,
+            decision = com.example.ai.AgentActionDecision(
+                thought = "Clicking next without verifying",
+                action = com.example.ai.AgentActionType.CLICK,
+                lastStepVerified = null,
+                verificationNote = "Looks fine maybe",
+                completedMilestoneIndex = 0
+            )
+        )
+        org.junit.Assert.assertNull(nullVerifiedOutcome.advancedMilestoneIndex)
+        assertTrue(nullVerifiedOutcome.blockedReason.isNotBlank())
+        assertTrue(completed.isEmpty())
+
+        // Non-scroll + confirmed + lastStepVerified == true MUST advance
+        val validOutcome = com.example.agent.TapMindAgentService.verifyAndAdvanceSequentialMilestone(
+            milestones = milestones,
+            completedMilestones = completed,
+            stepNum = 2,
+            lastStepConfirmedSuccess = true,
+            decision = com.example.ai.AgentActionDecision(
+                thought = "Settings opened, now toggle dark mode",
+                action = com.example.ai.AgentActionType.CLICK,
+                lastStepVerified = true,
+                verificationNote = "Settings title visible",
+                completedMilestoneIndex = 0
+            )
+        )
+        assertEquals(0, validOutcome.advancedMilestoneIndex)
+        assertEquals("", validOutcome.blockedReason)
+        assertEquals(setOf(0), completed)
     }
 }

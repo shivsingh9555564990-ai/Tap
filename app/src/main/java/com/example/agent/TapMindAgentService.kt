@@ -131,10 +131,8 @@ class TapMindAgentService : Service() {
     }
 
     private fun isExecuteModeSilentNow(): Boolean {
-        val st = AgentRuntimeState.state.value
-        return st.taskSubMode == TaskSubMode.EXECUTE_MODE ||
-            activePlanExecutionIdx >= 0 ||
-            (executionJob?.isActive == true && st.activeAppMode == TapMindAppMode.TASK_MODE)
+        // Server audio stays 0B (pure tool calls), while local Android TTS speaker speaks live updates unless muted!
+        return AgentRuntimeState.state.value.isVoiceMuted
     }
 
     private val bandDisconnectKillListener: () -> Unit = {
@@ -1151,13 +1149,7 @@ class TapMindAgentService : Service() {
         val stNow = AgentRuntimeState.state.value
         val displayMsg = if (displayPrefix.isNotBlank()) "$displayPrefix$cleanText" else cleanText
         when {
-            stNow.activeAppMode == TapMindAppMode.TASK_MODE && stNow.taskSubMode == TaskSubMode.PLAN_MODE -> {
-                serviceScope.launch(Dispatchers.IO) {
-                    chatRepository.addUserMessage(displayMsg)
-                }
-                handlePlanModeUserTurn(cleanText, fromVoice = fromVoice)
-            }
-            stNow.activeAppMode == TapMindAppMode.TASK_MODE && stNow.taskSubMode == TaskSubMode.EXECUTE_MODE -> {
+            stNow.activeAppMode == TapMindAppMode.TASK_MODE -> {
                 serviceScope.launch(Dispatchers.IO) {
                     chatRepository.addUserMessage(displayMsg)
                 }
@@ -1166,7 +1158,18 @@ class TapMindAgentService : Service() {
                 } else if (com.example.band.TapMindUtilityEngine.isSwitchToPlanModeCommand(cleanText)) {
                     switchToPlanMode(announceAloud = false)
                 } else {
-                    launchAgentTask(cleanText, fromNotification = false)
+                    // Always route Task Mode messages through Plan Mode by default;
+                    // handlePlanModeUserTurn checks explicit Execute Mode approval before switching.
+                    if (stNow.taskSubMode != TaskSubMode.PLAN_MODE &&
+                        !com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute(
+                            rawText = cleanText,
+                            hasSavedPlan = stNow.taskPlanItems.isNotEmpty()
+                        )
+                    ) {
+                        AgentRuntimeState.setTaskSubMode(applicationContext, TaskSubMode.PLAN_MODE)
+                        persistentTaskPipe?.setTaskSubMode(TaskSubMode.PLAN_MODE)
+                    }
+                    handlePlanModeUserTurn(cleanText, fromVoice = fromVoice)
                 }
             }
             else -> {
@@ -3368,6 +3371,8 @@ class TapMindAgentService : Service() {
         normalAiJob?.cancel()
         normalAiJob = null
         AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.TASK_MODE)
+        AgentRuntimeState.setTaskSubMode(applicationContext, TaskSubMode.PLAN_MODE)
+        persistentTaskPipe?.setTaskSubMode(TaskSubMode.PLAN_MODE)
         AgentRuntimeState.requestUiNavigation(AppNavigationTarget.TASK_AGENT)
         serviceScope.launch {
             runCatching { normalLiveWsEngine.disconnect() }
@@ -3479,8 +3484,87 @@ class TapMindAgentService : Service() {
         }
     }
 
+    private fun buildFullSavedPlanPromptForExecute(
+        items: List<TaskPlanHeadingItem>,
+        activeIndex: Int,
+        overview: String
+    ): String {
+        val activeTask = items.getOrNull(activeIndex) ?: return ""
+        return buildString {
+            appendLine("FULL_SAVED_PLAN (${items.size} tasks${if (overview.isNotBlank()) " • $overview" else ""}):")
+            items.forEachIndexed { idx, item ->
+                val stateTag = when {
+                    idx == activeIndex -> "ACTIVE_NOW"
+                    item.status == TaskPlanStatus.COMPLETED -> "COMPLETED"
+                    item.status == TaskPlanStatus.FAILED -> "FAILED"
+                    else -> "PENDING"
+                }
+                appendLine("${idx + 1}. [$stateTag] ${item.heading}")
+                val promptLine = item.detailedPrompt.trim()
+                if (promptLine.isNotBlank() && !promptLine.equals(item.heading.trim(), ignoreCase = true)) {
+                    appendLine("   Details: ${promptLine.take(220)}")
+                }
+                if (item.subTasks.isNotEmpty()) {
+                    item.subTasks.forEachIndexed { sIdx, sub ->
+                        val tick = if (sub.isCompleted) "✓" else "○"
+                        appendLine("   ${idx + 1}.${sIdx + 1} [$tick] ${sub.title}")
+                    }
+                }
+            }
+            appendLine()
+            append("START_NOW: Execute Task #${activeIndex + 1} ('${activeTask.heading}') strictly step-by-step from top to bottom. Only mark a step verified when visibly confirmed on screen (never tick on mere scrolling).")
+        }.trim()
+    }
+
+    private fun buildDetailedSystemStateReportForPlanMode(): String {
+        val st = AgentRuntimeState.state.value
+        val perms = PermissionUtils.checkAllPermissions(applicationContext)
+        val band = bandManager.refreshState()
+        val cfg = AiProviderConfigStore.current()
+        val syncNotes = AgentRuntimeState.getPlanExecuteSyncNotesFormatted(maxNotes = 8)
+        val errMem = TapMindErrorMemoryStore.formatMemorySummaryForAi(applicationContext)
+        val sess = activeLoopSession
+        val missingPerms = perms.missingPermissionIds.sorted()
+        val missingDirectPerms = perms.missingDirectApiPermissionIds.sorted()
+        return buildString {
+            appendLine("=== TASK_STATE ===")
+            appendLine("appMode=${st.activeAppMode}, taskSubMode=${st.taskSubMode}, status=${st.status}, badge=${st.activeActionBadge}")
+            appendLine("activeGoal=${st.activeGoal.ifBlank { "none" }}")
+            appendLine("step=${st.currentStep}/${st.maxSteps}, taskCompletedPaused=${st.isTaskCompletedPaused}, queuedPlanBatches=${st.queuedPlanBatchesCount}")
+            appendLine("liveStatusLine=${st.liveStatusLine}")
+            if (sess != null && executionJob?.isActive == true) {
+                appendLine("activeLoop: step=${sess.stepNum}, milestones=${sess.completedMilestones.size}/${sess.milestones.size}, strikes=${sess.errorOrStuckStrikeCount}, lastConfirmed=${sess.lastStepConfirmedSuccess}, lastCheck=${sess.lastStepVerificationSummary.take(120)}")
+            }
+            if (st.taskPlanItems.isNotEmpty()) {
+                appendLine("PLAN_CARD (${st.taskPlanOverview.ifBlank { "Saved Plan" }}):")
+                st.taskPlanItems.forEachIndexed { idx, item ->
+                    val subSummary = item.subTasks.joinToString("; ") { "${if (it.isCompleted) "✓" else "○"}${it.title}" }
+                    appendLine("  ${idx + 1}. [${item.status.name}] ${item.heading}${if (subSummary.isNotBlank()) " | Sub: $subSummary" else ""}")
+                }
+            } else {
+                appendLine("PLAN_CARD: empty")
+            }
+            appendLine("=== ERRORS_AND_SYNC ===")
+            if (st.lastBandAudioBlockedNotice.isNotBlank()) appendLine("bandNotice=${st.lastBandAudioBlockedNotice}")
+            if (st.lastBandHubFeedback.isNotBlank()) appendLine("bandFeedback=${st.lastBandHubFeedback}")
+            if (syncNotes.isNotBlank()) appendLine(syncNotes)
+            if (errMem.isNotBlank()) appendLine(errMem)
+            if (syncNotes.isBlank() && errMem.isBlank() && st.lastBandAudioBlockedNotice.isBlank()) {
+                appendLine("no recorded errors")
+            }
+            appendLine("=== SWITCHES_AND_SETTINGS ===")
+            appendLine("voiceMuted=${st.isVoiceMuted}, wakeWord=${st.isHeyMindWakeWordEnabled}, floatingTts=${st.isFloatingTtsModeEnabled}, demoMax=${st.isDemoMaxStreamingEnabled}, screenHighlighter=${st.isScreenHighlighterEnabled}, testingBypass=${st.isTaskModeTestingBypassEnabled}")
+            appendLine("activationMode=${st.activationMode}, translatorMode=${st.translatorMode}, lectureMic=${st.lectureMicSource}, recording=${st.isRecordingLecture} (${st.lectureRecordingSeconds}s), timerRemaining=${st.activeTimerRemainingSec}s")
+            appendLine("offlineSpeech=${st.offlineSpeechStatus} (${st.offlineSpeechActiveLang}), taskWsConnected=${st.isTaskLiveWsConnected}, normalWsConnected=${st.isNormalLiveWsConnected}")
+            appendLine("bandConnected=${band.isAuthorizedBandConnected}, unlockedForBand=${band.isAppUnlockedForBand}")
+            appendLine("permissions=${perms.grantedRequiredPermissionsCount}/${perms.totalRequiredPermissionsCount}, missing=${if (missingPerms.isEmpty()) "none" else missingPerms.joinToString()}, missingDirectApi=${if (missingDirectPerms.isEmpty()) "none" else missingDirectPerms.joinToString()}")
+            appendLine("aiProvider: normal=${cfg.mode} (${cfg.shortBadgeLabel()}), planProvider=${cfg.planModeProviderType} (${cfg.planBadgeLabel()})")
+        }.trim().take(4200)
+    }
+
     private fun startPlannedExecutionBatch() {
-        val items = AgentRuntimeState.state.value.taskPlanItems
+        val stNow = AgentRuntimeState.state.value
+        val items = stNow.taskPlanItems
         if (items.isEmpty()) return
         val startIdx = items.indexOfFirst { it.status == TaskPlanStatus.PENDING }.takeIf { it >= 0 } ?: 0
         activePlanExecutionItems = items
@@ -3490,17 +3574,22 @@ class TapMindAgentService : Service() {
         AgentRuntimeState.markTaskPlanItemRunning(startIdx)
         voiceController.stopSpeaking()
         val firstTask = items[startIdx]
-        val execStartNote = "Execute Mode started Task #${startIdx + 1}/${items.size}: ${firstTask.heading}"
+        val execStartNote = "Execute Mode started ALL ${items.size} tasks (active #${startIdx + 1}: ${firstTask.heading})"
         AgentRuntimeState.appendPlanExecuteSyncNote(execStartNote)
         com.example.ai.GeminiTaskLiveWebSocketEngine.recordSharedSyncNoteInPlanHistory(execStartNote)
-        serviceScope.launch {
-            chatRepository.addSystemMessage(
-                text = "▶️ Execute Mode शुरू — Task #${startIdx + 1}/${items.size}: ${firstTask.heading}",
-                badge = "EXECUTE 1/${items.size}"
+        if (!isExecuteModeSilentNow()) {
+            voiceController.speakDevanagariNonBlocking(
+                devanagariText = "एक्जीक्यूट मोड शुरू हो गया है। कुल ${items.size} टास्क हैं, अभी पहला टास्क शुरू कर रहा हूँ: ${firstTask.heading}",
+                flushQueue = true
             )
         }
+        val fullPlanCommand = buildFullSavedPlanPromptForExecute(
+            items = items,
+            activeIndex = startIdx,
+            overview = stNow.taskPlanOverview
+        ).ifBlank { firstTask.detailedPrompt.ifBlank { firstTask.heading } }
         launchAgentTask(
-            initialUserCommand = firstTask.detailedPrompt.ifBlank { firstTask.heading },
+            initialUserCommand = fullPlanCommand,
             fromNotification = false,
             isPlannedBatchStep = true
         )
@@ -3595,6 +3684,9 @@ class TapMindAgentService : Service() {
                         com.example.ai.TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH -> {
                             val q = (kArgs["query"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
                             com.example.ai.TapMindLiveGoogleSearchEngine.searchLiveGoogle(q).toToolPayloadText()
+                        }
+                        "get_detailed_system_state" -> {
+                            buildDetailedSystemStateReportForPlanMode()
                         }
                         else -> "Skill '$fnName' executed."
                     }
@@ -5149,10 +5241,12 @@ class TapMindAgentService : Service() {
         val livePhoneNotifAndOtps = accessibilityService?.getLivePhoneDataAndOtpSummary().orEmpty()
         val baseSavedFields = AgentRuntimeState.getSavedUserFieldsFormatted()
         val persistentErrorMemory = TapMindErrorMemoryStore.formatMemorySummaryForAi(applicationContext)
-        val sequentialTaskLockNote = if (activePlanExecutionIdx in activePlanExecutionItems.indices && activePlanExecutionItems.size > 1) {
-            val activeHeading = activePlanExecutionItems[activePlanExecutionIdx].heading
-            "[STRICT_SEQUENTIAL_TASK_LOCK]: Executing Planned Task #${activePlanExecutionIdx + 1} of ${activePlanExecutionItems.size} ('$activeHeading'). " +
-                "NEVER move to or start Task #${activePlanExecutionIdx + 2} until 100% of Task #${activePlanExecutionIdx + 1} is visibly verified complete on screen!"
+        val sequentialTaskLockNote = if (activePlanExecutionIdx in activePlanExecutionItems.indices && activePlanExecutionItems.isNotEmpty()) {
+            buildFullSavedPlanPromptForExecute(
+                items = activePlanExecutionItems,
+                activeIndex = activePlanExecutionIdx,
+                overview = AgentRuntimeState.state.value.taskPlanOverview
+            ) + "\n[STRICT_SEQUENTIAL_TASK_LOCK]: Execute ONLY Task #${activePlanExecutionIdx + 1} right now; NEVER jump to Task #${activePlanExecutionIdx + 2} until Task #${activePlanExecutionIdx + 1} is 100% visibly verified on screen."
         } else {
             ""
         }
@@ -6383,13 +6477,18 @@ class TapMindAgentService : Service() {
             }
         }
 
-        // Sync completed sub-task ticks cleanly on the Plan Task Card as milestones verify in sequence
-        if (activePlanExecutionIdx in activePlanExecutionItems.indices && session.milestones.isNotEmpty()) {
-            val subTaskTotal = activePlanExecutionItems[activePlanExecutionIdx].subTasks.size
-            if (subTaskTotal > 0 && session.completedMilestones.isNotEmpty()) {
-                val doneRatio = session.completedMilestones.size.toFloat() / session.milestones.size.toFloat()
-                val completedSubCount = (doneRatio * subTaskTotal).toInt().coerceIn(0, subTaskTotal)
-                AgentRuntimeState.updateTaskPlanItemSubSteps(activePlanExecutionIdx, completedSubCount)
+        // Sync completed sub-task ticks ONLY after a strictly verified non-scroll milestone advances
+        if (activePlanExecutionIdx in activePlanExecutionItems.indices &&
+            stepVerificationOutcome.advancedMilestoneIndex != null &&
+            decision.lastStepVerified == true &&
+            decision.action != AgentActionType.SCROLL
+        ) {
+            val activeCardItem = AgentRuntimeState.state.value.taskPlanItems.getOrNull(activePlanExecutionIdx)
+            val subTaskTotal = activeCardItem?.subTasks?.size ?: 0
+            if (subTaskTotal > 0 && activeCardItem != null) {
+                val alreadyDoneCount = activeCardItem.subTasks.count { it.isCompleted }
+                val targetDone = (alreadyDoneCount + 1).coerceAtMost(subTaskTotal)
+                AgentRuntimeState.updateTaskPlanItemSubSteps(activePlanExecutionIdx, targetDone)
             }
         }
 
@@ -7632,10 +7731,12 @@ class TapMindAgentService : Service() {
                 activePlanExecutionItems = updatedItems
                 AgentRuntimeState.markTaskPlanItemRunning(nextIdx)
                 val nextTask = updatedItems[nextIdx]
-                chatRepository.addSystemMessage(
-                    text = "✅ Task #${completedIdx + 1} पूरा! अब अगला टास्क #${nextIdx + 1} शुरू हो रहा है: ${nextTask.heading}",
-                    badge = "NEXT HEADING ▶️"
-                )
+                if (!isExecuteModeSilentNow()) {
+                    voiceController.speakDevanagariNonBlocking(
+                        devanagariText = "टास्क ${completedIdx + 1} पूरा हुआ। अब अगला टास्क ${nextIdx + 1} शुरू कर रहा हूँ: ${nextTask.heading}",
+                        flushQueue = false
+                    )
+                }
                 AgentRuntimeState.update {
                     it.copy(
                         status = AgentRunStatus.PLANNING,
@@ -7645,7 +7746,11 @@ class TapMindAgentService : Service() {
                         activeActionBadge = "TASK ${nextIdx + 1}/${updatedItems.size}"
                     )
                 }
-                val promptToRun = nextTask.detailedPrompt.ifBlank { nextTask.heading }
+                val promptToRun = buildFullSavedPlanPromptForExecute(
+                    items = updatedItems,
+                    activeIndex = nextIdx,
+                    overview = AgentRuntimeState.state.value.taskPlanOverview
+                ).ifBlank { nextTask.detailedPrompt.ifBlank { nextTask.heading } }
                 serviceScope.launch(Dispatchers.Main) {
                     if (!isHardKilledByUser) {
                         launchAgentTask(promptToRun, fromNotification = false, isPlannedBatchStep = true)
@@ -10322,11 +10427,12 @@ class TapMindAgentService : Service() {
             }
 
             // Rule B (claimedIdx == activeIdx): Strictly verify whether active step genuinely succeeded!
-            val isExplicitlyVerifiedByAi = if (decision.action == AgentActionType.DONE || decision.action == AgentActionType.WAIT) {
+            // Never tick a step on mere SCROLL actions or when lastStepVerified is null/false.
+            val isScrollAction = decision.action == AgentActionType.SCROLL
+            val isExplicitlyVerifiedByAi = if (decision.action == AgentActionType.DONE) {
                 decision.lastStepVerified != false
             } else {
-                decision.lastStepVerified == true ||
-                    (decision.lastStepVerified == null && decision.verificationNote.isNotBlank())
+                !isScrollAction && decision.lastStepVerified == true
             }
 
             if (!lastStepConfirmedSuccess || decision.lastStepVerified == false || !isExplicitlyVerifiedByAi) {
@@ -10334,7 +10440,7 @@ class TapMindAgentService : Service() {
                 return StepVerificationOutcome(
                     activeIdxBefore = activeIdx,
                     wasOutOfOrderJump = false,
-                    blockedReason = "🛡️ UNVERIFIED STEP BLOCKED: Cannot mark Milestone #$activeIdx ('$activeLabel') complete because previous action was NOT verified on screen (`lastStepConfirmedSuccess=$lastStepConfirmedSuccess`, `lastStepVerified=${decision.lastStepVerified}`). Re-check LIVE_SCREEN_UI and complete/verify #$activeIdx first!",
+                    blockedReason = "🛡️ UNVERIFIED STEP BLOCKED: Cannot mark Milestone #$activeIdx ('$activeLabel') complete because previous action was NOT verified on screen (`lastStepConfirmedSuccess=$lastStepConfirmedSuccess`, `lastStepVerified=${decision.lastStepVerified}`, `action=${decision.action}`). Re-check LIVE_SCREEN_UI and complete/verify #$activeIdx first!",
                     blockedReasonHindi = "स्टेप #$activeIdx ('${activeLabel.take(40)}') का असर स्क्रीन पर कन्फर्म नहीं हुआ — बिना verification इसे पूरा मार्क नहीं कर सकते।"
                 )
             }

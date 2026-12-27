@@ -339,6 +339,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun selectAppMode(mode: TapMindAppMode) {
         AgentRuntimeState.setActiveAppMode(getApplication(), mode)
         if (mode == TapMindAppMode.TASK_MODE) {
+            if (!AgentRuntimeState.state.value.isActiveOrPaused) {
+                AgentRuntimeState.setTaskSubMode(getApplication(), TaskSubMode.PLAN_MODE)
+            }
             TapMindAgentService.prewarmTaskLiveSocket(getApplication())
         }
     }
@@ -1555,19 +1558,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 repository.ensureActiveSessionInitialized()
             }
             repository.addUserMessage(textToSend)
-            if (AgentRuntimeState.state.value.taskSubMode == TaskSubMode.PLAN_MODE) {
-                TapMindAgentService.sendPlanModeMessage(
-                    context = getApplication(),
-                    text = textToSend,
-                    fromVoice = false
-                )
-            } else {
-                TapMindAgentService.startTask(
-                    context = getApplication(),
-                    userCommand = textToSend,
-                    fromNotification = false
-                )
+            // Always route Task Mode messages to Plan Mode by default (even if previously in Execute Mode);
+            // Execute Mode only runs via explicit user approval or the Execute/Start Execute button.
+            if (AgentRuntimeState.state.value.taskSubMode != TaskSubMode.PLAN_MODE) {
+                AgentRuntimeState.setTaskSubMode(getApplication(), TaskSubMode.PLAN_MODE)
             }
+            TapMindAgentService.sendPlanModeMessage(
+                context = getApplication(),
+                text = textToSend,
+                fromVoice = false
+            )
         }
     }
 

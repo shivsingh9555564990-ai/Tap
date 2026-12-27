@@ -1500,7 +1500,7 @@ Rules:
 - Pure TEXT only (zero server audio; local Android TTS handles speaker).
 - Do NOT execute screen/device actions in Plan Mode.
 - Casual chat/questions -> reply briefly in plain Hindi/Hinglish text (or `plan_chat_reply`).
-- Use tools when needed: `web_search_live` for live web info, `check_installed_apps`/`inspect_app` for apps.
+- Tools: `web_search_live` for web info, `check_installed_apps`/`inspect_app` for apps, `get_detailed_system_state` to inspect live task state, errors, permissions, band & all switches when asked.
 - When user gives or updates tasks -> NEVER type numbered/bulleted plan steps in chat text! Directly call `save_task_plan(overviewHindi, tasks, replyHindi, readyToExecuteNow=false)`.
 - Keep `replyHindi` to 1 short line ONLY asking permission to add, edit, or execute: "Plan card ready hai — kya isme kuch add ya edit karna hai, ya Execute Mode shuru karoon?"
 - Call `switch_to_execute_mode` ONLY after explicit user permission. Call `switch_to_normal_mode` if user asks for Normal Mode."""
@@ -1523,7 +1523,9 @@ IMPORTANT APP INTEGRATION (READ CAREFULLY):
      `<tool_call>{"name":"web_search_live","arguments":{"query":"..."}}</tool_call>`
   5) Check/inspect installed apps:
      `<tool_call>{"name":"check_installed_apps","arguments":{"query":"..."}}</tool_call>`
-     `<tool_call>{"name":"inspect_app","arguments":{"appNameOrPackage":"..."}}</tool_call>"""
+     `<tool_call>{"name":"inspect_app","arguments":{"appNameOrPackage":"..."}}</tool_call>`
+  6) Inspect live task state, all errors, permissions, band & switches:
+     `<tool_call>{"name":"get_detailed_system_state","arguments":{}}</tool_call>"""
 
         fun clearSharedPlanRestHistory() {
             synchronized(sharedPlanRestHistory) {
@@ -2242,7 +2244,8 @@ IMPORTANT APP INTEGRATION (READ CAREFULLY):
         internal val PLAN_MODE_SKILL_NAMES = setOf(
             TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH,
             "check_installed_apps",
-            "inspect_app"
+            "inspect_app",
+            "get_detailed_system_state"
         )
 
         internal fun buildPlanModeFunctionDeclarations(): JSONArray {
@@ -2351,6 +2354,15 @@ IMPORTANT APP INTEGRATION (READ CAREFULLY):
                             .put("type", "OBJECT")
                             .put("properties", JSONObject().put("appNameOrPackage", JSONObject().put("type", "STRING")))
                             .put("required", JSONArray().put("appNameOrPackage"))
+                    )
+                )
+                .put(
+                    fnDecl(
+                        name = "get_detailed_system_state",
+                        description = "Fetch live task state, plan card steps, all errors/failure memory, sync notes, permissions, band status, and all switches.",
+                        parameters = JSONObject()
+                            .put("type", "OBJECT")
+                            .put("properties", JSONObject())
                     )
                 )
         }

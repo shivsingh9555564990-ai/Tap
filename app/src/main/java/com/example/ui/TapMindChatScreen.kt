@@ -1903,6 +1903,14 @@ private fun TaskPlanChecklistCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    } else if (showHeaderSpinner && statusDetail.isNotBlank()) {
+                        Text(
+                            text = "${stringResource(R.string.task_plan_verifying_label)} • $statusDetail",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TapMindCyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
 
@@ -2034,37 +2042,55 @@ private fun TaskPlanChecklistCard(
                     }
 
                     if (item.subTasks.isNotEmpty()) {
+                        val activeSubIdx = if (isItemSpinning) {
+                            item.subTasks.indexOfFirst { !it.isCompleted }
+                        } else {
+                            -1
+                        }
                         Column(
                             modifier = Modifier.padding(start = 26.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
-                            item.subTasks.forEach { sub ->
+                            item.subTasks.forEachIndexed { sIdx, sub ->
+                                val isSubVerifying = isItemSpinning && sIdx == activeSubIdx
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    if (sub.isCompleted) {
-                                        Icon(
-                                            imageVector = Icons.Default.Check,
-                                            contentDescription = stringResource(R.string.subtask_completed_desc),
-                                            tint = TapMindSuccessGreen,
-                                            modifier = Modifier.size(13.dp)
-                                        )
-                                    } else {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(5.dp)
-                                                .clip(CircleShape)
-                                                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f))
-                                        )
+                                    when {
+                                        sub.isCompleted -> {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = stringResource(R.string.subtask_completed_desc),
+                                                tint = TapMindSuccessGreen,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                        isSubVerifying -> {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(11.dp),
+                                                strokeWidth = 1.6.dp,
+                                                color = TapMindCyan,
+                                                trackColor = TapMindCyan.copy(alpha = 0.2f)
+                                            )
+                                        }
+                                        else -> {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(5.dp)
+                                                    .clip(CircleShape)
+                                                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f))
+                                            )
+                                        }
                                     }
                                     Text(
                                         text = sub.title,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (sub.isCompleted) {
-                                            TapMindSuccessGreen
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        fontWeight = if (isSubVerifying) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = when {
+                                            sub.isCompleted -> TapMindSuccessGreen
+                                            isSubVerifying -> TapMindCyan
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
                                         }
                                     )
                                 }

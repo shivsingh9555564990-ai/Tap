@@ -56,6 +56,7 @@
     <string name="task_plan_creating_subtitle">Steps aur subtasks ready ho rahe hain</string>
     <string name="task_plan_progress_fmt">%1$d/%2$d Done</string>
     <string name="task_plan_ready_badge">Ready</string>
+    <string name="task_plan_verifying_label">Verifying...</string>
     <string name="direct_system_controls_banner_title">Direct System Controls (No Settings App)</string>
     <string name="allow_write_settings_action">Write Settings</string>
     <string name="allow_dnd_policy_action">DND Policy</string>
