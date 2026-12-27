@@ -2863,5 +2863,63 @@ class ExampleUnitTest {
         assertTrue(lightPrompt.contains("web_search_live"))
         assertTrue(lightPrompt.contains("switch_to_execute_mode"))
     }
-}
 
+    @Test
+    fun livePipeProtocol_normalizesAllActionAliasesDirectionsAndTopLevelCalls() {
+        val actionsJson = kotlinx.serialization.json.Json.parseToJsonElement(
+            """
+            [
+              {"action":"SCROLL_DOWN","scrollSteps":2,"scrollPixels":550},
+              {"action":"SCROLL_UP"},
+              {"action":"SCROLL_LEFT"},
+              {"action":"SCROLL_RIGHT"},
+              {"action":"SWIPE_LEFT"},
+              {"action":"LONG_PRESS","x":400,"y":600},
+              {"action":"TAP","x":500,"y":700},
+              {"action":"INPUT_TEXT","value":"hello","submit":true},
+              {"action":"PRESS_BACK"},
+              {"action":"RECENTS"},
+              {"action":"TAKE_SCREENSHOT"}
+            ]
+            """.trimIndent()
+        ).let { it as kotlinx.serialization.json.JsonArray }
+
+        val parsed = com.example.ai.LivePipeProtocol.parseLiveActionsJsonArray(actionsJson, prefix = "Test")
+        assertEquals(11, parsed.size)
+        assertEquals(AgentActionType.SCROLL, parsed[0].action)
+        assertEquals("DOWN", parsed[0].direction)
+        assertEquals(2, parsed[0].scrollSteps)
+        assertEquals(550, parsed[0].scrollPixels)
+        assertEquals(AgentActionType.SCROLL, parsed[1].action)
+        assertEquals("UP", parsed[1].direction)
+        assertEquals(AgentActionType.SCROLL, parsed[2].action)
+        assertEquals("LEFT", parsed[2].direction)
+        assertEquals(AgentActionType.SCROLL, parsed[3].action)
+        assertEquals("RIGHT", parsed[3].direction)
+        assertEquals(AgentActionType.SWIPE, parsed[4].action)
+        assertEquals("LEFT", parsed[4].direction)
+        assertEquals(AgentActionType.LONG_CLICK, parsed[5].action)
+        assertEquals(400, parsed[5].x)
+        assertEquals(AgentActionType.TAP_XY, parsed[6].action)
+        assertEquals(AgentActionType.TYPE, parsed[7].action)
+        assertEquals("hello", parsed[7].text)
+        assertTrue(parsed[7].pressEnter)
+        assertEquals(AgentActionType.BACK, parsed[8].action)
+        assertEquals(AgentActionType.KEY_PRESS, parsed[9].action)
+        assertEquals("RECENTS", parsed[9].text)
+        assertEquals(AgentActionType.KEY_PRESS, parsed[10].action)
+        assertEquals("TAKE_SCREENSHOT", parsed[10].text)
+
+        val directTurn = com.example.ai.LivePipeProtocol.parseToolCallToLiveTurn(
+            toolName = "scroll_right",
+            args = mapOf("scrollSteps" to kotlinx.serialization.json.JsonPrimitive(2)),
+            roundTripMs = 100L,
+            stepNumber = 1,
+            modelTag = "Test",
+            batchPrefix = "Test"
+        )
+        assertEquals(AgentActionType.SCROLL, directTurn.decision.action)
+        assertEquals("RIGHT", directTurn.decision.direction)
+        assertEquals(2, directTurn.decision.scrollSteps)
+    }
+}

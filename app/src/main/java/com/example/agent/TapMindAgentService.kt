@@ -638,6 +638,12 @@ class TapMindAgentService : Service() {
     }
 
     private fun prewarmTaskSocketAndAppsInBackground(connectSocketOnlyIfTaskMode: Boolean = false) {
+        if (bandManager.refreshState().isAppUnlockedForBand) {
+            bandTapHandler.post {
+                setupBandMediaSession()
+                claimMediaButtonAudioFocusForBandLock(pulseSilentTrack = false)
+            }
+        }
         serviceScope.launch(Dispatchers.IO) {
             runCatching {
                 AppLauncherHelper.getInstalledAppsSummary(applicationContext)
@@ -938,8 +944,13 @@ class TapMindAgentService : Service() {
     private fun startPushToTalkSession() {
         pushToTalkJob?.cancel()
         floatingVoiceCaptureJob?.cancel()
+        taskLiveVoiceLoopJob?.cancel()
+        taskLiveVoiceLoopJob = null
+        normalLiveVoiceLoopJob?.cancel()
+        normalLiveVoiceLoopJob = null
         normalAiJob?.cancel()
         voiceController.stopSpeaking()
+        runCatching { bandMediaSession?.isActive = true }
         pttSessionStartTimestampMs = System.currentTimeMillis()
 
         val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
@@ -948,18 +959,24 @@ class TapMindAgentService : Service() {
         val showHudNow = isPhoneUnlocked
         val langTag = if (st.translatorMode == TranslatorDirection.EN_TO_HI) "en-IN" else "hi-IN"
 
-        promoteToForeground(
-            title = "TapMind • 🎙️ Live Offline Mic",
-            body = "बोलते रहें — तुरंत ऑफलाइन टेक्स्ट बन रहा है, फिर बटन दबाकर भेजें",
-            badge = "MIC ON 🎙️",
-            isPaused = false,
-            isRunning = true,
-            showHud = showHudNow,
-            includeMicrophone = true
-        )
+        runCatching {
+            promoteToForeground(
+                title = "TapMind • 🎙️ Live Mic Ready",
+                body = "बोलते रहें — दोबारा बटन दबाकर भेजें",
+                badge = "MIC ON 🎙️",
+                isPaused = false,
+                isRunning = true,
+                showHud = showHudNow,
+                includeMicrophone = PermissionUtils.isMicrophonePermissionGranted(applicationContext)
+            )
+        }.onFailure { e ->
+            Log.w(TAG, "PTT promoteToForeground warning: ${e.message}")
+        }
         AgentRuntimeState.update {
             it.copy(
                 isListeningVoice = true,
+                isNormalLiveVoiceLoopActive = false,
+                isTaskLiveVoiceLoopActive = false,
                 isFloatingListeningGlow = it.isFloatingSkydiveActive && isPhoneUnlocked,
                 normalLivePartialTranscript = "",
                 liveStatusLine = "🎙️ हाँ, मैं सुन रहा हूँ, बोलिए...",
@@ -974,15 +991,25 @@ class TapMindAgentService : Service() {
             )
         }
 
-        // Pre-warm Normal AI connection in parallel while cue plays & user speaks
+        // Pre-warm active mode connection in parallel while cue plays & user speaks
         if (TapMindUtilityEngine.isNetworkOnline(applicationContext)) {
             serviceScope.launch(Dispatchers.IO) {
-                runCatching { normalLiveWsEngine.connect() }
+                if (AgentRuntimeState.state.value.activeAppMode == TapMindAppMode.TASK_MODE) {
+                    val endpoint = AiProviderConfigStore.resolveTaskGeminiEndpoint()
+                    if (endpoint.apiKeys.isNotEmpty()) {
+                        runCatching {
+                            val pipe = acquireOrReusePersistentTaskPipe(endpoint, forceLiveWebSocket = true)
+                            if (pipe != null && !pipe.isConnected) pipe.connect()
+                        }
+                    }
+                } else {
+                    runCatching { normalLiveWsEngine.connect() }
+                }
             }
         }
 
         pushToTalkJob = serviceScope.launch {
-            // Speak pre-cached BT-only cue BEFORE opening Phone Mic so nothing cancels it or echoes into text
+            // Speak pre-cached BT-only cue BEFORE opening Phone Mic in BOTH Normal & Task Mode
             voiceController.playToneAndSpeakAndWait(
                 tone = BandCueTone.MIC_START_CHIME,
                 devanagariText = "हाँ, मैं सुन रहा हूँ, बोलिए।",
@@ -1121,7 +1148,16 @@ class TapMindAgentService : Service() {
                 return@launch
             }
 
-            // Respect the user's saved mode (Task Plan Mode vs Normal AI Mode) — never hardcode-overwrite to Normal!
+            if (!spokeDispatchAck) {
+                voiceController.playToneAndSpeakNonBlocking(
+                    tone = BandCueTone.SENT_CLICK_TONE,
+                    devanagariText = "मैंने भेज दिया है, आपका काम चल रहा है।",
+                    flushQueue = true
+                )
+                spokeDispatchAck = true
+            }
+
+            // Respect the user's saved mode (Task Mode vs Normal AI Mode) — seamlessly switch when requested!
             if (isFloatingNow) {
                 handleFloatingSkydiveUserTurn(clean, fromVoice = true, skipDispatchVoiceAck = spokeDispatchAck)
             } else {
@@ -1163,12 +1199,16 @@ class TapMindAgentService : Service() {
                 serviceScope.launch(Dispatchers.IO) {
                     chatRepository.addNormalUserMessage(displayMsg)
                 }
-                handleNormalModeMessage(
-                    userText = cleanText,
-                    fromVoice = fromVoice,
-                    showHudOverlay = showHudOverlay,
-                    skipDispatchVoiceAck = skipDispatchVoiceAck
-                )
+                if (com.example.band.TapMindUtilityEngine.isSwitchToTaskModeCommand(cleanText)) {
+                    switchNormalToTaskModeWithVoice(announceAloud = fromVoice)
+                } else {
+                    handleNormalModeMessage(
+                        userText = cleanText,
+                        fromVoice = fromVoice,
+                        showHudOverlay = showHudOverlay,
+                        skipDispatchVoiceAck = skipDispatchVoiceAck
+                    )
+                }
             }
         }
     }
@@ -7381,7 +7421,7 @@ class TapMindAgentService : Service() {
                     intentAction = sub.intentAction,
                     url = sub.url,
                     direction = sub.direction,
-                    scrollSteps = 1,
+                    scrollSteps = sub.scrollSteps.coerceIn(1, 3),
                     scrollPixels = sub.scrollPixels,
                     x = sub.x,
                     y = sub.y,
@@ -7462,18 +7502,31 @@ class TapMindAgentService : Service() {
         scrollDir: String?
     ) {
         if (action == AgentActionType.SCROLL) {
-            val normalizedDir = if (scrollDir.equals("UP", ignoreCase = true)) "UP" else "DOWN"
+            val normalizedDir = when (scrollDir?.trim()?.uppercase()) {
+                "UP" -> "UP"
+                "LEFT" -> "LEFT"
+                "RIGHT" -> "RIGHT"
+                else -> "DOWN"
+            }
             session.consecutiveScrollCount++
             session.recentScrollDirections.add(normalizedDir)
             if (session.recentScrollDirections.size > 8) {
                 session.recentScrollDirections.removeAt(0)
             }
-            if (normalizedDir == "UP") {
-                session.consecutiveUpScrolls++
-                session.consecutiveDownScrolls = 0
-            } else {
-                session.consecutiveDownScrolls++
-                session.consecutiveUpScrolls = 0
+            when (normalizedDir) {
+                "UP" -> {
+                    session.consecutiveUpScrolls++
+                    session.consecutiveDownScrolls = 0
+                }
+                "DOWN" -> {
+                    session.consecutiveDownScrolls++
+                    session.consecutiveUpScrolls = 0
+                }
+                else -> {
+                    // Horizontal scrolls don't falsely inflate vertical down-scroll counters
+                    session.consecutiveDownScrolls = 0
+                    session.consecutiveUpScrolls = 0
+                }
             }
         } else if (action != AgentActionType.WAIT) {
             if (action == AgentActionType.TYPE && !typedText.isNullOrBlank()) {
@@ -8295,8 +8348,12 @@ class TapMindAgentService : Service() {
                     flashTargetHighlightBeforeAction(a11y, bounds, decision.targetLabel ?: "Hold #$id")
                     val ok = a11y.longClickElementExact(id)
                     if (ok) "Long-clicked element #$id" else "Failed long-click on #$id"
+                } else if (decision.x != null && decision.y != null) {
+                    val (px, py) = resolveScreenTapPixels(decision.x, decision.y)
+                    val ok = a11y.longClickAtPoint(px, py, (decision.durationMs ?: 580).toLong())
+                    if (ok) "Long-clicked @(${px.toInt()}, ${py.toInt()})" else "Failed long-click @(${px.toInt()}, ${py.toInt()})"
                 } else {
-                    "Failed: No elementId provided for LONG_CLICK"
+                    "Failed: No elementId or coordinates provided for LONG_CLICK"
                 }
             }
             AgentActionType.TYPE -> {
@@ -8312,7 +8369,13 @@ class TapMindAgentService : Service() {
             }
             AgentActionType.SCROLL -> {
                 val dir = decision.direction ?: "DOWN"
-                val scrollTarget = (decision.text ?: decision.targetLabel)?.trim().orEmpty()
+                val rawTarget = (decision.text ?: decision.targetLabel)?.trim().orEmpty()
+                val genericScrollWords = setOf(
+                    "down", "up", "left", "right",
+                    "scroll", "scroll down", "scroll up", "scroll left", "scroll right",
+                    "page", "screen", "list", "feed", "content", "view", "bottom", "top", "more", "next", "prev", "previous"
+                )
+                val scrollTarget = if (rawTarget.lowercase() in genericScrollWords || rawTarget.length <= 1) "" else rawTarget
                 if (scrollTarget.isNotBlank()) {
                     val found = a11y.scrollToFindText(scrollTarget, direction = dir, maxSwipes = 4)
                     if (found != null) {
@@ -8321,15 +8384,16 @@ class TapMindAgentService : Service() {
                         "Scrolled $dir looking for '$scrollTarget' (not yet visible)"
                     }
                 } else {
+                    val requestedSteps = decision.scrollSteps.coerceIn(1, 3)
                     val ok = a11y.performScrollGesture(
                         direction = dir,
-                        scrollSteps = 1,
+                        scrollSteps = requestedSteps,
                         scrollPixels = decision.scrollPixels
                     )
                     if (ok) {
-                        "Scrolled $dir (1 overlapping viewport — inspecting new screen)"
+                        "Scrolled $dir (${requestedSteps} step(s) — inspecting new screen)"
                     } else {
-                        "Failed scroll $dir"
+                        "Scroll $dir reached boundary or container did not move — inspect screen or try alternate action/swipe."
                     }
                 }
             }
@@ -8385,9 +8449,20 @@ class TapMindAgentService : Service() {
                 AppLauncherHelper.sharePlainText(applicationContext, body, decision.targetLabel)
             }
             AgentActionType.SWIPE -> {
-                val (sx, sy) = resolveScreenTapPixels(decision.x, decision.y)
-                val (ex, ey) = resolveScreenTapPixels(decision.x2, decision.y2)
-                val dur = (decision.durationMs ?: 380).toLong().coerceAtLeast(120L)
+                val hasExplicitCoords = decision.x != null && decision.y != null && decision.x2 != null && decision.y2 != null
+                val (normSx, normSy, normEx, normEy) = if (hasExplicitCoords) {
+                    listOf(decision.x!!, decision.y!!, decision.x2!!, decision.y2!!)
+                } else {
+                    when (decision.direction?.trim()?.uppercase()) {
+                        "UP" -> listOf(500, 260, 500, 780)
+                        "LEFT" -> listOf(840, 520, 160, 520)
+                        "RIGHT" -> listOf(160, 520, 840, 520)
+                        else -> listOf(500, 780, 500, 260)
+                    }
+                }
+                val (sx, sy) = resolveScreenTapPixels(normSx, normSy)
+                val (ex, ey) = resolveScreenTapPixels(normEx, normEy)
+                val dur = (decision.durationMs ?: 380).toLong().coerceAtLeast(150L)
                 val ok = a11y.dispatchCustomSwipeGesture(sx, sy, ex, ey, dur)
                 if (ok) {
                     "Swiped (${sx.toInt()},${sy.toInt()}) -> (${ex.toInt()},${ey.toInt()})"
@@ -9354,6 +9429,13 @@ class TapMindAgentService : Service() {
             demoteForegroundSafely()
         }
 
+        val bandConnectedNow = bandManager.refreshState().isAppUnlockedForBand
+        if (bandConnectedNow) {
+            bandTapHandler.post {
+                setupBandMediaSession()
+                claimMediaButtonAudioFocusForBandLock(pulseSilentTrack = false)
+            }
+        }
         val wasExecuteMode = AgentRuntimeState.state.value.taskSubMode == TaskSubMode.EXECUTE_MODE
         serviceScope.launch(Dispatchers.IO) {
             closePipeIfEphemeral(prevPipe)
@@ -9367,7 +9449,7 @@ class TapMindAgentService : Service() {
             if (!wasExecuteMode) {
                 voiceController.speakDevanagariAndWait(stopHindi)
             }
-            if (shouldKeepWake) {
+            if (shouldKeepWake || bandConnectedNow) {
                 restoreWakeWordStandbyIfEnabled(delayMs = 450L)
             }
         }

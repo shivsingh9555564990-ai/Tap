@@ -159,15 +159,14 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
        - Example Form Fill: `[TYPE(elementId=3, targetLabel="Email", text="..."), TYPE(elementId=4, targetLabel="Password", text="..."), CLICK(elementId=7, targetLabel="Login")]` in ONE turn!
        - Example App Search Bar: `[CLICK(elementId=5, targetLabel="Search"), TYPE(text="...", pressEnter=true)]` (`pressEnter: true` dispatches native `ACTION_IME_ENTER` instantly without waiting!).
      * **ZERO-SKIP SCROLL RULE**: When scrolling long lists or pages, inspect `[new: true]` items cleanly and use `SCROLL(text=...)` (`scroll_to_text`) or overlapping scroll steps so zero items between viewport slices are skipped!
-     * **TEXT-FIRST ZERO-BLOAT**: `inspect_screen_vision` is ON-DEMAND only — call it ONLY when labels are blank, custom Canvas/WebView, camera preview, visual CAPTCHA, or visual proof is needed!
-   - ON-DEMAND SKILLS:
-     * `inspect_screen_vision(reason)`: Capture screenshot when text/JSON UI alone is insufficient.
+     * **NATURAL ON-DEMAND VISION**: `inspect_screen_vision(reason)` is available anytime during planning OR execution — whenever YOU decide seeing the actual screen will help (images, icons, layout, colors, charts, blank labels, WebView/Canvas, camera preview, verification, or uncertainty), call it naturally!
+     * `inspect_screen_vision(reason)`: Capture a live annotated screenshot whenever you want to visually inspect the screen.
      * `check_installed_apps(query)`: Check installed apps and exact package names.
      * `inspect_app(appNameOrPackage)`: Deep X-Ray of exported activities.
      * `web_search_live(query)`: Live Google search for current menus, URLs, or facts.
    - DIRECT PHONE ACTIONS:
-     * `place_call` / `DIAL_NUMBER`, `send_sms_message` / `SEND_SMS`, `SHARE_TEXT`, `SWIPE` (normalized `0..1000` `x, y, x2, y2`), `KEY_PRESS` (`ENTER`, `BACK`, `HOME`, `RECENTS`, `NOTIFICATIONS`, `QUICK_SETTINGS`, `TAKE_SCREENSHOT`), `CLIPBOARD_SET` / `CLIPBOARD_GET` / `device_clipboard`, `MEDIA_CONTROL`, `DEVICE_UTILITY`, `SYSTEM_SETTINGS`, `mark_on_screen`.
-     * `SCROLL`: Optional `text` / `targetLabel` acts as smart `scroll_to_text` (automatically scrolls until that visible label appears!).
+     * `place_call` / `DIAL_NUMBER`, `send_sms_message` / `SEND_SMS`, `SHARE_TEXT`, `SWIPE` (normalized `0..1000` `x, y, x2, y2`, or `direction`), `KEY_PRESS` (`ENTER`, `BACK`, `HOME`, `RECENTS`, `NOTIFICATIONS`, `QUICK_SETTINGS`, `TAKE_SCREENSHOT`), `CLIPBOARD_SET` / `CLIPBOARD_GET` / `device_clipboard`, `MEDIA_CONTROL`, `DEVICE_UTILITY`, `SYSTEM_SETTINGS`, `mark_on_screen`.
+     * `SCROLL`: Always pass `direction` (`DOWN`, `UP`, `LEFT`, `RIGHT`), optional `scrollSteps` (`1..3`) or `scrollPixels`, and optional `text` ONLY when searching for a real visible item label (never pass words like `"down"` or `"screen"` in `text`!).
 
 2. MANDATORY UPFRONT STEP-BY-STEP PLAN + LIVE PLAN EDITING (EXECUTE MODE):
    - DEMO MAX LIVE VISION MODE: When `[DEMO_MAX_LIVE_VISION: ACTIVE]` appears, live `#ID`-annotated frames stream automatically! Adapt `addMilestones` / `removeMilestoneIndices` / `updatedMilestones` immediately as new screens appear.
@@ -230,46 +229,129 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
         return hinglishAndAppKeywords.none { clean.contains(it) }
     }
 
+    private fun normalizeDirectionToken(raw: String): String {
+        val u = raw.trim().uppercase()
+        return when {
+            u.contains("UP") || u == "BACKWARD" || u == "PREV" || u == "TOP" -> "UP"
+            u.contains("LEFT") -> "LEFT"
+            u.contains("RIGHT") -> "RIGHT"
+            u.contains("DOWN") || u == "FORWARD" || u == "NEXT" || u == "BOTTOM" -> "DOWN"
+            else -> "DOWN"
+        }
+    }
+
+    private fun resolveActionAliasAndDefaults(
+        rawAction: String,
+        rawDirection: String,
+        obj: JsonObject
+    ): Triple<AgentActionType, String, String?>? {
+        val norm = rawAction.trim().uppercase().replace("-", "_").replace(" ", "_")
+        val directEnum = runCatching { AgentActionType.valueOf(norm) }.getOrNull()
+        if (directEnum != null) {
+            val resolvedDir = normalizeDirectionToken(rawDirection.ifBlank { "DOWN" })
+            return Triple(directEnum, resolvedDir, null)
+        }
+        return when (norm) {
+            "SCROLL_DOWN", "PAGE_DOWN", "SWIPE_UP_TO_SCROLL" -> Triple(AgentActionType.SCROLL, "DOWN", null)
+            "SCROLL_UP", "PAGE_UP", "SWIPE_DOWN_TO_SCROLL" -> Triple(AgentActionType.SCROLL, "UP", null)
+            "SCROLL_LEFT", "SWIPE_RIGHT_TO_SCROLL" -> Triple(AgentActionType.SCROLL, "LEFT", null)
+            "SCROLL_RIGHT", "SWIPE_LEFT_TO_SCROLL" -> Triple(AgentActionType.SCROLL, "RIGHT", null)
+            "SWIPE_DOWN" -> Triple(AgentActionType.SWIPE, "DOWN", null)
+            "SWIPE_UP" -> Triple(AgentActionType.SWIPE, "UP", null)
+            "SWIPE_LEFT" -> Triple(AgentActionType.SWIPE, "LEFT", null)
+            "SWIPE_RIGHT" -> Triple(AgentActionType.SWIPE, "RIGHT", null)
+            "DRAG", "FLICK", "PAN" -> Triple(AgentActionType.SWIPE, normalizeDirectionToken(rawDirection), null)
+            "TAP", "PRESS", "SELECT", "TOUCH" -> {
+                val hasEl = obj.intArg("elementId") != null || obj.strArg("targetLabel").isNotBlank()
+                val hasXy = (obj.intArg("x") ?: obj.intArg("startX")) != null && (obj.intArg("y") ?: obj.intArg("startY")) != null
+                Triple(if (!hasEl && hasXy) AgentActionType.TAP_XY else AgentActionType.CLICK, "DOWN", null)
+            }
+            "CLICK_XY", "TAP_COORDS", "TAP_COORDINATES", "CLICK_AT" -> Triple(AgentActionType.TAP_XY, "DOWN", null)
+            "LONG_PRESS", "PRESS_AND_HOLD", "HOLD_ELEMENT", "LONG_TAP" -> Triple(AgentActionType.LONG_CLICK, "DOWN", null)
+            "INPUT_TEXT", "SET_TEXT", "ENTER_TEXT", "WRITE_TEXT", "TYPE_TEXT", "FILL" -> Triple(AgentActionType.TYPE, "DOWN", null)
+            "PRESS_BACK", "GO_BACK", "NAV_BACK", "NAVIGATE_BACK" -> Triple(AgentActionType.BACK, "DOWN", null)
+            "PRESS_HOME", "GO_HOME", "NAV_HOME", "NAVIGATE_HOME" -> Triple(AgentActionType.HOME, "DOWN", null)
+            "RECENTS", "OVERVIEW", "APP_SWITCH", "APP_SWITCHER" -> Triple(AgentActionType.KEY_PRESS, "DOWN", "RECENTS")
+            "QUICK_SETTINGS", "OPEN_QUICK_SETTINGS" -> Triple(AgentActionType.KEY_PRESS, "DOWN", "QUICK_SETTINGS")
+            "NOTIFICATIONS", "OPEN_NOTIFICATIONS", "NOTIFICATION_SHADE" -> Triple(AgentActionType.KEY_PRESS, "DOWN", "NOTIFICATIONS")
+            "TAKE_SCREENSHOT", "SCREENSHOT", "CAPTURE_SCREENSHOT" -> Triple(AgentActionType.KEY_PRESS, "DOWN", "TAKE_SCREENSHOT")
+            "PRESS_KEY", "KEY", "GLOBAL_ACTION", "PRESS_ENTER", "ENTER", "SUBMIT" -> {
+                val defaultKey = if (norm.contains("ENTER") || norm == "SUBMIT") "ENTER" else null
+                Triple(AgentActionType.KEY_PRESS, "DOWN", defaultKey)
+            }
+            "LAUNCH_APP", "START_APP", "OPEN" -> Triple(AgentActionType.OPEN_APP, "DOWN", null)
+            "OPEN_BROWSER", "BROWSE", "OPEN_LINK", "NAVIGATE_URL" -> Triple(AgentActionType.OPEN_URL, "DOWN", null)
+            "CALL", "DIAL", "PHONE_CALL" -> Triple(AgentActionType.DIAL_NUMBER, "DOWN", null)
+            "SMS", "SEND_TEXT", "MESSAGE" -> Triple(AgentActionType.SEND_SMS, "DOWN", null)
+            "COPY", "COPY_TEXT", "CLIPBOARD_COPY", "SET_CLIPBOARD" -> Triple(AgentActionType.CLIPBOARD_SET, "DOWN", null)
+            "PASTE", "READ_CLIPBOARD", "GET_CLIPBOARD" -> Triple(AgentActionType.CLIPBOARD_GET, "DOWN", null)
+            "SLEEP", "PAUSE", "DELAY" -> Triple(AgentActionType.WAIT, "DOWN", null)
+            "HIGHLIGHT", "MARK_SCREEN", "SPOTLIGHT" -> Triple(AgentActionType.HIGHLIGHT_SCREEN, "DOWN", null)
+            else -> null
+        }
+    }
+
     fun parseLiveActionsJsonArray(actionsArray: JsonArray?, prefix: String = "Live"): List<ChainedSubAction> {
         if (actionsArray == null || actionsArray.isEmpty()) return emptyList()
         val result = mutableListOf<ChainedSubAction>()
         for (i in 0 until actionsArray.size) {
             val obj = actionsArray[i] as? JsonObject ?: continue
-            val actStr = obj.strArg("action").uppercase()
-            val actType = runCatching { AgentActionType.valueOf(actStr) }.getOrNull() ?: continue
+            val actStr = obj.strArg("action").ifBlank { obj.strArg("type") }.ifBlank { obj.strArg("name") }
+            val rawDir = obj.strArg("direction").ifBlank { obj.strArg("dir") }
+            val (actType, resolvedDir, defaultText) = resolveActionAliasAndDefaults(actStr, rawDir, obj) ?: continue
             if (actType == AgentActionType.DONE ||
                 actType == AgentActionType.PAUSE_FOR_USER ||
                 actType == AgentActionType.ASK_USER
             ) {
                 continue
             }
-            val parsedScrollSteps = (obj.intArg("scrollSteps") ?: 1).coerceAtLeast(1)
-            val parsedWaitSecs = obj.intArg("waitSeconds")?.coerceAtLeast(1)
+            val parsedScrollSteps = (obj.intArg("scrollSteps") ?: obj.intArg("steps") ?: 1).coerceIn(1, 3)
+            val parsedScrollPixels = obj.intArg("scrollPixels") ?: obj.intArg("pixels") ?: obj.intArg("distance")
+            val parsedWaitSecs = (obj.intArg("waitSeconds") ?: obj.intArg("seconds"))?.coerceAtLeast(1)
+            val resolvedText = obj.strArg("text")
+                .ifBlank { obj.strArg("value") }
+                .ifBlank { obj.strArg("key") }
+                .ifBlank { obj.strArg("keyName") }
+                .ifBlank { obj.strArg("query") }
+                .ifBlank { obj.strArg("scrollToText") }
+                .ifBlank { defaultText.orEmpty() }
+                .takeIf { it.isNotBlank() }
+            val resolvedApp = obj.strArg("appNameOrPackage")
+                .ifBlank { obj.strArg("packageName") }
+                .ifBlank { obj.strArg("package") }
+                .ifBlank { obj.strArg("app") }
+                .ifBlank { obj.strArg("appName") }
+                .takeIf { it.isNotBlank() }
+            val resolvedX = obj.intArg("x") ?: obj.intArg("startX") ?: obj.intArg("fromX") ?: obj.intArg("x1")
+            val resolvedY = obj.intArg("y") ?: obj.intArg("startY") ?: obj.intArg("fromY") ?: obj.intArg("y1")
+            val resolvedX2 = obj.intArg("x2") ?: obj.intArg("endX") ?: obj.intArg("toX")
+            val resolvedY2 = obj.intArg("y2") ?: obj.intArg("endY") ?: obj.intArg("toY")
             result.add(
                 ChainedSubAction(
-                    subAgentName = "$prefix-${i + 1} ($actStr)",
+                    subAgentName = "$prefix-${i + 1} (${actType.name})",
                     action = actType,
-                    elementId = obj.intArg("elementId"),
-                    targetViewIdName = obj.strArg("targetViewIdName").takeIf { it.isNotBlank() },
-                    targetLabel = obj.strArg("targetLabel").takeIf { it.isNotBlank() },
-                    text = obj.strArg("text").takeIf { it.isNotBlank() },
-                    phoneNumber = obj.strArg("phoneNumber").takeIf { it.isNotBlank() },
-                    appNameOrPackage = obj.strArg("appNameOrPackage").takeIf { it.isNotBlank() },
+                    elementId = obj.intArg("elementId") ?: obj.intArg("id"),
+                    targetViewIdName = obj.strArg("targetViewIdName").ifBlank { obj.strArg("res_id") }.takeIf { it.isNotBlank() },
+                    targetLabel = obj.strArg("targetLabel").ifBlank { obj.strArg("target") }.ifBlank { obj.strArg("label") }.takeIf { it.isNotBlank() },
+                    text = resolvedText,
+                    phoneNumber = obj.strArg("phoneNumber").ifBlank { obj.strArg("phone") }.takeIf { it.isNotBlank() },
+                    appNameOrPackage = resolvedApp,
                     activityName = obj.strArg("activityName").takeIf { it.isNotBlank() },
                     intentAction = obj.strArg("intentAction").takeIf { it.isNotBlank() },
-                    url = obj.strArg("url").takeIf { it.isNotBlank() },
-                    direction = obj.strArg("direction").ifBlank { "DOWN" },
+                    url = obj.strArg("url").ifBlank { obj.strArg("link") }.takeIf { it.isNotBlank() },
+                    direction = resolvedDir,
                     scrollSteps = parsedScrollSteps,
-                    x = obj.intArg("x"),
-                    y = obj.intArg("y"),
-                    x2 = obj.intArg("x2"),
-                    y2 = obj.intArg("y2"),
-                    durationMs = obj.intArg("durationMs"),
+                    scrollPixels = parsedScrollPixels,
+                    x = resolvedX,
+                    y = resolvedY,
+                    x2 = resolvedX2,
+                    y2 = resolvedY2,
+                    durationMs = obj.intArg("durationMs") ?: obj.intArg("duration"),
                     width = obj.intArg("width"),
                     height = obj.intArg("height"),
                     highlightShape = obj.strArg("shape").takeIf { it.isNotBlank() },
                     spotlight = obj.boolArg("spotlight"),
-                    pressEnter = obj.boolArg("pressEnter"),
+                    pressEnter = obj.boolArg("pressEnter") || obj.boolArg("submit"),
                     waitSeconds = parsedWaitSecs,
                     waitUntilText = obj.strArg("waitUntilText").takeIf { it.isNotBlank() }
                 )
@@ -758,7 +840,16 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
                 val removeIndices = parseIntListArg(args, "removeMilestoneIndices")
                 val planChangeReason = args.strArg("planChangeReason")
 
-                val parsedBatch = parseLiveActionsJsonArray(args["actions"] as? JsonArray, prefix = batchPrefix)
+                val parsedBatchFromArray = parseLiveActionsJsonArray(args["actions"] as? JsonArray, prefix = batchPrefix)
+                val parsedBatch = if (parsedBatchFromArray.isNotEmpty()) {
+                    parsedBatchFromArray
+                } else {
+                    // Gracefully accept direct top-level action tool calls (e.g. `scroll`, `scroll_down`, `swipe`, `click`, `tap`, `type`, `back`, `home`, `open_app`, `key_press`)
+                    val synthMap = linkedMapOf<String, JsonElement>()
+                    synthMap["action"] = JsonPrimitive(toolName)
+                    args.forEach { (k, v) -> if (k != "actions") synthMap[k] = v }
+                    parseLiveActionsJsonArray(JsonArray(listOf(JsonObject(synthMap))), prefix = batchPrefix)
+                }
                 val first = parsedBatch.firstOrNull()
                 val decision = if (first != null) {
                     AgentActionDecision(
@@ -776,6 +867,7 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
                         url = first.url,
                         direction = first.direction,
                         scrollSteps = first.scrollSteps,
+                        scrollPixels = first.scrollPixels,
                         x = first.x,
                         y = first.y,
                         x2 = first.x2,

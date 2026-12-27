@@ -915,7 +915,7 @@ class TapMindAccessibilityService : AccessibilityService() {
                 }
                 if (!deferred.isCompleted) deferred.complete(null)
             }
-            withTimeoutOrNull(1100L) { deferred.await() }
+            withTimeoutOrNull(3500L) { deferred.await() }
         } finally {
             if (hideHudDuringCapture) {
                 OnScreenHudOverlay.setAllTemporarilyHiddenForClick(false)
@@ -2041,11 +2041,15 @@ class TapMindAccessibilityService : AccessibilityService() {
             scrollToBringFullPageElementIntoView(target)?.let { target = it }
         }
         val (liveNode, tapX, tapY) = resolveFreshTargetNodeAndHitPoint(target)
-        val physicalLongOk = dispatchTapGesture(tapX, tapY, durationMs = 560L)
+        val physicalLongOk = dispatchTapGesture(tapX, tapY, durationMs = 580L)
         if (physicalLongOk) {
             return true
         }
         return liveNode != null && liveNode.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
+    }
+
+    suspend fun longClickAtPoint(x: Float, y: Float, durationMs: Long = 580L): Boolean {
+        return dispatchTapGesture(x, y, durationMs = durationMs.coerceIn(480L, 1600L))
     }
 
     /**
@@ -2113,7 +2117,13 @@ class TapMindAccessibilityService : AccessibilityService() {
                 textToType
             )
         }
-        val setOk = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        var setOk = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (!setOk && textToType.isNotEmpty()) {
+            // Reliable fallback for WebView/Compose/custom inputs that ignore ACTION_SET_TEXT
+            copyToPhoneClipboard("TapMind Input", textToType)
+            delay(35L)
+            setOk = targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        }
 
         if (pressEnter) {
             delay(25L)
@@ -2150,32 +2160,52 @@ class TapMindAccessibilityService : AccessibilityService() {
     }
 
     private fun findLargestScrollableNode(root: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (root == null) return null
-        var bestNode: AccessibilityNodeInfo? = null
-        var bestArea = 0
+        return findScrollableNodesSorted(root, preferHorizontal = false).firstOrNull()
+    }
+
+    private fun findScrollableNodesSorted(
+        root: AccessibilityNodeInfo?,
+        preferHorizontal: Boolean
+    ): List<AccessibilityNodeInfo> {
+        if (root == null) return emptyList()
+        data class Candidate(val node: AccessibilityNodeInfo, val area: Int, val matchesAxis: Boolean, val hasExplicitScroll: Boolean)
+        val found = mutableListOf<Candidate>()
 
         fun walk(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 22) return
+            if (node == null || depth > 24) return
             if (!node.isVisibleToUser) return
-            val isScrollContainer = node.isScrollable ||
-                node.actionList.any {
-                    it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ||
-                        it.id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-                } ||
-                node.className?.toString()?.let { cls ->
-                    cls.contains("RecyclerView", ignoreCase = true) ||
-                        cls.contains("ScrollView", ignoreCase = true) ||
-                        cls.contains("ListView", ignoreCase = true) ||
-                        cls.contains("WebView", ignoreCase = true)
-                } == true
+            val cls = node.className?.toString().orEmpty()
+            val actionIds = node.actionList.map { it.id }.toSet()
+            val hasExplicitScroll = node.isScrollable ||
+                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD in actionIds ||
+                AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD in actionIds ||
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id in actionIds ||
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id in actionIds ||
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id in actionIds ||
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id in actionIds
+            val looksScrollContainer = hasExplicitScroll ||
+                cls.contains("RecyclerView", ignoreCase = true) ||
+                cls.contains("ScrollView", ignoreCase = true) ||
+                cls.contains("ListView", ignoreCase = true) ||
+                cls.contains("WebView", ignoreCase = true) ||
+                cls.contains("ViewPager", ignoreCase = true) ||
+                cls.contains("NestedScrollView", ignoreCase = true)
 
-            if (isScrollContainer) {
+            if (looksScrollContainer) {
                 val r = Rect()
                 node.getBoundsInScreen(r)
-                val area = r.width() * r.height()
-                if (area > bestArea) {
-                    bestArea = area
-                    bestNode = node
+                val area = r.width().coerceAtLeast(0) * r.height().coerceAtLeast(0)
+                if (r.width() > 80 && r.height() > 80 && area > 0) {
+                    val isHorizClass = cls.contains("Horizontal", ignoreCase = true) ||
+                        cls.contains("ViewPager", ignoreCase = true) ||
+                        AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id in actionIds ||
+                        AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id in actionIds
+                    val isVertClass = cls.contains("Vertical", ignoreCase = true) ||
+                        cls.contains("ScrollView", ignoreCase = true) && !cls.contains("Horizontal", ignoreCase = true) ||
+                        AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id in actionIds ||
+                        AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id in actionIds
+                    val matchesAxis = if (preferHorizontal) isHorizClass else (isVertClass || !isHorizClass)
+                    found.add(Candidate(node, area, matchesAxis, hasExplicitScroll))
                 }
             }
             for (i in 0 until node.childCount) {
@@ -2184,17 +2214,49 @@ class TapMindAccessibilityService : AccessibilityService() {
         }
 
         walk(root, 0)
-        return bestNode
+        return found
+            .sortedWith(
+                compareByDescending<Candidate> { it.matchesAxis }
+                    .thenByDescending { it.hasExplicitScroll }
+                    .thenByDescending { it.area }
+            )
+            .map { it.node }
+    }
+
+    private fun performDirectionalScrollActionOnNodes(
+        nodes: List<AccessibilityNodeInfo>,
+        dirUpper: String
+    ): Boolean {
+        val primaryActionId = when (dirUpper) {
+            "UP" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id
+            "DOWN" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id
+            "LEFT" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id
+            "RIGHT" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
+            else -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id
+        }
+        val fallbackActionId = if (dirUpper == "UP" || dirUpper == "LEFT") {
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        } else {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        }
+        for (node in nodes.take(6)) {
+            runCatching { node.refresh() }
+            val ids = node.actionList.map { it.id }.toSet()
+            if (primaryActionId in ids && runCatching { node.performAction(primaryActionId) }.getOrDefault(false)) {
+                return true
+            }
+            if (fallbackActionId in ids && runCatching { node.performAction(fallbackActionId) }.getOrDefault(false)) {
+                return true
+            }
+        }
+        return false
     }
 
     /**
-     * AI-Controlled Zero-Skip Zero-Fling Scroll:
-     * - Moves cleanly within ONE visible viewport (~76%-78% of the active scrollable container height)
-     *   so ~22%-24% edge overlap is always preserved and ZERO items are ever skipped off-screen.
-     * - Targets the exact bounds of `findLargestScrollableNode` when present so split-pane/dialog lists
-     *   scroll reliably without touching headers or navigation bars.
-     * - Uses a 2-phase Drag + Hold-Brake gesture (`willContinue = true` -> `continueStroke` hold at end point)
-     *   so finger velocity drops to ~0 px/s before lift-off (ZERO uncontrolled fling!).
+     * AI-Controlled Reliable 4-Direction Scroll (`DOWN`, `UP`, `LEFT`, `RIGHT`):
+     * - Uses a single smooth GestureDescription swipe (avoids OEM `continueStroke` cancellations on Android 12–16).
+     * - Safely stays clear of edge-to-edge status & gesture navigation bars.
+     * - Falls back cleanly across full-screen center swipe AND directional accessibility scroll actions on all scrollable containers.
      */
     suspend fun performScrollGesture(
         direction: String,
@@ -2204,96 +2266,124 @@ class TapMindAccessibilityService : AccessibilityService() {
         val dm = resources.displayMetrics
         val w = dm.widthPixels.toFloat().coerceAtLeast(320f)
         val h = dm.heightPixels.toFloat().coerceAtLeast(480f)
-        val dirUpper = direction.uppercase().trim()
-
-        val activeScrollable = findLargestScrollableNode(rootInActiveWindow)
-        val containerRect = Rect().also { rect ->
-            activeScrollable?.getBoundsInScreen(rect)
+        val rawDir = direction.uppercase().trim()
+        val dirUpper = when {
+            rawDir.contains("UP") || rawDir == "BACKWARD" || rawDir == "TOP" -> "UP"
+            rawDir.contains("LEFT") -> "LEFT"
+            rawDir.contains("RIGHT") -> "RIGHT"
+            else -> "DOWN"
         }
-        val hasValidContainer = containerRect.width() > 80 && containerRect.height() > 160
-        val safeLeft = if (hasValidContainer) containerRect.left.toFloat().coerceIn(24f, w - 120f) else w * 0.10f
-        val safeRight = if (hasValidContainer) containerRect.right.toFloat().coerceIn(safeLeft + 96f, w - 24f) else w * 0.90f
-        val safeTop = if (hasValidContainer) containerRect.top.toFloat().coerceIn(110f, h - 220f) else h * 0.16f
-        val safeBottom = if (hasValidContainer) containerRect.bottom.toFloat().coerceIn(safeTop + 180f, h - 90f) else h * 0.84f
+        val preferHorizontal = dirUpper == "LEFT" || dirUpper == "RIGHT"
+        val stepsToRun = scrollSteps.coerceIn(1, 3)
+        var anyMoved = false
 
-        val centerX = ((safeLeft + safeRight) * 0.5f).coerceIn(32f, w - 32f)
-        val centerY = ((safeTop + safeBottom) * 0.5f).coerceIn(140f, h - 110f)
-        val viewportW = (safeRight - safeLeft).coerceAtLeast(120f)
-        val viewportH = (safeBottom - safeTop).coerceAtLeast(220f)
-
-        // Cap displacement in a single turn to <= 1 safe overlapping viewport (~78% visible span, ~22% preserved overlap).
-        // Even if scrollSteps > 1 was passed, execute 1 controlled overlapping viewport drag so AI inspects fresh UI first.
-        @Suppress("UNUSED_VARIABLE")
-        val enforcedSingleViewportStep = scrollSteps.coerceIn(1, 1)
-        val maxSingleViewportSpanV = minOf(viewportH * 0.80f, h * 0.78f).coerceAtLeast(220f)
-        val defaultOverlapSpanV = minOf(viewportH * 0.78f, h * 0.74f).coerceAtLeast(200f)
-        val requestedSpanV = if (scrollPixels != null && scrollPixels > 0) {
-            scrollPixels.toFloat().coerceIn(180f, maxSingleViewportSpanV)
-        } else {
-            defaultOverlapSpanV
-        }
-        val usableVerticalSpan = (safeBottom - safeTop - 40f).coerceAtLeast(180f)
-        val spanV = minOf(requestedSpanV, usableVerticalSpan)
-
-        val maxHorizontalSpan = minOf(viewportW * 0.78f, w * 0.76f).coerceAtLeast(140f)
-        val usableHorizontalSpan = (safeRight - safeLeft - 36f).coerceAtLeast(140f)
-        val spanH = minOf(
-            if (scrollPixels != null && scrollPixels > 0) scrollPixels.toFloat().coerceIn(140f, maxHorizontalSpan) else maxHorizontalSpan,
-            usableHorizontalSpan
-        )
-
-        val (startX, startY, endX, endY) = when (dirUpper) {
-            "UP" -> {
-                val dragStartY = (safeTop + 20f).coerceIn(110f, safeBottom - 160f)
-                val dragEndY = (dragStartY + spanV).coerceAtMost(safeBottom - 16f)
-                listOf(centerX, dragStartY, centerX, dragEndY)
+        for (stepIdx in 0 until stepsToRun) {
+            val activeRoot = rootInActiveWindow
+            val candidates = findScrollableNodesSorted(activeRoot, preferHorizontal = preferHorizontal)
+            val activeScrollable = candidates.firstOrNull()
+            val containerRect = Rect().also { rect ->
+                activeScrollable?.getBoundsInScreen(rect)
             }
-            "LEFT" -> {
-                val dragStartX = (safeRight - 20f).coerceIn(safeLeft + 120f, w - 24f)
-                val dragEndX = (dragStartX - spanH).coerceAtLeast(safeLeft + 20f)
-                listOf(dragStartX, centerY, dragEndX, centerY)
-            }
-            "RIGHT" -> {
-                val dragStartX = (safeLeft + 20f).coerceIn(24f, safeRight - 120f)
-                val dragEndX = (dragStartX + spanH).coerceAtMost(safeRight - 20f)
-                listOf(dragStartX, centerY, dragEndX, centerY)
-            }
-            else -> {
-                val dragStartY = (safeBottom - 20f).coerceIn(safeTop + 160f, h - 90f)
-                val dragEndY = (dragStartY - spanV).coerceAtLeast(safeTop + 16f)
-                listOf(centerX, dragStartY, centerX, dragEndY)
-            }
-        }
+            val hasValidContainer = containerRect.width() > 100 && containerRect.height() > 160
+            val navSafeBottom = (h - 140f).coerceAtLeast(h * 0.78f)
+            val statusSafeTop = 140f.coerceAtMost(h * 0.22f)
+            val safeLeft = if (hasValidContainer) containerRect.left.toFloat().coerceIn(36f, w - 160f) else w * 0.12f
+            val safeRight = if (hasValidContainer) containerRect.right.toFloat().coerceIn(safeLeft + 120f, w - 36f) else w * 0.88f
+            val safeTop = if (hasValidContainer) containerRect.top.toFloat().coerceIn(statusSafeTop, navSafeBottom - 200f) else h * 0.20f
+            val safeBottom = if (hasValidContainer) containerRect.bottom.toFloat().coerceIn(safeTop + 180f, navSafeBottom) else h * 0.80f
 
-        val beforeFingerprint = latestSnapshotElements.values.take(25).joinToString("|") { "${it.label}@${it.centerY / 16}" }
-        val scrollMarker = captureUiEventMarker()
-        val gestureOk = dispatchZeroFlingControlledDrag(
-            startX = startX,
-            startY = startY,
-            endX = endX,
-            endY = endY
-        )
+            val centerX = ((safeLeft + safeRight) * 0.5f).coerceIn(48f, w - 48f)
+            val centerY = ((safeTop + safeBottom) * 0.5f).coerceIn(statusSafeTop + 40f, navSafeBottom - 40f)
+            val viewportW = (safeRight - safeLeft).coerceAtLeast(140f)
+            val viewportH = (safeBottom - safeTop).coerceAtLeast(200f)
 
-        awaitUiEventOrChangeFast(85L, sinceEventMarker = scrollMarker)
-        val afterSnap = captureScreenSnapshot()
-        val afterFingerprint = afterSnap.elements.take(25).joinToString("|") { "${it.label}@${it.centerY / 16}" }
-        if (gestureOk && beforeFingerprint != afterFingerprint) {
-            return true
-        }
+            val spanV = minOf(
+                if (scrollPixels != null && scrollPixels > 0) scrollPixels.toFloat().coerceIn(180f, viewportH * 0.78f) else viewportH * 0.68f,
+                (safeBottom - safeTop - 56f).coerceAtLeast(160f)
+            )
+            val spanH = minOf(
+                if (scrollPixels != null && scrollPixels > 0) scrollPixels.toFloat().coerceIn(140f, viewportW * 0.78f) else viewportW * 0.70f,
+                (safeRight - safeLeft - 56f).coerceAtLeast(140f)
+            )
 
-        val scrollableNode = findLargestScrollableNode(rootInActiveWindow)
-        val actionId = if (dirUpper == "UP" || dirUpper == "LEFT") {
-            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-        } else {
-            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            val (startX, startY, endX, endY) = when (dirUpper) {
+                "UP" -> {
+                    val sy = (centerY - spanV * 0.45f).coerceIn(safeTop + 28f, safeBottom - 160f)
+                    val ey = (sy + spanV).coerceAtMost(safeBottom - 28f)
+                    listOf(centerX, sy, centerX, ey)
+                }
+                "LEFT" -> {
+                    // Scroll LEFT = reveal content to the right / swipe finger left OR match swipe intuition cleanly:
+                    // Follow same convention as existing screen coordinates (RIGHT finger -> left content, LEFT finger -> right content).
+                    val sx = (centerX + spanH * 0.45f).coerceIn(safeLeft + 140f, safeRight - 28f)
+                    val ex = (sx - spanH).coerceAtLeast(safeLeft + 28f)
+                    listOf(sx, centerY, ex, centerY)
+                }
+                "RIGHT" -> {
+                    val sx = (centerX - spanH * 0.45f).coerceIn(safeLeft + 28f, safeRight - 140f)
+                    val ex = (sx + spanH).coerceAtMost(safeRight - 28f)
+                    listOf(sx, centerY, ex, centerY)
+                }
+                else -> {
+                    val sy = (centerY + spanV * 0.45f).coerceIn(safeTop + 160f, safeBottom - 28f)
+                    val ey = (sy - spanV).coerceAtLeast(safeTop + 28f)
+                    listOf(centerX, sy, centerX, ey)
+                }
+            }
+
+            val beforeFingerprint = latestSnapshotElements.values.take(30)
+                .joinToString("|") { "${it.label}@${it.centerX / 16},${it.centerY / 16}" }
+            val scrollMarker = captureUiEventMarker()
+
+            // Strategy 1: Reliable single-stroke smooth drag inside detected scrollable container
+            val gestureOk = dispatchZeroFlingControlledDrag(startX, startY, endX, endY)
+            awaitUiEventOrChangeFast(160L, sinceEventMarker = scrollMarker)
+            val afterSnap1 = captureScreenSnapshot()
+            val afterFp1 = afterSnap1.elements.take(30)
+                .joinToString("|") { "${it.label}@${it.centerX / 16},${it.centerY / 16}" }
+            if (gestureOk && afterFp1 != beforeFingerprint) {
+                anyMoved = true
+                continue
+            }
+
+            // Strategy 2: Native directional Accessibility scroll actions across ALL matching scrollable nodes
+            val actionMarker = captureUiEventMarker()
+            val freshCandidates = findScrollableNodesSorted(rootInActiveWindow, preferHorizontal = preferHorizontal)
+            val actionMoved = performDirectionalScrollActionOnNodes(freshCandidates, dirUpper)
+            if (actionMoved) {
+                awaitUiEventOrChangeFast(180L, sinceEventMarker = actionMarker)
+                captureScreenSnapshot()
+                anyMoved = true
+                continue
+            }
+
+            // Strategy 3: Full-screen center swipe fallback (recovers when container bounds were stale or an inner pager swallowed the first drag)
+            if (hasValidContainer) {
+                val fsMarker = captureUiEventMarker()
+                val fsCenterX = w * 0.5f
+                val fsCenterY = h * 0.52f
+                val (fsx, fsy, fex, fey) = when (dirUpper) {
+                    "UP" -> listOf(fsCenterX, h * 0.28f, fsCenterX, h * 0.76f)
+                    "LEFT" -> listOf(w * 0.82f, fsCenterY, w * 0.18f, fsCenterY)
+                    "RIGHT" -> listOf(w * 0.18f, fsCenterY, w * 0.82f, fsCenterY)
+                    else -> listOf(fsCenterX, h * 0.76f, fsCenterX, h * 0.28f)
+                }
+                val fsOk = dispatchCustomSwipeGesture(fsx, fsy, fex, fey, durationMs = 380L)
+                awaitUiEventOrChangeFast(160L, sinceEventMarker = fsMarker)
+                val afterSnap2 = captureScreenSnapshot()
+                val afterFp2 = afterSnap2.elements.take(30)
+                    .joinToString("|") { "${it.label}@${it.centerX / 16},${it.centerY / 16}" }
+                if (fsOk && afterFp2 != beforeFingerprint) {
+                    anyMoved = true
+                    continue
+                }
+            }
+
+            // Nothing moved on this step (likely reached end/edge of scrollable content)
+            if (stepIdx > 0 || !gestureOk) break
+            break
         }
-        val fallbackMarker = captureUiEventMarker()
-        val fallbackMoved = scrollableNode?.performAction(actionId) == true
-        if (fallbackMoved) {
-            awaitUiEventOrChangeFast(85L, sinceEventMarker = fallbackMarker)
-            captureScreenSnapshot()
-        }
-        return fallbackMoved
+        return anyMoved
     }
 
     suspend fun scrollToFindText(
@@ -2336,8 +2426,8 @@ class TapMindAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Dispatches a fast, smooth drag (300ms) followed seamlessly by an 85ms stationary brake (`continueStroke`)
-     * at the end coordinate before finger-up so Android's `VelocityTracker` records ~0 velocity (ZERO fling!).
+     * Dispatches a single reliable smooth drag stroke (380ms) with subtle tail hold path.
+     * Avoids chained `continueStroke` calls which frequently cancel silently on Android 12–16 OEM skins.
      */
     private suspend fun dispatchZeroFlingControlledDrag(
         startX: Float,
@@ -2345,80 +2435,22 @@ class TapMindAccessibilityService : AccessibilityService() {
         endX: Float,
         endY: Float
     ): Boolean {
+        val dm = resources.displayMetrics
+        val maxW = (dm.widthPixels - 8).coerceAtLeast(16).toFloat()
+        val maxH = (dm.heightPixels - 8).coerceAtLeast(16).toFloat()
+        val sx = startX.coerceIn(8f, maxW)
+        val sy = startY.coerceIn(8f, maxH)
+        val ex = endX.coerceIn(8f, maxW)
+        val ey = endY.coerceIn(8f, maxH)
         val dragPath = Path().apply {
-            moveTo(startX, startY)
-            lineTo(endX, endY)
+            moveTo(sx, sy)
+            // Smooth linear travel followed by slight deceleration tail inside a single stroke
+            lineTo(sx + (ex - sx) * 0.92f, sy + (ey - sy) * 0.92f)
+            lineTo(ex, ey)
         }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            val stroke = GestureDescription.StrokeDescription(dragPath, 0L, 380L)
-            val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            return dispatchGestureAwait(gesture, hideHudForGesture = true)
-        }
-
-        val dragStroke = GestureDescription.StrokeDescription(dragPath, 0L, 300L, true)
-        val dragGesture = GestureDescription.Builder().addStroke(dragStroke).build()
-
-        val brakePath = Path().apply {
-            moveTo(endX, endY)
-            lineTo(endX, endY + 0.5f)
-        }
-        val brakeStroke = dragStroke.continueStroke(brakePath, 0L, 85L, false)
-        val brakeGesture = GestureDescription.Builder().addStroke(brakeStroke).build()
-
-        isAiDispatchingGesture = true
-        val hudDetachedNow = (hudOverlay?.setTemporarilyHiddenForClick(true) == true) or
-            TapMindScreenHighlightOverlay.setAllTemporarilyHidden(true)
-        return try {
-            if (hudDetachedNow) {
-                delay(32L)
-            }
-            val dragDeferred = CompletableDeferred<Boolean>()
-            val dragDispatched = dispatchGesture(
-                dragGesture,
-                object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        dragDeferred.complete(true)
-                    }
-
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        dragDeferred.complete(false)
-                    }
-                },
-                null
-            )
-            val dragCompleted = dragDispatched && (withTimeoutOrNull(1800L) { dragDeferred.await() } == true)
-            if (!dragCompleted) {
-                return false
-            }
-
-            // Seamlessly hold/brake at endX, endY for 85ms before lifting finger -> 0 fling velocity!
-            val brakeDeferred = CompletableDeferred<Boolean>()
-            val brakeDispatched = dispatchGesture(
-                brakeGesture,
-                object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        lastAiGestureEndUptimeMs = android.os.SystemClock.uptimeMillis()
-                        brakeDeferred.complete(true)
-                    }
-
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        lastAiGestureEndUptimeMs = android.os.SystemClock.uptimeMillis()
-                        brakeDeferred.complete(false)
-                    }
-                },
-                null
-            )
-            val brakeCompleted = brakeDispatched && (withTimeoutOrNull(1200L) { brakeDeferred.await() } == true)
-            if (brakeCompleted) {
-                delay(35L)
-            }
-            brakeCompleted
-        } finally {
-            lastAiGestureEndUptimeMs = android.os.SystemClock.uptimeMillis()
-            isAiDispatchingGesture = false
-            hudOverlay?.setTemporarilyHiddenForClick(false)
-            TapMindScreenHighlightOverlay.setAllTemporarilyHidden(false)
-        }
+        val stroke = GestureDescription.StrokeDescription(dragPath, 0L, 420L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGestureAwait(gesture, hideHudForGesture = true)
     }
 
     /**
@@ -2477,7 +2509,7 @@ class TapMindAccessibilityService : AccessibilityService() {
         return when {
             key == "BACK" -> if (performGlobalAction(GLOBAL_ACTION_BACK)) "Pressed BACK" else "Failed BACK"
             key == "HOME" -> if (performGlobalAction(GLOBAL_ACTION_HOME)) "Pressed HOME" else "Failed HOME"
-            key.contains("RECENT") || key.contains("OVERVIEW") ->
+            key.contains("RECENT") || key.contains("OVERVIEW") || key.contains("APP_SWITCH") ->
                 if (performGlobalAction(GLOBAL_ACTION_RECENTS)) "Opened Recents" else "Failed RECENTS"
             key.contains("QUICK") ->
                 if (performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)) "Opened Quick Settings" else "Failed QUICK_SETTINGS"
@@ -2493,7 +2525,7 @@ class TapMindAccessibilityService : AccessibilityService() {
                 if (performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)) "Locked Screen" else "Failed LOCK_SCREEN"
             key.contains("SCREENSHOT") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ->
                 if (performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)) "Captured Screenshot" else "Failed TAKE_SCREENSHOT"
-            key.contains("ENTER") || key.contains("SUBMIT") || key.contains("SEARCH") -> {
+            key.contains("ENTER") || key.contains("SUBMIT") || key.contains("SEARCH") || key == "GO" || key == "DONE" -> {
                 val root = rootInActiveWindow
                 val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                 val imeOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && focused != null) {

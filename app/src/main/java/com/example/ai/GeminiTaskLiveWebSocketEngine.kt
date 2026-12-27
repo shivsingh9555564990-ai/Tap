@@ -1135,18 +1135,34 @@ class GeminiTaskLiveWebSocketEngine(
 
     private fun sendRealtimeJpegChunk(ws: WebSocket, bitmap: Bitmap): Boolean {
         val b64 = encodeBitmapJpeg(bitmap) ?: return false
-        val payload = JSONObject().put(
-            "realtimeInput",
-            JSONObject().put(
-                "mediaChunks",
-                JSONArray().put(
-                    JSONObject()
-                        .put("mimeType", "image/jpeg")
-                        .put("data", b64)
+        // Attach the live screenshot inline as a user image part with turnComplete=false
+        // so even TEXT-modality Gemini Live sessions visibly inspect the image on the exact toolResponse turn (zero duplicate turns).
+        val inlinePayload = JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put(
+                    "turns",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put(
+                                "parts",
+                                JSONArray()
+                                    .put(
+                                        JSONObject().put(
+                                            "inlineData",
+                                            JSONObject()
+                                                .put("mimeType", "image/jpeg")
+                                                .put("data", b64)
+                                        )
+                                    )
+                                    .put(JSONObject().put("text", "LIVE_SCREENSHOT_ATTACHED: Visually inspect this screenshot together with the UI tree."))
+                            )
+                    )
                 )
-            )
+                .put("turnComplete", false)
         )
-        return ws.send(payload.toString())
+        return ws.send(inlinePayload.toString())
     }
 
     internal fun buildSetupPayloadJson(): String {
@@ -2521,22 +2537,23 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER
                                                 .put(
                                                     "properties",
                                                     JSONObject()
-                                                        .put("action", JSONObject().put("type", "STRING"))
+                                                        .put("action", JSONObject().put("type", "STRING").put("description", "One of: CLICK, LONG_CLICK, TYPE, SCROLL, SWIPE, TAP_XY, KEY_PRESS, OPEN_APP, OPEN_ACTIVITY, OPEN_URL, DIAL_NUMBER, SEND_SMS, SHARE_TEXT, CLIPBOARD_SET, CLIPBOARD_GET, MEDIA_CONTROL, SYSTEM_SETTINGS, DEVICE_UTILITY, PEEK_NOTIFICATIONS, INSPECT_APP, BACK, HOME, WAIT, HIGHLIGHT_SCREEN"))
                                                         .put("elementId", JSONObject().put("type", "INTEGER"))
-                                                        .put("targetLabel", JSONObject().put("type", "STRING"))
+                                                        .put("targetLabel", JSONObject().put("type", "STRING").put("description", "Visible label of button/input (for SCROLL, omit unless searching for a specific visible text item)."))
                                                         .put("targetViewIdName", JSONObject().put("type", "STRING"))
-                                                        .put("text", JSONObject().put("type", "STRING"))
+                                                        .put("text", JSONObject().put("type", "STRING").put("description", "Text to type, key name for KEY_PRESS, or optional visible target text to scroll to."))
                                                         .put("phoneNumber", JSONObject().put("type", "STRING"))
                                                         .put("appNameOrPackage", JSONObject().put("type", "STRING"))
                                                         .put("activityName", JSONObject().put("type", "STRING"))
                                                         .put("intentAction", JSONObject().put("type", "STRING"))
                                                         .put("url", JSONObject().put("type", "STRING"))
-                                                        .put("direction", JSONObject().put("type", "STRING"))
-                                                        .put("scrollSteps", JSONObject().put("type", "INTEGER"))
-                                                        .put("x", JSONObject().put("type", "INTEGER"))
-                                                        .put("y", JSONObject().put("type", "INTEGER"))
-                                                        .put("x2", JSONObject().put("type", "INTEGER"))
-                                                        .put("y2", JSONObject().put("type", "INTEGER"))
+                                                        .put("direction", JSONObject().put("type", "STRING").put("description", "For SCROLL or SWIPE: DOWN, UP, LEFT, or RIGHT."))
+                                                        .put("scrollSteps", JSONObject().put("type", "INTEGER").put("description", "Number of scroll swipes (1 to 3, default 1)."))
+                                                        .put("scrollPixels", JSONObject().put("type", "INTEGER").put("description", "Optional scroll distance in pixels."))
+                                                        .put("x", JSONObject().put("type", "INTEGER").put("description", "Start/tap X (normalized 0..1000)."))
+                                                        .put("y", JSONObject().put("type", "INTEGER").put("description", "Start/tap Y (normalized 0..1000)."))
+                                                        .put("x2", JSONObject().put("type", "INTEGER").put("description", "Swipe end X (normalized 0..1000)."))
+                                                        .put("y2", JSONObject().put("type", "INTEGER").put("description", "Swipe end Y (normalized 0..1000)."))
                                                         .put("durationMs", JSONObject().put("type", "INTEGER"))
                                                         .put("pressEnter", JSONObject().put("type", "BOOLEAN"))
                                                         .put("waitSeconds", JSONObject().put("type", "INTEGER"))
@@ -2726,7 +2743,7 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER
             arr.put(
                 fnDecl(
                     name = "inspect_screen_vision",
-                    description = "Capture and visually inspect a live screenshot ONLY when UI text tree is insufficient.",
+                    description = "Capture and visually inspect a live annotated screenshot whenever YOU decide seeing the screen will help (during planning, checking images/icons/layout/colors/charts, verifying visual state, or when text UI alone isn't enough).",
                     parameters = JSONObject()
                         .put("type", "OBJECT")
                         .put("properties", JSONObject().put("reason", JSONObject().put("type", "STRING")))
