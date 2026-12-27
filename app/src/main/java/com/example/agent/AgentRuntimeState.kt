@@ -426,7 +426,10 @@ object AgentRuntimeState {
             if (prefs.getString(KEY_TASK_SUB_MODE, "") != TaskSubMode.EXECUTE_MODE.name) {
                 prefs.edit().putString(KEY_TASK_SUB_MODE, TaskSubMode.EXECUTE_MODE.name).apply()
             }
-            val savedTaskTestingBypass = prefs.getBoolean(KEY_TASK_MODE_TESTING_BYPASS, false)
+            val savedTaskTestingBypass = false
+            if (prefs.contains(KEY_TASK_MODE_TESTING_BYPASS)) {
+                prefs.edit().remove(KEY_TASK_MODE_TESTING_BYPASS).apply()
+            }
 
             val map = linkedMapOf<String, String>()
             runCatching {
@@ -561,14 +564,14 @@ object AgentRuntimeState {
         }
     }
 
-    fun setTaskModeTestingBypass(context: Context, enabled: Boolean) {
+    fun setTaskModeTestingBypass(context: Context, @Suppress("UNUSED_PARAMETER") enabled: Boolean) {
         ensureVaultLoaded(context)
-        _state.value = _state.value.copy(isTaskModeTestingBypassEnabled = enabled)
+        _state.value = _state.value.copy(isTaskModeTestingBypassEnabled = false)
         runCatching {
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putBoolean(KEY_TASK_MODE_TESTING_BYPASS, enabled)
+                .remove(KEY_TASK_MODE_TESTING_BYPASS)
                 .apply()
         }
     }

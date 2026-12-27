@@ -126,8 +126,7 @@ class TapMindAgentService : Service() {
         )
     }
     private fun isTaskModeUnlocked(): Boolean {
-        return bandManager.refreshState().isAppUnlockedForBand ||
-            AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled
+        return bandManager.refreshState().isAppUnlockedForBand
     }
 
     private fun isExecuteModeSilentNow(): Boolean {
@@ -153,11 +152,6 @@ class TapMindAgentService : Service() {
     private val bandDisconnectKillListener: () -> Unit = {
         bandTapHandler.post {
             val runtimeSnapshotNow = AgentRuntimeState.state.value
-            if (runtimeSnapshotNow.isTaskModeTestingBypassEnabled &&
-                runtimeSnapshotNow.activeAppMode == TapMindAppMode.TASK_MODE
-            ) {
-                return@post
-            }
             val existingSession = activeLoopSession
             val runtimeStatus = runtimeSnapshotNow.status
             val hadActiveTask = !isHardKilledByUser && (
@@ -594,24 +588,12 @@ class TapMindAgentService : Service() {
         provisionOfflineVoiceModelsInBackground(forceRetryDownload = false)
     }
 
-    private fun provisionOfflineVoiceModelsInBackground(forceRetryDownload: Boolean) {
+    private fun provisionOfflineVoiceModelsInBackground(@Suppress("UNUSED_PARAMETER") forceRetryDownload: Boolean) {
         serviceScope.launch(Dispatchers.IO) {
-            val ready = OfflineVoskModelManager.ensureModelsProvisioned(
-                context = applicationContext,
-                forceRetryDownload = forceRetryDownload
-            )
-            if (ready) {
-                withContext(Dispatchers.Main) {
-                    val stNow = AgentRuntimeState.state.value
-                    if (!isHardKilledByUser &&
-                        stNow.activationMode == BandActivationMode.WAKE_WORD &&
-                        stNow.isHeyMindWakeWordEnabled &&
-                        !stNow.isListeningVoice &&
-                        !stNow.isRecordingLecture
-                    ) {
-                        voiceController.refreshWakeEngineAfterOfflineModelDownload()
-                    }
-                }
+            // Remove any leftover downloaded Vosk model files from previous builds.
+            runCatching {
+                val legacyDir = java.io.File(applicationContext.filesDir, "tapmind_vosk_models")
+                if (legacyDir.exists()) legacyDir.deleteRecursively()
             }
             if (TapMindUtilityEngine.isNetworkOnline(applicationContext)) {
                 runCatching { normalLiveWsEngine.connect() }

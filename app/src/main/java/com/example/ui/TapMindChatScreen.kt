@@ -440,7 +440,6 @@ fun TapMindChatScreen(
         var count = displayedMessages.size
         if (!isNormalTab) {
             count += 1 // quick control dock only (Task Mode is Execute-only)
-            if (!bandState.isAppUnlockedForBand) count += 1 // testing bypass card
         }
         if (liveState.pendingUpfrontInputs != null) count += 1
         if (displayedMessages.isEmpty() && !hasPartialPreview) count += 1 // empty welcome state
@@ -1011,15 +1010,6 @@ fun TapMindChatScreen(
                                         )
                                     }
 
-                                    if (!bandState.isAppUnlockedForBand) {
-                                        item(key = "task_testing_bypass_card") {
-                                            TaskModeTestingBypassCard(
-                                                enabled = liveState.isTaskModeTestingBypassEnabled,
-                                                onToggle = { viewModel.setTaskModeTestingBypass(it) }
-                                            )
-                                        }
-                                    }
-
                                 }
 
                                 val prompt = liveState.pendingUpfrontInputs
@@ -1084,7 +1074,7 @@ fun TapMindChatScreen(
                                             ) {
                                                 Text(
                                                     text = if (isOfflineSpeechLive) {
-                                                        "🎙️ Live Offline Text (${liveState.offlineSpeechActiveLang.code.uppercase()}) — 2nd Click = Instant Send"
+                                                        "🎙️ Listening (Phone Mic) — 2nd Click = Send"
                                                     } else {
                                                         "⚡ ${com.example.ai.AiProviderConfigStore.detectProviderLabel(providerConfig)} (${liveState.normalLiveWsModel.ifBlank { providerConfig.selectedModel }})"
                                                     },
@@ -2961,11 +2951,28 @@ private fun ChatMessageItem(
                         )
                     }
 
-                    Text(
-                        text = message.text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    val extractedImages = remember(message.text) {
+                        extractImageUrlsFromText(message.text)
+                    }
+                    val displayText = remember(message.text, extractedImages) {
+                        if (extractedImages.any { it.isMarkdownImage }) {
+                            stripRenderedMarkdownImages(message.text)
+                        } else {
+                            message.text
+                        }
+                    }
+
+                    if (displayText.isNotBlank()) {
+                        Text(
+                            text = displayText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
+                    if (extractedImages.isNotEmpty()) {
+                        ChatMessageImageCards(images = extractedImages)
+                    }
 
                     if (suggestions.isNotEmpty()) {
                         Column(

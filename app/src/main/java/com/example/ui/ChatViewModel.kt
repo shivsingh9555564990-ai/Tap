@@ -226,9 +226,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                com.example.agent.OfflineVoskModelManager.loadInstalledModelsFromDiskSync(getApplication())
-            }
-            runCatching {
                 repository.ensureActiveSessionInitialized()
                 repository.ensureActiveNormalSessionInitialized()
                 val initEpoch = configMutationEpoch.get()
@@ -331,8 +328,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun isTaskModeUnlocked(): Boolean {
-        return bandManager.refreshState().isAppUnlockedForBand ||
-            AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled
+        return bandManager.refreshState().isAppUnlockedForBand
     }
 
     // Dual-Mode, Auto-Routing & Persistent Normal Live WebSocket Controls
@@ -348,19 +344,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         TapMindAgentService.switchTaskSubMode(getApplication(), TaskSubMode.EXECUTE_MODE)
     }
 
-    fun setTaskModeTestingBypass(enabled: Boolean) {
-        AgentRuntimeState.setTaskModeTestingBypass(getApplication(), enabled)
+    fun setTaskModeTestingBypass(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
+        AgentRuntimeState.setTaskModeTestingBypass(getApplication(), false)
         AgentRuntimeState.update {
             it.copy(
-                lastBandHubFeedback = if (enabled) {
-                    "🧪 Band-Free Task Testing ON — Ab Mini boost 4 ke bina Task Mode Plan & Execute test kar sakte hain!"
-                } else {
-                    "🔒 Band-Free Task Testing OFF — Task Mode ke liye bhi Mini boost 4 lock active."
-                }
+                lastBandHubFeedback = "🔒 Task Mode sirf Mini boost 4 smart band connect hone par unlock hoga."
             )
-        }
-        if (enabled) {
-            TapMindAgentService.prewarmTaskLiveSocket(getApplication())
         }
     }
 
@@ -419,9 +408,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun downloadOrRefreshOfflineVoiceModels() {
-        com.example.agent.TapMindAgentService.downloadOfflineVoiceModels(getApplication())
         AgentRuntimeState.update {
-            it.copy(lastBandHubFeedback = "⬇️ Offline Vosk Speech Engine डाउनलोड / वेरिफाई हो रहा है...")
+            it.copy(lastBandHubFeedback = "🎙️ Phone ka normal built-in mic SpeechRecognizer active hai.")
         }
     }
 

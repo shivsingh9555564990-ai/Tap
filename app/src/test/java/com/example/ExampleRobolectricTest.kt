@@ -306,11 +306,11 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `task mode testing bypass and submode persist cleanly across runtime state`() {
+    fun `task mode testing bypass stays permanently disabled and submode persists`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         com.example.agent.AgentRuntimeState.setTaskModeTestingBypass(context, true)
         com.example.agent.AgentRuntimeState.setTaskSubMode(context, com.example.agent.TaskSubMode.EXECUTE_MODE)
-        assertTrue(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
         assertEquals(
             com.example.agent.TaskSubMode.EXECUTE_MODE,
             com.example.agent.AgentRuntimeState.state.value.taskSubMode

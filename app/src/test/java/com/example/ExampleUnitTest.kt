@@ -2396,59 +2396,33 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun offlineVoskPipeline_extractsJsonPartialsResolvesLanguageAndDetectsSpeechEnergy() {
-        // 1. JSON text & partial extraction
-        assertEquals(
-            "हे माइंड टाइम बताओ",
-            com.example.agent.OfflineVoskModelManager.extractVoskText("""{"text" : "  हे माइंड टाइम बताओ  "}""")
-        )
-        assertEquals(
-            "क्रोम ओपन करो",
-            com.example.agent.OfflineVoskModelManager.extractVoskPartial("""{"partial" : "क्रोम ओपन करो"}""")
-        )
-        assertEquals("", com.example.agent.OfflineVoskModelManager.extractVoskText(""))
-        assertEquals("", com.example.agent.OfflineVoskModelManager.extractVoskPartial("not-json"))
+    fun chatImageExtractor_extractsMarkdownAndDirectImageLinksWithoutHardcoding() {
+        val sample = """
+            Ye raha tumhara photo:
+            ![Sunset view](https://cdn.example.org/photos/sunset.jpg?w=1080)
+            Aur ek direct image: https://assets.myhost.dev/output/cat_image.webp.
+            Format hint link: https://api.customserver.ai/render?id=42&format=png
+            Normal webpage (ignore): https://example.com/articles/hello-world
+            Duplicate link (dedupe): https://assets.myhost.dev/output/cat_image.webp
+        """.trimIndent()
 
-        // 2. Wake grammar includes [unk] rejection token & target wake phrases
-        val enGrammar = com.example.agent.OfflineVoskModelManager.wakeGrammarFor(com.example.agent.OfflineVoiceLanguage.ENGLISH_IN)
-        val hiGrammar = com.example.agent.OfflineVoskModelManager.wakeGrammarFor(com.example.agent.OfflineVoiceLanguage.HINDI)
-        assertTrue(enGrammar.contains("hey mind") && enGrammar.contains("[unk]"))
-        assertTrue(hiGrammar.contains("हे माइंड") && hiGrammar.contains("[unk]"))
+        val extracted = com.example.ui.extractImageUrlsFromText(sample)
+        assertEquals(3, extracted.size)
+        assertEquals("https://cdn.example.org/photos/sunset.jpg?w=1080", extracted[0].url)
+        assertEquals("Sunset view", extracted[0].altText)
+        assertTrue(extracted[0].isMarkdownImage)
+        assertEquals("https://assets.myhost.dev/output/cat_image.webp", extracted[1].url)
+        assertEquals("https://api.customserver.ai/render?id=42&format=png", extracted[2].url)
 
-        // 3. Translator direction overrides offline dictation language accurately
-        assertEquals(
-            com.example.agent.OfflineVoiceLanguage.HINDI,
-            com.example.agent.UnifiedOfflineAudioEngine.resolveOfflineLanguageForPtt(
-                userSelectedLang = com.example.agent.OfflineVoiceLanguage.HINDI,
-                translatorDirection = com.example.agent.TranslatorDirection.OFF
-            )
-        )
-        assertEquals(
-            com.example.agent.OfflineVoiceLanguage.ENGLISH_IN,
-            com.example.agent.UnifiedOfflineAudioEngine.resolveOfflineLanguageForPtt(
-                userSelectedLang = com.example.agent.OfflineVoiceLanguage.HINDI,
-                translatorDirection = com.example.agent.TranslatorDirection.EN_TO_HI
-            )
-        )
-        assertEquals(
-            com.example.agent.OfflineVoiceLanguage.HINDI,
-            com.example.agent.UnifiedOfflineAudioEngine.resolveOfflineLanguageForPtt(
-                userSelectedLang = com.example.agent.OfflineVoiceLanguage.ENGLISH_IN,
-                translatorDirection = com.example.agent.TranslatorDirection.HI_TO_EN
-            )
-        )
+        val stripped = com.example.ui.stripRenderedMarkdownImages(sample)
+        assertFalse(stripped.contains("![Sunset view]"))
+        assertTrue(stripped.contains("Ye raha tumhara photo:"))
+        assertTrue(stripped.contains("https://example.com/articles/hello-world"))
 
-        // 4. Speech energy gate distinguishes silence vs loud PCM-16 little-endian audio frame
-        val silentFrame = ByteArray(1600)
-        assertFalse(com.example.agent.UnifiedOfflineAudioEngine.hasSpeechEnergy(silentFrame, silentFrame.size))
+        // Plain text without links returns empty list cleanly
+        assertTrue(com.example.ui.extractImageUrlsFromText("Namaste, kaise ho?").isEmpty())
 
-        val speechFrame = ByteArray(1600)
-        // Little-endian PCM-16 sample = 2000 (0x07D0 -> low=0xD0, high=0x07)
-        speechFrame[0] = 0xD0.toByte()
-        speechFrame[1] = 0x07.toByte()
-        assertTrue(com.example.agent.UnifiedOfflineAudioEngine.hasSpeechEnergy(speechFrame, speechFrame.size))
-
-        // 5. Devanagari Vosk wake & utility matching
+        // Devanagari wake & utility matching remain intact
         val inlineHindiWake = TapMindVoiceController.detectHeyMindWakeWord("हे माइंड टाइम बताओ")
         assertTrue(inlineHindiWake.detected)
         assertEquals("टाइम बताओ", inlineHindiWake.inlineCommand)
