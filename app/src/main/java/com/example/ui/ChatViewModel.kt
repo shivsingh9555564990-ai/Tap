@@ -339,15 +339,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun selectAppMode(mode: TapMindAppMode) {
         AgentRuntimeState.setActiveAppMode(getApplication(), mode)
         if (mode == TapMindAppMode.TASK_MODE) {
-            if (!AgentRuntimeState.state.value.isActiveOrPaused) {
-                AgentRuntimeState.setTaskSubMode(getApplication(), TaskSubMode.PLAN_MODE)
-            }
+            AgentRuntimeState.setTaskSubMode(getApplication(), TaskSubMode.EXECUTE_MODE)
             TapMindAgentService.prewarmTaskLiveSocket(getApplication())
         }
     }
 
-    fun setTaskSubMode(subMode: TaskSubMode) {
-        TapMindAgentService.switchTaskSubMode(getApplication(), subMode)
+    fun setTaskSubMode(@Suppress("UNUSED_PARAMETER") subMode: TaskSubMode) {
+        TapMindAgentService.switchTaskSubMode(getApplication(), TaskSubMode.EXECUTE_MODE)
     }
 
     fun setTaskModeTestingBypass(enabled: Boolean) {
@@ -1401,15 +1399,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 selectAppMode(TapMindAppMode.NORMAL_MODE)
                 return
             }
-            com.example.band.LocalUtilityMatch.SwitchToPlanMode -> {
-                if (!isTaskModeUnlocked()) {
-                    postHardwareLockedChatFeedback(textToSend = textToSend, isNormalMode = false)
-                    return
-                }
-                selectAppMode(TapMindAppMode.TASK_MODE)
-                setTaskSubMode(TaskSubMode.PLAN_MODE)
-                return
-            }
+            com.example.band.LocalUtilityMatch.SwitchToPlanMode,
             com.example.band.LocalUtilityMatch.SwitchToExecuteMode -> {
                 if (!isTaskModeUnlocked()) {
                     postHardwareLockedChatFeedback(textToSend = textToSend, isNormalMode = false)
@@ -1516,32 +1506,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val runtimeSnap = AgentRuntimeState.state.value
-        if (runtimeSnap.taskSubMode == TaskSubMode.PLAN_MODE &&
-            TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute(
-                rawText = textToSend,
-                hasSavedPlan = runtimeSnap.taskPlanItems.isNotEmpty()
-            )
-        ) {
-            viewModelScope.launch {
-                repository.ensureActiveSessionInitialized()
-                repository.addUserMessage(textToSend)
-                setTaskSubMode(TaskSubMode.EXECUTE_MODE)
-            }
-            return
-        }
-
         val matchedUtility = TapMindUtilityEngine.matchLocalUtilityCommand(getApplication(), textToSend)
         if (matchedUtility != null) {
             when (matchedUtility) {
                 com.example.band.LocalUtilityMatch.SwitchToNormalMode -> {
                     selectAppMode(TapMindAppMode.NORMAL_MODE)
                 }
-                com.example.band.LocalUtilityMatch.SwitchToPlanMode -> {
-                    setTaskSubMode(TaskSubMode.PLAN_MODE)
-                }
+                com.example.band.LocalUtilityMatch.SwitchToPlanMode,
                 com.example.band.LocalUtilityMatch.SwitchToExecuteMode -> {
-                    setTaskSubMode(TaskSubMode.EXECUTE_MODE)
+                    selectAppMode(TapMindAppMode.TASK_MODE)
                 }
                 else -> sendNormalAiMessage(textToSend)
             }
@@ -1558,15 +1531,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 repository.ensureActiveSessionInitialized()
             }
             repository.addUserMessage(textToSend)
-            // Always route Task Mode messages to Plan Mode by default (even if previously in Execute Mode);
-            // Execute Mode only runs via explicit user approval or the Execute/Start Execute button.
-            if (AgentRuntimeState.state.value.taskSubMode != TaskSubMode.PLAN_MODE) {
-                AgentRuntimeState.setTaskSubMode(getApplication(), TaskSubMode.PLAN_MODE)
-            }
-            TapMindAgentService.sendPlanModeMessage(
+            AgentRuntimeState.setActiveAppMode(getApplication(), TapMindAppMode.TASK_MODE)
+            AgentRuntimeState.setTaskSubMode(getApplication(), TaskSubMode.EXECUTE_MODE)
+            TapMindAgentService.startTask(
                 context = getApplication(),
-                text = textToSend,
-                fromVoice = false
+                userCommand = textToSend,
+                fromNotification = false
             )
         }
     }

@@ -428,13 +428,10 @@ fun TapMindChatScreen(
 
     val coroutineScope = rememberCoroutineScope()
 
-    val isPlanThinkingNow = !isNormalTab &&
-        liveState.taskSubMode == TaskSubMode.PLAN_MODE &&
-        liveState.activeActionBadge.startsWith("PLANNING", ignoreCase = true)
+    val isPlanThinkingNow = false
     val hasPlanCardAtBottom = !isNormalTab && (
         liveState.taskPlanItems.isNotEmpty() ||
-            liveState.queuedPlanBatchesCount > 0 ||
-            isPlanThinkingNow
+            liveState.queuedPlanBatchesCount > 0
         )
 
     fun computeEstimatedLastListIndex(): Int {
@@ -442,7 +439,7 @@ fun TapMindChatScreen(
             (isNormalTab || liveState.isListeningVoice)
         var count = displayedMessages.size
         if (!isNormalTab) {
-            count += 2 // quick control dock + submode switcher
+            count += 1 // quick control dock only (Task Mode is Execute-only)
             if (!bandState.isAppUnlockedForBand) count += 1 // testing bypass card
         }
         if (liveState.pendingUpfrontInputs != null) count += 1
@@ -1023,15 +1020,6 @@ fun TapMindChatScreen(
                                         }
                                     }
 
-                                    item(key = "task_submode_switcher") {
-                                        TaskSubModeSwitcherBar(
-                                            currentSubMode = liveState.taskSubMode,
-                                            hasPlannedTasks = liveState.taskPlanItems.isNotEmpty(),
-                                            isExecuting = liveState.isActiveOrPaused,
-                                            onSelectSubMode = { viewModel.setTaskSubMode(it) },
-                                            onStartPlannedExecution = { viewModel.startPlannedExecution() }
-                                        )
-                                    }
                                 }
 
                                 val prompt = liveState.pendingUpfrontInputs
@@ -1124,10 +1112,7 @@ fun TapMindChatScreen(
                                             isExecuting = liveState.status == AgentRunStatus.RUNNING ||
                                                 liveState.status == AgentRunStatus.PLANNING,
                                             statusDetail = liveState.liveStatusLine,
-                                            showStartExecuteButton = liveState.taskSubMode == TaskSubMode.PLAN_MODE &&
-                                                liveState.taskPlanItems.any { it.status == TaskPlanStatus.PENDING } &&
-                                                !liveState.isActiveOrPaused &&
-                                                !isPlanThinkingNow,
+                                            showStartExecuteButton = false,
                                             onStartExecuteClick = { viewModel.startPlannedExecution() }
                                         )
                                     }
@@ -1577,12 +1562,14 @@ private fun TapMindQuickControlDock(
         }
 
         // Ultra-slim status line showing per-mode AI engine state
-        if (!isNormalTab && liveState.taskSubMode == TaskSubMode.PLAN_MODE) {
-            val planModelLabel = com.example.ai.AiProviderConfigStore.current().planBadgeLabel()
+        if (!isNormalTab) {
+            val activeModelName = com.example.ai.AiProviderConfig.shortModelDisplayName(
+                liveModel.ifBlank { com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL }
+            )
             Text(
-                text = "🧠 Task Mode (Plan • $planModelLabel • Pure TEXT • 0B Audio)",
+                text = "⚡ Task Mode • Gemini 4 Live ($activeModelName • Auto-Plan & Execute)",
                 style = MaterialTheme.typography.labelSmall,
-                color = TapMindCyan,
+                color = if (isLiveConnected) TapMindSuccessGreen else TapMindCyan,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 4.dp)

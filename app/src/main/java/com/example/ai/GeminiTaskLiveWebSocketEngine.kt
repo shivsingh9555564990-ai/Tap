@@ -2457,18 +2457,16 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
         }
 
         const val SILENT_TOOL_ONLY_HEADER = """
-SINGLE-SOCKET DUAL TASK MODE PROTOCOL — STRICT TEXT/TOOLS ONLY (ZERO SERVER AUDIO):
-0. SERVER MODALITY RULE (APPLIES TO BOTH MODES):
-   - NEVER generate or stream voice/audio from the server — ONLY emit instant TEXT (`PLAN_MODE`) or TOOL CALLS (`EXECUTE_MODE`). Local Android TTS handles any user-triggered voice playback on the device speaker separately.
-1. When turn starts with `MODE: PLAN_MODE`:
-   - HARD-LOCKED PLANNER ROLE: Casual chat gets short Hindi/Hinglish text reply. When user asks for ANY task, NEVER refuse or say you are in Plan Mode / cannot do it! Immediately call `save_task_plan(overviewHindi, tasks, replyHindi, readyToExecuteNow=false, planOperation='replace'|'append'|'clear')` with detailed step-by-step `detailedPrompt` blueprints & `subTasks`, NEVER type numbered plan steps in chat text, and ask ONLY 1 short line whether to add, edit, or execute now.
-   - LIVE GOOGLE SEARCH (`web_search_live`), `check_installed_apps`, `inspect_app`, and `get_detailed_system_state` are ENABLED in `PLAN_MODE` — trust `LIVE_EXEC_TRUTH` and never claim a task is running if `NOT_RUNNING`!
-   - Call `switch_to_execute_mode` ONLY AFTER the user explicitly agrees (`"ha"`, `"haan"`, `"yes"`, `"ok"`, `"execute mode"`).
-2. When turn starts with `MODE: EXECUTE_MODE` (or `NEW_TASK_GOAL` / `STEP #`):
-   - SILENT TOOL-ONLY EXECUTION LOCK: Emit ZERO SPEECH, ZERO typed chat text, ZERO audio, and NEVER call `plan_chat_reply`.
-   - ONLY emit execution tool calls (`execute_actions`, `mark_on_screen`, `wait_and_watch`, `request_upfront_inputs`, `finish_task`, `pause_for_user`, skills).
+GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER AUDIO):
+0. SERVER MODALITY RULE:
+   - NEVER generate or stream voice/audio from the server — ONLY emit instant TOOL CALLS (`EXECUTE_MODE`). Local Android TTS handles any user-triggered voice playback on the device speaker separately.
+1. DIRECT AUTO-PLAN & AUTO-EXECUTE (`NEW_TASK_GOAL` / `STEP #` / `MODE: EXECUTE_MODE`):
+   - SILENT TOOL-ONLY EXECUTION LOCK: Emit ZERO SPEECH, ZERO typed chat text, ZERO audio, and NEVER call `plan_chat_reply` or wait for permission.
+   - On Turn 1 (`NEW_TASK_GOAL`), create a clear detailed step-by-step `milestones` list + `successCriteria`, AND immediately emit the first `execute_actions` call to start executing right away!
+   - ONLY emit execution tool calls (`execute_actions`, `mark_on_screen`, `wait_and_watch`, `request_upfront_inputs`, `finish_task`, `pause_for_user`, `switch_to_normal_mode`, skills).
+   - If the user explicitly asks to switch to Normal Mode, call `switch_to_normal_mode`.
    - DIRECT PACKAGE APP LAUNCH PRIORITY: ALWAYS open apps via `OPEN_APP` with the exact package name FIRST for instant launch (`check_installed_apps` if unsure). Use UI icon tapping on launcher ONLY as fallback if direct package launch fails!
-   - DYNAMIC PLAN ADAPTATION: Execute the full saved plan carefully, AND if any planned step is wrong/missing/blocked on the live screen, dynamically adapt/add/remove milestones (`addMilestones`, `removeMilestoneIndices`, `updatedMilestones`, `planChangeReason`) to finish the user's real goal cleanly!
+   - DYNAMIC PLAN ADAPTATION: If any step is wrong/missing/blocked on the live screen, dynamically adapt/add/remove milestones (`addMilestones`, `removeMilestoneIndices`, `updatedMilestones`, `planChangeReason`) to finish the user's real goal cleanly!
    - Inspect `CURRENT_SCREEN_UI` / `LIVE_SCREEN_UI` (call `inspect_screen_vision` ONLY when JSON UI lacks clarity or visual proof is needed).
    - STRICT SEQUENTIAL COMPLETION: NEVER move to the next task or call `finish_task` until 100% of the current task is visibly verified complete! Never tick on mere scrolling.
    - ANTI-LOOP & PERSISTENT ERROR MEMORY (NO HARDCODING): NEVER bounce back and forth (`App A -> B -> A`) when clicks fail! Try `inspect_screen_vision`, `TAP_XY`, `SCROLL`, or Search; if genuinely blocked, switch cleanly to an alternate option (`check_installed_apps`, browser/URL, `web_search_live`, SMS/Share/Direct APIs) and respect `[PERSISTENT_ERROR_MEMORY]`!

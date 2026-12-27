@@ -1170,21 +1170,11 @@ class TapMindAgentService : Service() {
                 }
                 if (com.example.band.TapMindUtilityEngine.isSwitchToNormalModeCommand(cleanText)) {
                     switchTaskToNormalModeWithVoice(announceAloud = fromVoice)
-                } else if (com.example.band.TapMindUtilityEngine.isSwitchToPlanModeCommand(cleanText)) {
-                    switchToPlanMode(announceAloud = false)
                 } else {
-                    // Always route Task Mode messages through Plan Mode by default;
-                    // handlePlanModeUserTurn checks explicit Execute Mode approval before switching.
-                    if (stNow.taskSubMode != TaskSubMode.PLAN_MODE &&
-                        !com.example.band.TapMindUtilityEngine.hasExplicitPermissionToSwitchToExecute(
-                            rawText = cleanText,
-                            hasSavedPlan = stNow.taskPlanItems.isNotEmpty()
-                        )
-                    ) {
-                        AgentRuntimeState.setTaskSubMode(applicationContext, TaskSubMode.PLAN_MODE)
-                        persistentTaskPipe?.setTaskSubMode(TaskSubMode.PLAN_MODE)
-                    }
-                    handlePlanModeUserTurn(cleanText, fromVoice = fromVoice)
+                    AgentRuntimeState.setTaskSubMode(applicationContext, TaskSubMode.EXECUTE_MODE)
+                    persistentTaskPipe?.setTaskSubMode(TaskSubMode.EXECUTE_MODE)
+                    clearUserHardKillGate()
+                    launchAgentTask(cleanText, fromNotification = false)
                 }
             }
             else -> {
@@ -1432,22 +1422,22 @@ class TapMindAgentService : Service() {
                 }
             }
             ACTION_SWITCH_TASK_SUBMODE -> {
-                val rawMode = intent.getStringExtra(EXTRA_TASK_SUBMODE).orEmpty()
-                val targetSubMode = runCatching { TaskSubMode.valueOf(rawMode) }.getOrDefault(TaskSubMode.PLAN_MODE)
-                if (targetSubMode == TaskSubMode.EXECUTE_MODE) {
-                    if (!isTaskModeUnlocked()) return START_STICKY
-                    switchToExecuteModeAndRunIfReady(announceViaVoice = false)
-                } else {
-                    switchToPlanMode(announceAloud = false)
-                }
+                if (!isTaskModeUnlocked()) return START_STICKY
+                switchToExecuteModeAndRunIfReady(announceViaVoice = false)
             }
             ACTION_SEND_PLAN_MESSAGE -> {
                 if (!isTaskModeUnlocked()) return START_STICKY
                 val text = intent.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
                 val fromVoice = intent.getBooleanExtra(EXTRA_FROM_VOICE, false)
                 if (text.isNotBlank()) {
-                    clearUserHardKillGate()
-                    handlePlanModeUserTurn(text, fromVoice = fromVoice)
+                    if (com.example.band.TapMindUtilityEngine.isSwitchToNormalModeCommand(text)) {
+                        switchTaskToNormalModeWithVoice(announceAloud = fromVoice)
+                    } else {
+                        clearUserHardKillGate()
+                        AgentRuntimeState.setTaskSubMode(applicationContext, TaskSubMode.EXECUTE_MODE)
+                        persistentTaskPipe?.setTaskSubMode(TaskSubMode.EXECUTE_MODE)
+                        launchAgentTask(text, fromNotification = false)
+                    }
                 }
             }
             ACTION_START_PLANNED_EXECUTION -> {
@@ -2003,13 +1993,14 @@ class TapMindAgentService : Service() {
                 val pipe = acquireOrReusePersistentTaskPipe(endpoint, forceLiveWebSocket = true)
                     ?: throw IllegalStateException(com.example.ai.GeminiTaskLiveWebSocketEngine.missingGeminiTaskKeyGuidanceHindi())
                 val latencyMs = pipe.connect()
-                val currentSubMode = AgentRuntimeState.state.value.taskSubMode
+                val currentSubMode = TaskSubMode.EXECUTE_MODE
+                AgentRuntimeState.setTaskSubMode(applicationContext, currentSubMode)
                 pipe.setTaskSubMode(currentSubMode)
                 val modelUsed = extractConnectedModelFromPipe(
                     pipe,
                     fallback = com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL
                 )
-                val modeTag = if (currentSubMode == TaskSubMode.PLAN_MODE) "Plan Mode 🧠" else "Silent Execute ⚡"
+                val modeTag = "Silent Execute ⚡"
                 AgentRuntimeState.update {
                     it.copy(
                         isTaskLiveWsConnecting = false,
@@ -2018,7 +2009,7 @@ class TapMindAgentService : Service() {
                         taskLiveWsLatencyMs = latencyMs,
                         activeModel = "Gemini 4 Live ⚡",
                         liveStatusLine = "⚡ Gemini 4 Live (WS • ${latencyMs}ms) Ready — $modeTag",
-                        activeActionBadge = if (currentSubMode == TaskSubMode.PLAN_MODE) "PLAN MODE 🧠" else "EXECUTE ⚡"
+                        activeActionBadge = "EXECUTE ⚡"
                     )
                 }
                 chatRepository.addSystemMessage(
@@ -2056,13 +2047,11 @@ class TapMindAgentService : Service() {
             voiceController.stopHeyMindWakeWordAndReleaseMic(hardwareSettleDelayMs = 260L, temporaryPauseOnly = true)
             while (isActive && AgentRuntimeState.state.value.isTaskLiveWsConnected) {
                 val st = AgentRuntimeState.state.value
-                val isBusyOutsidePlan = st.taskSubMode != TaskSubMode.PLAN_MODE && (
-                    st.status == AgentRunStatus.RUNNING ||
-                        st.status == AgentRunStatus.PLANNING ||
-                        st.status == AgentRunStatus.ASKING_USER_VOICE ||
-                        (st.status == AgentRunStatus.PAUSED && !st.isTaskCompletedPaused)
-                    )
-                if (isBusyOutsidePlan || planJob?.isActive == true || st.isSpeaking || st.isRecordingLecture || st.isNormalAiResponding) {
+                val isBusyNow = st.status == AgentRunStatus.RUNNING ||
+                    st.status == AgentRunStatus.PLANNING ||
+                    st.status == AgentRunStatus.ASKING_USER_VOICE ||
+                    (st.status == AgentRunStatus.PAUSED && !st.isTaskCompletedPaused)
+                if (isBusyNow || planJob?.isActive == true || st.isSpeaking || st.isRecordingLecture || st.isNormalAiResponding) {
                     delay(450L)
                     continue
                 }
@@ -2075,17 +2064,17 @@ class TapMindAgentService : Service() {
                 val cleanSpoken = spoken?.trim().orEmpty()
                 if (handleLocalUtilityMatchIfAny(cleanSpoken)) {
                     delay(420L)
-                } else if (TapMindVoiceController.isValidVoiceUtterance(cleanSpoken)) {
-                    val subModeNow = AgentRuntimeState.state.value.taskSubMode
+                } else if (com.example.band.TapMindUtilityEngine.isSwitchToNormalModeCommand(cleanSpoken)) {
                     chatRepository.addUserMessage("🎙️ $cleanSpoken")
-                    if (subModeNow == TaskSubMode.PLAN_MODE) {
-                        handlePlanModeUserTurn(cleanSpoken, fromVoice = true)
-                        planJob?.join()
-                        delay(380L)
-                    } else {
-                        launchAgentTask(cleanSpoken, fromNotification = false)
-                        delay(450L)
-                    }
+                    switchTaskToNormalModeWithVoice(announceAloud = true)
+                    break
+                } else if (TapMindVoiceController.isValidVoiceUtterance(cleanSpoken)) {
+                    chatRepository.addUserMessage("🎙️ $cleanSpoken")
+                    clearUserHardKillGate()
+                    AgentRuntimeState.setTaskSubMode(applicationContext, TaskSubMode.EXECUTE_MODE)
+                    persistentTaskPipe?.setTaskSubMode(TaskSubMode.EXECUTE_MODE)
+                    launchAgentTask(cleanSpoken, fromNotification = false)
+                    delay(450L)
                 } else {
                     delay(320L)
                 }
@@ -2251,7 +2240,7 @@ class TapMindAgentService : Service() {
                 switchTaskToNormalModeWithVoice(announceAloud = true, updateFloatingReply = updateFloatingReply)
             }
             LocalUtilityMatch.SwitchToPlanMode -> {
-                switchToPlanMode(announceAloud = true, updateFloatingReply = updateFloatingReply)
+                switchToExecuteModeAndRunIfReady(announceViaVoice = false, updateFloatingReply = updateFloatingReply)
             }
             LocalUtilityMatch.SwitchToExecuteMode -> {
                 switchToExecuteModeAndRunIfReady(announceViaVoice = false, updateFloatingReply = updateFloatingReply)
@@ -3386,8 +3375,8 @@ class TapMindAgentService : Service() {
         normalAiJob?.cancel()
         normalAiJob = null
         AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.TASK_MODE)
-        AgentRuntimeState.setTaskSubMode(applicationContext, TaskSubMode.PLAN_MODE)
-        persistentTaskPipe?.setTaskSubMode(TaskSubMode.PLAN_MODE)
+        AgentRuntimeState.setTaskSubMode(applicationContext, TaskSubMode.EXECUTE_MODE)
+        persistentTaskPipe?.setTaskSubMode(TaskSubMode.EXECUTE_MODE)
         AgentRuntimeState.requestUiNavigation(AppNavigationTarget.TASK_AGENT)
         serviceScope.launch {
             runCatching { normalLiveWsEngine.disconnect() }
@@ -3435,26 +3424,14 @@ class TapMindAgentService : Service() {
     }
 
     private fun switchToPlanMode(
-        announceAloud: Boolean = false,
+        @Suppress("UNUSED_PARAMETER") announceAloud: Boolean = false,
         updateFloatingReply: Boolean = false
     ) {
-        AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.TASK_MODE)
-        AgentRuntimeState.setTaskSubMode(applicationContext, TaskSubMode.PLAN_MODE)
-        persistentTaskPipe?.setTaskSubMode(TaskSubMode.PLAN_MODE)
-        AgentRuntimeState.requestUiNavigation(AppNavigationTarget.TASK_AGENT)
-        val msg = "प्लान मोड चालू है — अब बिना फ़ोन छुए अपने सारे टास्क आराम से प्लान कर सकते हैं।"
-        AgentRuntimeState.update {
-            it.copy(
-                liveStatusLine = "🧠 Plan Mode Active • No Device Actions",
-                activeActionBadge = "PLAN MODE 🧠",
-                floatingReplyText = if (updateFloatingReply) msg else it.floatingReplyText,
-                floatingReplySeq = if (updateFloatingReply) it.floatingReplySeq + 1L else it.floatingReplySeq
-            )
-        }
-        if (updateFloatingReply) refreshFloatingOrbOverlayState()
-        serviceScope.launch {
-            chatRepository.addSystemMessage(text = "🧠 $msg", badge = "PLAN MODE 🧠")
-        }
+        // Plan Mode removed: Task Mode now runs strictly in Gemini 4 Live Execute Mode.
+        switchToExecuteModeAndRunIfReady(
+            announceViaVoice = false,
+            updateFloatingReply = updateFloatingReply
+        )
     }
 
     private fun switchToExecuteModeAndRunIfReady(
@@ -4773,9 +4750,9 @@ class TapMindAgentService : Service() {
 
             "switch_to_plan_mode" -> {
                 withContext(Dispatchers.Main) {
-                    switchToPlanMode(announceAloud = false)
+                    switchToExecuteModeAndRunIfReady(announceViaVoice = false)
                 }
-                okJson("Switched to Task Plan Mode cleanly.")
+                okJson("Switched to Task Mode (Execute Mode) cleanly.")
             }
 
             "switch_to_execute_mode" -> {
@@ -5294,8 +5271,10 @@ class TapMindAgentService : Service() {
                     )
                     LongTaskCheckpointStore.save(applicationContext, cp)
                     AgentRuntimeState.setLastTaskError("Step ${cp.stepNum}: $errMsg")
-                    if (activePlanExecutionIdx >= 0) {
-                        AgentRuntimeState.markTaskPlanItemFailed(activePlanExecutionIdx)
+                    val failCardIdx = if (activePlanExecutionIdx >= 0) activePlanExecutionIdx
+                        else if (AgentRuntimeState.state.value.taskPlanItems.isNotEmpty()) 0 else -1
+                    if (failCardIdx >= 0) {
+                        AgentRuntimeState.markTaskPlanItemFailed(failCardIdx)
                     }
                     val failNote = "Execute Mode FAILED/STOPPED at Step ${cp.stepNum}: ${errMsg.take(140)}"
                     AgentRuntimeState.appendPlanExecuteSyncNote(failNote)
@@ -5759,6 +5738,24 @@ class TapMindAgentService : Service() {
             planText = "⚡ $pipeName Connected in ${connectMs}ms • Turn 1 in ${activeTurn1.roundTripMs}ms (Goal-Locked • Verified Execution)\n📋 Step-by-Step Plan (${initialMilestones.size} steps — AI can add/remove mid-task):\n$breakdownLines$criteriaSuffix",
             modelUsed = activeTurn1.modelUsed
         )
+        // Mirror Gemini 4 Live's self-created Turn-1 plan into the live checklist card visually
+        // (does NOT set activePlanExecutionItems so no redundant batch re-launch occurs).
+        if (activePlanExecutionItems.isEmpty()) {
+            AgentRuntimeState.setTaskPlanItems(
+                overview = initialUserCommand.take(80),
+                items = listOf(
+                    TaskPlanHeadingItem(
+                        id = 1,
+                        heading = initialUserCommand.take(90),
+                        detailedPrompt = initialUserCommand,
+                        subTasks = initialMilestones.map { title ->
+                            TaskSubStepItem(title = title, isCompleted = false)
+                        },
+                        status = TaskPlanStatus.RUNNING
+                    )
+                )
+            )
+        }
 
         val totalSteps = session.milestones.size.coerceAtLeast(1)
         AgentRuntimeState.update {
@@ -6136,8 +6133,10 @@ class TapMindAgentService : Service() {
                     )
                     LongTaskCheckpointStore.save(applicationContext, cp)
                     AgentRuntimeState.setLastTaskError("Step ${session.stepNum}: $stopReason")
-                    if (activePlanExecutionIdx >= 0) {
-                        AgentRuntimeState.markTaskPlanItemFailed(activePlanExecutionIdx)
+                    val failCardIdx = if (activePlanExecutionIdx >= 0) activePlanExecutionIdx
+                        else if (AgentRuntimeState.state.value.taskPlanItems.isNotEmpty()) 0 else -1
+                    if (failCardIdx >= 0) {
+                        AgentRuntimeState.markTaskPlanItemFailed(failCardIdx)
                     }
                     val loopFailNote = "Execute Mode PAUSED on repeated error at Step ${session.stepNum}: ${errSummary.take(120)}"
                     AgentRuntimeState.appendPlanExecuteSyncNote(loopFailNote)
@@ -6652,17 +6651,22 @@ class TapMindAgentService : Service() {
         }
 
         // Sync completed sub-task ticks ONLY after a strictly verified non-scroll milestone advances
-        if (activePlanExecutionIdx in activePlanExecutionItems.indices &&
+        val syncCardIdx = when {
+            activePlanExecutionIdx in activePlanExecutionItems.indices -> activePlanExecutionIdx
+            AgentRuntimeState.state.value.taskPlanItems.isNotEmpty() -> 0
+            else -> -1
+        }
+        if (syncCardIdx >= 0 &&
             stepVerificationOutcome.advancedMilestoneIndex != null &&
             decision.lastStepVerified == true &&
             decision.action != AgentActionType.SCROLL
         ) {
-            val activeCardItem = AgentRuntimeState.state.value.taskPlanItems.getOrNull(activePlanExecutionIdx)
+            val activeCardItem = AgentRuntimeState.state.value.taskPlanItems.getOrNull(syncCardIdx)
             val subTaskTotal = activeCardItem?.subTasks?.size ?: 0
             if (subTaskTotal > 0 && activeCardItem != null) {
                 val alreadyDoneCount = activeCardItem.subTasks.count { it.isCompleted }
                 val targetDone = (alreadyDoneCount + 1).coerceAtMost(subTaskTotal)
-                AgentRuntimeState.updateTaskPlanItemSubSteps(activePlanExecutionIdx, targetDone)
+                AgentRuntimeState.updateTaskPlanItemSubSteps(syncCardIdx, targetDone)
             }
         }
 
@@ -7946,6 +7950,9 @@ class TapMindAgentService : Service() {
                     return
                 }
             }
+        } else if (!isHardKilledByUser && AgentRuntimeState.state.value.taskPlanItems.isNotEmpty()) {
+            // Mark the mirrored Gemini 4 Live checklist card completed on verified finish_task.
+            AgentRuntimeState.markTaskPlanItemCompleted(0)
         }
 
         var nextQueuedTask: String? = null
@@ -10354,45 +10361,42 @@ class TapMindAgentService : Service() {
             }
         }
 
-        fun switchTaskSubMode(context: Context, subMode: TaskSubMode) {
-            AgentRuntimeState.setTaskSubMode(context, subMode)
+        fun switchTaskSubMode(context: Context, @Suppress("UNUSED_PARAMETER") subMode: TaskSubMode) {
+            // Task Mode runs strictly in Execute Mode on Gemini 4 Live.
+            AgentRuntimeState.setTaskSubMode(context, TaskSubMode.EXECUTE_MODE)
             val live = activeInstance
             if (live != null) {
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    if (subMode == TaskSubMode.EXECUTE_MODE) {
-                        live.switchToExecuteModeAndRunIfReady(announceViaVoice = false)
-                    } else {
-                        live.switchToPlanMode(announceAloud = false)
-                    }
+                    live.switchToExecuteModeAndRunIfReady(announceViaVoice = false)
                 }
                 return
             }
             val intent = Intent(context, TapMindAgentService::class.java).apply {
                 action = ACTION_SWITCH_TASK_SUBMODE
-                putExtra(EXTRA_TASK_SUBMODE, subMode.name)
+                putExtra(EXTRA_TASK_SUBMODE, TaskSubMode.EXECUTE_MODE.name)
             }
             runCatching { context.startService(intent) }
                 .onFailure { runCatching { ContextCompat.startForegroundService(context, intent) } }
         }
 
-        fun sendPlanModeMessage(context: Context, text: String, fromVoice: Boolean = false) {
+        fun sendPlanModeMessage(context: Context, text: String, @Suppress("UNUSED_PARAMETER") fromVoice: Boolean = false) {
             val clean = text.trim()
             if (clean.isBlank()) return
+            AgentRuntimeState.setActiveAppMode(context, TapMindAppMode.TASK_MODE)
+            AgentRuntimeState.setTaskSubMode(context, TaskSubMode.EXECUTE_MODE)
             val live = activeInstance
             if (live != null) {
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    live.clearUserHardKillGate()
-                    live.handlePlanModeUserTurn(clean, fromVoice = fromVoice)
+                    if (com.example.band.TapMindUtilityEngine.isSwitchToNormalModeCommand(clean)) {
+                        live.switchTaskToNormalModeWithVoice(announceAloud = fromVoice)
+                    } else {
+                        live.clearUserHardKillGate()
+                        live.launchAgentTask(clean, fromNotification = false)
+                    }
                 }
                 return
             }
-            val intent = Intent(context, TapMindAgentService::class.java).apply {
-                action = ACTION_SEND_PLAN_MESSAGE
-                putExtra(EXTRA_COMMAND, clean)
-                putExtra(EXTRA_FROM_VOICE, fromVoice)
-            }
-            runCatching { ContextCompat.startForegroundService(context, intent) }
-                .onFailure { runCatching { context.startService(intent) } }
+            startTask(context, clean, fromNotification = false)
         }
 
         fun startPlannedExecution(context: Context) {

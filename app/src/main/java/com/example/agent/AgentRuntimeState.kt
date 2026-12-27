@@ -189,7 +189,7 @@ data class AgentLiveState(
     val offlineSpeechDownloadPct: Int = 0,
     val offlineSpeechActiveLang: OfflineVoiceLanguage = OfflineVoiceLanguage.HINDI,
     val offlineSpeechStatusText: String = "Offline voice engine initializing...",
-    val taskSubMode: TaskSubMode = TaskSubMode.PLAN_MODE,
+    val taskSubMode: TaskSubMode = TaskSubMode.EXECUTE_MODE,
     val taskPlanOverview: String = "",
     val taskPlanItems: List<TaskPlanHeadingItem> = emptyList(),
     val activePlanItemIndex: Int = -1,
@@ -422,9 +422,10 @@ object AgentRuntimeState {
             val savedOfflineLang = runCatching {
                 OfflineVoiceLanguage.valueOf(prefs.getString(KEY_OFFLINE_VOICE_LANG, OfflineVoiceLanguage.HINDI.name).orEmpty())
             }.getOrDefault(OfflineVoiceLanguage.HINDI)
-            val savedTaskSubMode = runCatching {
-                TaskSubMode.valueOf(prefs.getString(KEY_TASK_SUB_MODE, TaskSubMode.PLAN_MODE.name).orEmpty())
-            }.getOrDefault(TaskSubMode.PLAN_MODE)
+            val savedTaskSubMode = TaskSubMode.EXECUTE_MODE
+            if (prefs.getString(KEY_TASK_SUB_MODE, "") != TaskSubMode.EXECUTE_MODE.name) {
+                prefs.edit().putString(KEY_TASK_SUB_MODE, TaskSubMode.EXECUTE_MODE.name).apply()
+            }
             val savedTaskTestingBypass = prefs.getBoolean(KEY_TASK_MODE_TESTING_BYPASS, false)
 
             val map = linkedMapOf<String, String>()
