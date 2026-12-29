@@ -428,18 +428,29 @@ fun TapMindChatScreen(
                 else -> Unit
             }
             if (startUvAlwaysLive) {
-                val canDrawOrb = com.example.agent.TapMindAccessibilityService.instance.value != null ||
-                    PermissionUtils.isOverlayPermissionGranted(context)
-                if (!canDrawOrb) {
-                    android.widget.Toast.makeText(
-                        context,
-                        "UV Always-Live Orb ke liye Display Over Other Apps permission Allow karein.",
-                        android.widget.Toast.LENGTH_LONG
-                    ).show()
-                    PermissionUtils.openOverlaySettingsDirect(context)
-                } else {
-                    viewModel.startUvAlwaysLiveSession()
-                    moveAppToHomeScreen()
+                val a11yReady = com.example.agent.TapMindAccessibilityService.instance.value != null
+                val canDrawOrb = a11yReady || PermissionUtils.isOverlayPermissionGranted(context)
+                when {
+                    !a11yReady -> {
+                        android.widget.Toast.makeText(
+                            context,
+                            "UV Task Control ke liye pehle TapMind Accessibility Service ON karein.",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                        PermissionUtils.openAccessibilitySettingsDirect(context)
+                    }
+                    !canDrawOrb -> {
+                        android.widget.Toast.makeText(
+                            context,
+                            "UV Always-Live Orb ke liye Display Over Other Apps permission Allow karein.",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                        PermissionUtils.openOverlaySettingsDirect(context)
+                    }
+                    else -> {
+                        viewModel.startUvAlwaysLiveSession()
+                        moveAppToHomeScreen()
+                    }
                 }
             }
         } else {
@@ -1163,18 +1174,29 @@ fun TapMindChatScreen(
                                                     pendingStartUvAlwaysLiveAfterMicGrant = true
                                                     micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                                 } else {
-                                                    val canDrawOrb = com.example.agent.TapMindAccessibilityService.instance.value != null ||
-                                                        PermissionUtils.isOverlayPermissionGranted(context)
-                                                    if (!canDrawOrb) {
-                                                        android.widget.Toast.makeText(
-                                                            context,
-                                                            "UV Always-Live Orb ke liye Display Over Other Apps permission Allow karein.",
-                                                            android.widget.Toast.LENGTH_LONG
-                                                        ).show()
-                                                        PermissionUtils.openOverlaySettingsDirect(context)
-                                                    } else {
-                                                        viewModel.startUvAlwaysLiveSession()
-                                                        moveAppToHomeScreen()
+                                                    val a11yReady = com.example.agent.TapMindAccessibilityService.instance.value != null
+                                                    val canDrawOrb = a11yReady || PermissionUtils.isOverlayPermissionGranted(context)
+                                                    when {
+                                                        !a11yReady -> {
+                                                            android.widget.Toast.makeText(
+                                                                context,
+                                                                "UV Task Control ke liye pehle TapMind Accessibility Service ON karein.",
+                                                                android.widget.Toast.LENGTH_LONG
+                                                            ).show()
+                                                            PermissionUtils.openAccessibilitySettingsDirect(context)
+                                                        }
+                                                        !canDrawOrb -> {
+                                                            android.widget.Toast.makeText(
+                                                                context,
+                                                                "UV Always-Live Orb ke liye Display Over Other Apps permission Allow karein.",
+                                                                android.widget.Toast.LENGTH_LONG
+                                                            ).show()
+                                                            PermissionUtils.openOverlaySettingsDirect(context)
+                                                        }
+                                                        else -> {
+                                                            viewModel.startUvAlwaysLiveSession()
+                                                            moveAppToHomeScreen()
+                                                        }
                                                     }
                                                 }
                                             },

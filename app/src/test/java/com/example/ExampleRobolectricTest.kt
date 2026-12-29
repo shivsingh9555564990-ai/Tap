@@ -1253,5 +1253,15 @@ class ExampleRobolectricTest {
         com.example.agent.AgentRuntimeState.resetToIdle(clearFloatingMode = true)
         assertFalse(com.example.agent.AgentRuntimeState.state.value.isUvAlwaysLiveActive)
         assertFalse(com.example.agent.AgentRuntimeState.state.value.isUvBargeInWindowOpen)
+
+        // 9. Whisper hallucination filter strips silence noise while preserving real Hindi/English commands
+        assertEquals("", com.example.ai.TapMindDirectAiFallback.sanitizeUvWhisperTranscript("Thank you."))
+        assertEquals("", com.example.ai.TapMindDirectAiFallback.sanitizeUvWhisperTranscript("you"))
+        assertEquals(
+            "Hey Mind youtube open karo",
+            com.example.ai.TapMindDirectAiFallback.sanitizeUvWhisperTranscript("  Hey   Mind youtube open karo ")
+        )
+        val idleEngine = com.example.ai.GeminiTaskLiveWebSocketEngine(apiKeys = listOf("AIzaTestWsKey123456"))
+        assertFalse(idleEngine.needsGoAwayRotation())
     }
 }

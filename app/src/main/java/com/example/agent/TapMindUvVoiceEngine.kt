@@ -90,7 +90,7 @@ class TapMindUvVoiceEngine(
                         continue
                     }
                     // Guard against speaker bleed when captured during or right after TTS
-                    val withinEchoTail = (System.currentTimeMillis() - lastSpeechEndTimestampMs) <= 260L
+                    val withinEchoTail = (System.currentTimeMillis() - lastSpeechEndTimestampMs) <= ECHO_TAIL_MS
                     if ((chunk.capturedDuringAiSpeech || withinEchoTail) &&
                         TapMindUvCommandRouter.isLikelyTtsEcho(rawText, lastAiSpokenText())
                     ) {
@@ -108,7 +108,7 @@ class TapMindUvVoiceEngine(
 
         captureJob?.cancel()
         captureJob = engineScope.launch {
-            runContinuousCaptureLoop(queue)
+            runContinuousCaptureWithAutoRecovery(queue)
         }
     }
 
@@ -122,12 +122,33 @@ class TapMindUvVoiceEngine(
         sttWorkerJob = null
     }
 
+    private suspend fun runContinuousCaptureWithAutoRecovery(queue: Channel<CapturedAudioChunk>) {
+        var recoveryAttempts = 0
+        while (currentCoroutineContext().isActive && runningFlag.get()) {
+            val shouldRecover = runContinuousCaptureLoop(queue)
+            if (!shouldRecover || !runningFlag.get()) {
+                break
+            }
+            recoveryAttempts++
+            if (recoveryAttempts > MAX_CAPTURE_RECOVERIES) {
+                runningFlag.set(false)
+                onEngineError("UV mic stopped after repeated audio device errors")
+                break
+            }
+            Log.w(TAG, "UV AudioRecord auto-recovering (#$recoveryAttempts)...")
+            delay(350L)
+        }
+    }
+
+    /**
+     * Returns `true` if a transient AudioRecord error occurred and caller should silently recover.
+     */
     @SuppressLint("MissingPermission")
-    private suspend fun runContinuousCaptureLoop(queue: Channel<CapturedAudioChunk>) {
+    private suspend fun runContinuousCaptureLoop(queue: Channel<CapturedAudioChunk>): Boolean {
         if (!PermissionUtils.isMicrophonePermissionGranted(context)) {
             runningFlag.set(false)
             onEngineError("Microphone permission required for UV Live")
-            return
+            return false
         }
 
         val frameSamples = SAMPLE_RATE * FRAME_MS / 1000 // 320 samples (20ms)
@@ -168,7 +189,7 @@ class TapMindUvVoiceEngine(
             if (recorder == null) {
                 runningFlag.set(false)
                 onEngineError("Could not initialize continuous AudioRecord")
-                return
+                return false
             }
 
             runCatching {
@@ -186,7 +207,7 @@ class TapMindUvVoiceEngine(
             if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 runningFlag.set(false)
                 onEngineError("AudioRecord failed to start recording")
-                return
+                return false
             }
 
             val pcmShort = ShortArray(frameSamples)
@@ -194,26 +215,34 @@ class TapMindUvVoiceEngine(
             var speechBuffer: ByteArrayOutputStream? = null
             var inSpeech = false
             var onsetCount = 0
+            var voicedFrameCount = 0
             var silenceMs = 0L
             var speechMs = 0L
             var peakRms = 0.0
             var noiseFloorRms = 240.0
             var wasSpeakingPrevFrame = false
             var capturedDuringSpeechFlag = false
+            var consecutiveReadErrors = 0
 
             while (currentCoroutineContext().isActive && runningFlag.get()) {
                 val readCount = recorder.read(pcmShort, 0, frameSamples)
                 if (readCount <= 0) {
+                    consecutiveReadErrors++
+                    if (consecutiveReadErrors >= 30) {
+                        Log.w(TAG, "UV AudioRecord hit $consecutiveReadErrors consecutive read errors ($readCount); triggering silent reopen")
+                        return true
+                    }
                     delay(10L)
                     continue
                 }
+                consecutiveReadErrors = 0
 
                 val speakingNow = isAiSpeakingNow()
                 if (wasSpeakingPrevFrame && !speakingNow) {
                     lastSpeechEndTimestampMs = System.currentTimeMillis()
                 }
                 wasSpeakingPrevFrame = speakingNow
-                val inEchoTail = !speakingNow && (System.currentTimeMillis() - lastSpeechEndTimestampMs) <= 180L
+                val inEchoTail = !speakingNow && (System.currentTimeMillis() - lastSpeechEndTimestampMs) <= ECHO_TAIL_MS
 
                 val rms = computeRms(pcmShort, readCount)
                 val frameByteCopy = shortsToLeBytes(pcmShort, readCount)
@@ -224,8 +253,8 @@ class TapMindUvVoiceEngine(
                 }
 
                 val speechThreshold = when {
-                    speakingNow || inEchoTail -> maxOf(noiseFloorRms * 2.8, 1250.0)
-                    else -> maxOf(noiseFloorRms * 2.1, 460.0)
+                    speakingNow || inEchoTail -> maxOf(noiseFloorRms * 2.9, 1300.0)
+                    else -> maxOf(noiseFloorRms * 2.2, 480.0)
                 }
 
                 val isVoiceFrame = rms >= speechThreshold
@@ -242,6 +271,7 @@ class TapMindUvVoiceEngine(
                             capturedDuringSpeechFlag = speakingNow || inEchoTail
                             silenceMs = 0L
                             speechMs = onsetCount * FRAME_MS.toLong()
+                            voicedFrameCount = onsetCount
                             peakRms = rms
                             val out = ByteArrayOutputStream(SAMPLE_RATE * 4)
                             for (pre in preRollFrames) {
@@ -263,6 +293,7 @@ class TapMindUvVoiceEngine(
 
                     if (isVoiceFrame) {
                         silenceMs = 0L
+                        voicedFrameCount++
                     } else {
                         silenceMs += FRAME_MS
                     }
@@ -276,8 +307,14 @@ class TapMindUvVoiceEngine(
                         inSpeech = false
                         onsetCount = 0
                         silenceMs = 0L
+                        val minVoicedMs = voicedFrameCount * FRAME_MS.toLong()
+                        voicedFrameCount = 0
 
-                        if (pcmData.size >= MIN_PCM_BYTES && peakRms >= speechThreshold * 0.85) {
+                        // Require real voiced frames + clear peak energy so random clicks/rustles don't burn Groq RPM
+                        if (pcmData.size >= MIN_PCM_BYTES &&
+                            minVoicedMs >= MIN_VOICED_MS &&
+                            peakRms >= speechThreshold * 1.05
+                        ) {
                             val wav = TapMindUvCommandRouter.buildWavPcm16Mono16k(pcmData, SAMPLE_RATE)
                             queue.trySend(
                                 CapturedAudioChunk(
@@ -290,11 +327,12 @@ class TapMindUvVoiceEngine(
                     }
                 }
             }
+            return false
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
             Log.e(TAG, "UV continuous AudioRecord crashed: ${t.message}", t)
-            onEngineError("UV mic error: ${t.message ?: "AudioRecord error"}")
+            return runningFlag.get()
         } finally {
             runCatching { aec?.release() }
             runCatching { ns?.release() }
@@ -334,8 +372,11 @@ class TapMindUvVoiceEngine(
         private const val PRE_ROLL_FRAME_COUNT = 20 // 400ms
         private const val ONSET_FRAMES_REQUIRED = 3 // 60ms
         private const val CLAUSE_SILENCE_MS = 360L
-        private const val MIN_SPEECH_MS = 240L
+        private const val MIN_SPEECH_MS = 260L
+        private const val MIN_VOICED_MS = 140L
+        private const val ECHO_TAIL_MS = 380L
         private const val MAX_CLAUSE_MS = 10_000L
+        private const val MAX_CAPTURE_RECOVERIES = 4
         private const val MIN_PCM_BYTES = SAMPLE_RATE * 2 / 4 // >= 250ms
     }
 }

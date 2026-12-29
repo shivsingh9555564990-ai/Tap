@@ -1750,10 +1750,30 @@ object TapMindDirectAiFallback {
         throw lastErr ?: IllegalStateException("Voice transcription failed")
     }
 
+    private val uvGroqRateLimitUntilByKey = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    internal fun sanitizeUvWhisperTranscript(rawText: String): String {
+        val clean = rawText.replace(Regex("\\s+"), " ").trim()
+        if (clean.isBlank()) return ""
+        val lower = clean.lowercase().trimEnd('.', '!', '?', ',')
+        val hallucinations = setOf(
+            "thank you",
+            "thanks",
+            "thanks for watching",
+            "thank you for watching",
+            "subtitles by",
+            "please subscribe",
+            "mbc",
+            "you",
+            "bye"
+        )
+        return if (lower in hallucinations) "" else clean
+    }
+
     /**
      * Ultra-fast short clause WAV (16kHz PCM16 mono) transcription for Task Mode UV Always-Live.
-     * Prefers Groq Whisper turbo (`~250-450ms`) when a Groq key is configured, and falls back
-     * seamlessly to the fastest available Gemini Flash key from Task/Normal profiles.
+     * Prefers Groq Whisper turbo (`~250-450ms`) with automatic 429 per-key cooldown rotation,
+     * falling back seamlessly to Gemini Flash REST if all Groq keys are cooling down or absent.
      */
     suspend fun transcribeUvShortSpeechWav(
         wavBytes: ByteArray,
@@ -1761,13 +1781,20 @@ object TapMindDirectAiFallback {
     ): String = withContext(Dispatchers.IO) {
         if (wavBytes.size <= 44) return@withContext ""
         val cfg = AiProviderConfigStore.current()
-        val groqKeys = cfg.groqProfile.orderedKeysForFailover()
+        val nowMs = System.currentTimeMillis()
+        val allGroqKeys = cfg.groqProfile.orderedKeysForFailover()
+        val activeGroqKeys = allGroqKeys.filter { k ->
+            (uvGroqRateLimitUntilByKey[k.trim()] ?: 0L) <= nowMs
+        }
         val geminiKeys = cfg.geminiTaskProfile.orderedKeysForFailover()
             .ifEmpty { cfg.geminiNormalProfile.orderedKeysForFailover() }
 
-        // 1. Try Groq Whisper turbo directly with in-memory WAV bytes (no extra disk I/O)
-        for (groqKey in groqKeys) {
+        val langIso = if (languageTag.startsWith("en", ignoreCase = true)) "en" else "hi"
+
+        // 1. Try active Groq Whisper turbo keys directly with in-memory WAV bytes
+        for (groqKey in activeGroqKeys) {
             currentCoroutineContext().ensureActive()
+            val trimmedKey = groqKey.trim()
             val whisperModel = cachedLiveWhisperModels.firstOrNull { it.contains("turbo", ignoreCase = true) }
                 ?: cachedLiveWhisperModels.firstOrNull()
                 ?: "whisper-large-v3-turbo"
@@ -1780,22 +1807,31 @@ object TapMindDirectAiFallback {
                         wavBytes.toRequestBody("audio/wav".toMediaType())
                     )
                     .addFormDataPart("model", whisperModel)
+                    .addFormDataPart("language", langIso)
+                    .addFormDataPart("prompt", "Hey Mind, UV band karo, neeche karo, upar karo, back, send button click karo")
                     .addFormDataPart("response_format", "text")
                     .addFormDataPart("temperature", "0")
                     .build()
 
                 val req = Request.Builder()
                     .url(buildAudioTranscriptionsUrl())
-                    .header("Authorization", "Bearer ${groqKey.trim()}")
+                    .header("Authorization", "Bearer $trimmedKey")
                     .post(multipart)
                     .build()
 
                 fastChatHttpClient.newCall(req).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty().trim()
                     if (resp.isSuccessful) {
-                        return@withContext raw
+                        uvGroqRateLimitUntilByKey.remove(trimmedKey)
+                        return@withContext sanitizeUvWhisperTranscript(raw)
                     }
-                    Log.w(TAG, "UV Groq Whisper HTTP ${resp.code}: ${raw.take(120)}")
+                    if (resp.code == 429) {
+                        val retryAfterSec = resp.header("retry-after")?.toLongOrNull()?.coerceIn(5L, 60L) ?: 20L
+                        uvGroqRateLimitUntilByKey[trimmedKey] = System.currentTimeMillis() + retryAfterSec * 1000L
+                        Log.w(TAG, "UV Groq Whisper 429 rate-limit; cooling key for ${retryAfterSec}s and rotating")
+                    } else {
+                        Log.w(TAG, "UV Groq Whisper HTTP ${resp.code}: ${raw.take(120)}")
+                    }
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1848,7 +1884,7 @@ object TapMindDirectAiFallback {
                             throw httpErr
                         }
                     }
-                    return@withContext parseGeminiNormalResponse(respJson).text.trim()
+                    return@withContext sanitizeUvWhisperTranscript(parseGeminiNormalResponse(respJson).text)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {

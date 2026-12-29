@@ -1446,20 +1446,25 @@ class GeminiTaskLiveWebSocketEngine(
         }
     }
 
-    suspend fun sendKeepalivePingIfConnected(): Boolean {
-        val ws = webSocket ?: return false
-        if (!isConnected) return false
-        return runCatching {
-            ws.send(
-                JSONObject().put(
-                    "realtimeInput",
-                    JSONObject().put(
-                        "text",
-                        ""
-                    )
-                ).toString()
-            )
+    fun needsGoAwayRotation(): Boolean = isConnected && serverGoAwayRequested
+
+    suspend fun ensureIdleConnectionHealthyLockedOrReconnect(): Boolean = mutex.withLock {
+        if (isConnected && webSocket != null && !serverGoAwayRequested) {
+            return@withLock true
+        }
+        return@withLock runCatching {
+            connectLocked()
+            true
         }.getOrDefault(false)
+    }
+
+    suspend fun sendKeepalivePingIfConnected(): Boolean {
+        // Transport keepalive is handled safely at RFC-6455 level by OkHttp `pingInterval(20s)`.
+        // Avoid sending empty `{"realtimeInput":{"text":""}}` which some Gemini Live endpoints reject with 1007.
+        if (serverGoAwayRequested || !isConnected || webSocket == null) {
+            return ensureIdleConnectionHealthyLockedOrReconnect()
+        }
+        return true
     }
 
     override suspend fun close() = mutex.withLock {

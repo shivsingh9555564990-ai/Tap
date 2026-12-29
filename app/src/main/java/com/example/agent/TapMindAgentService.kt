@@ -136,8 +136,8 @@ class TapMindAgentService : Service() {
             context = applicationContext,
             bandManager = bandManager,
             isAiSpeakingNow = {
-                AgentRuntimeState.state.value.isSpeaking ||
-                    GeminiMaleVoiceTtsEngine.getInstance(applicationContext).state.value.isPlaying
+                val ttsState = GeminiMaleVoiceTtsEngine.getInstance(applicationContext).state.value
+                AgentRuntimeState.state.value.isSpeaking || ttsState.isPlaying || ttsState.isLoading
             },
             lastAiSpokenText = {
                 AgentRuntimeState.state.value.lastSpokenDevanagari
@@ -155,6 +155,7 @@ class TapMindAgentService : Service() {
                     )
                     AgentRuntimeState.update {
                         it.copy(
+                            isListeningVoice = false,
                             isFloatingListeningGlow = false,
                             floatingReplyText = errMsg,
                             floatingReplySeq = it.floatingReplySeq + 1L
@@ -198,6 +199,7 @@ class TapMindAgentService : Service() {
     private fun speakTaskStatusOnSpeaker(devanagariText: String, flushQueue: Boolean = false) {
         val clean = devanagariText.trim()
         if (clean.isBlank() || AgentRuntimeState.state.value.isVoiceMuted) return
+        AgentRuntimeState.update { it.copy(lastSpokenDevanagari = clean) }
         val hasBand = bandManager.findAuthorizedBluetoothOutputDevice() != null
         if (hasBand) {
             voiceController.speakDevanagariNonBlocking(devanagariText = clean, flushQueue = flushQueue)
@@ -1830,14 +1832,7 @@ class TapMindAgentService : Service() {
                 if (!isAnyModeBypassOrBandUnlocked()) return START_STICKY
                 val cmd = intent.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
                 if (cmd.isNotBlank()) {
-                    clearUserHardKillGate()
-                    AgentRuntimeState.update {
-                        it.copy(
-                            isFloatingSkydiveActive = true,
-                            isFloatingListeningGlow = false
-                        )
-                    }
-                    handleFloatingSkydiveUserTurn(cmd, fromVoice = false)
+                    routeFloatingOrbTextCommandInService(cmd)
                 }
             }
             ACTION_START_UV_ALWAYS_LIVE -> {
@@ -2223,6 +2218,9 @@ class TapMindAgentService : Service() {
         taskLiveVoiceLoopJob?.cancel()
         taskLiveVoiceLoopJob = null
         voiceController.stopSpeaking()
+        if (AgentRuntimeState.state.value.isUvAlwaysLiveActive) {
+            stopUvAlwaysLiveMode(announce = false)
+        }
         serviceScope.launch {
             closePersistentTaskPipe()
             AgentRuntimeState.update {
@@ -2617,10 +2615,18 @@ class TapMindAgentService : Service() {
                 if (!AgentRuntimeState.state.value.isUvAlwaysLiveActive) break
                 val wsEngine = persistentTaskPipe as? com.example.ai.GeminiTaskLiveWebSocketEngine ?: continue
                 if (activeLoopSession == null || AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING) {
-                    if (wsEngine.isConnected) {
-                        wsEngine.sendKeepalivePingIfConnected()
-                    } else if (AgentRuntimeState.state.value.activeAppMode == TapMindAppMode.TASK_MODE) {
-                        runCatching { wsEngine.connect() }
+                    if (!wsEngine.isConnected || wsEngine.needsGoAwayRotation()) {
+                        val reconnected = wsEngine.sendKeepalivePingIfConnected()
+                        AgentRuntimeState.update {
+                            it.copy(
+                                isTaskLiveWsConnected = reconnected && wsEngine.isConnected,
+                                taskLiveWsModel = extractConnectedModelFromPipe(
+                                    wsEngine,
+                                    fallback = com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL
+                                ),
+                                taskLiveWsLatencyMs = if (wsEngine.connectLatencyMs > 0L) wsEngine.connectLatencyMs else it.taskLiveWsLatencyMs
+                            )
+                        }
                     }
                 }
             }
@@ -2699,6 +2705,41 @@ class TapMindAgentService : Service() {
         startUvWsKeepaliveLoop()
     }
 
+    private fun routeFloatingOrbTextCommandInService(rawText: String) {
+        val clean = rawText.trim()
+        if (clean.isBlank()) return
+        clearUserHardKillGate()
+        val stNow = AgentRuntimeState.state.value
+        val routeViaTaskUv = stNow.isUvAlwaysLiveActive || stNow.activeAppMode == TapMindAppMode.TASK_MODE
+        if (routeViaTaskUv) {
+            AgentRuntimeState.update {
+                it.copy(
+                    isFloatingSkydiveActive = true,
+                    isFloatingListeningGlow = stNow.isUvAlwaysLiveActive
+                )
+            }
+            serviceScope.launch {
+                if (stNow.isUvAlwaysLiveActive) {
+                    handleUvVoiceUtterance(clean, capturedDuringAiSpeech = false)
+                } else {
+                    if (handleLocalUtilityMatchIfAny(clean, updateFloatingReply = true)) return@launch
+                    withContext(Dispatchers.Main) {
+                        chatRepository.addUserMessage("⌨️ $clean")
+                        launchAgentTask(initialUserCommand = clean, fromNotification = false)
+                    }
+                }
+            }
+        } else {
+            AgentRuntimeState.update {
+                it.copy(
+                    isFloatingSkydiveActive = true,
+                    isFloatingListeningGlow = false
+                )
+            }
+            handleFloatingSkydiveUserTurn(clean, fromVoice = false)
+        }
+    }
+
     private fun stopUvAlwaysLiveMode(announce: Boolean = true) {
         uvKeepaliveJob?.cancel()
         uvKeepaliveJob = null
@@ -2708,6 +2749,7 @@ class TapMindAgentService : Service() {
                 isUvAlwaysLiveActive = false,
                 isUvBargeInWindowOpen = false,
                 uvLiveStatusText = "",
+                isListeningVoice = false,
                 isFloatingListeningGlow = false,
                 activeActionBadge = if (it.status == AgentRunStatus.RUNNING) it.activeActionBadge else "IDLE",
                 liveStatusLine = if (it.status == AgentRunStatus.RUNNING) it.liveStatusLine else "UV Always-Live stopped"
@@ -7397,7 +7439,10 @@ class TapMindAgentService : Service() {
             )
             return liveA11y.awaitChromeOrAppLoadSettled(
                 maxWaitMs = 5200L,
-                shouldAbort = { AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING }
+                shouldAbort = {
+                    AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING ||
+                        activeLoopSession?.midTaskWakeRequested == true
+                }
             )
         }
         return initialSnap
@@ -7633,7 +7678,10 @@ class TapMindAgentService : Service() {
             if (!freshCheckSnap.isOwnTapMindAppScreen && liveA11y.isScreenStillLoading(freshCheckSnap)) {
                 freshCheckSnap = liveA11y.awaitChromeOrAppLoadSettled(
                     maxWaitMs = 3500L,
-                    shouldAbort = { AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING }
+                    shouldAbort = {
+                        AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING ||
+                            session.midTaskWakeRequested
+                    }
                 )
                 if (AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING) return false
             }
@@ -10248,12 +10296,19 @@ class TapMindAgentService : Service() {
         releaseLongTaskWakeLock()
         val stopHindi = "मैंने टास्क बंद कर दिया है और वेबसॉकेट डिस्कनेक्ट कर दिया है।"
 
-        AgentRuntimeState.resetToIdle(reason)
+        uvKeepaliveJob?.cancel()
+        uvKeepaliveJob = null
+        uvVoiceEngine.stop()
+        AgentRuntimeState.resetToIdle(reason, clearFloatingMode = AgentRuntimeState.state.value.isUvAlwaysLiveActive)
         AgentRuntimeState.update {
             it.copy(
                 isTaskLiveWsConnected = false,
                 isTaskLiveWsConnecting = false,
                 isTaskLiveVoiceLoopActive = false,
+                isUvAlwaysLiveActive = false,
+                isUvBargeInWindowOpen = false,
+                uvLiveStatusText = "",
+                isListeningVoice = false,
                 liveGoogleSearchStatus = ""
             )
         }
@@ -11060,14 +11115,7 @@ class TapMindAgentService : Service() {
             val live = activeInstance
             if (live != null) {
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    live.clearUserHardKillGate()
-                    AgentRuntimeState.update {
-                        it.copy(
-                            isFloatingSkydiveActive = true,
-                            isFloatingListeningGlow = false
-                        )
-                    }
-                    live.handleFloatingSkydiveUserTurn(clean, fromVoice = false)
+                    live.routeFloatingOrbTextCommandInService(clean)
                 }
                 return
             }
