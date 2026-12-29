@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -61,7 +62,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.res.stringResource
+import com.example.R
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -135,7 +139,8 @@ fun SmartBandHubScreen(
     onResetSosSaveStatus: () -> Unit,
     onTriggerSos: (targetPhone: String?, channel: SosChannel) -> Unit,
     onClearFeedback: () -> Unit,
-    onToggleTaskModeTestingBypass: (Boolean) -> Unit = {}
+    onToggleTaskModeTestingBypass: (Boolean) -> Unit = {},
+    onToggleNormalModeTestingBypass: (Boolean) -> Unit = {}
 ) {
     var memoryKey by remember { mutableStateOf("") }
     var memoryValue by remember { mutableStateOf("") }
@@ -451,7 +456,86 @@ fun SmartBandHubScreen(
             }
         }
 
-        // 1b. Task Mode Band-Free Testing Unlock
+        // 1b. Band-Free Testing Bypass Controls (Normal Mode + Task Mode)
+        item {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.hub_testing_bypass_section_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = stringResource(R.string.hub_testing_bypass_section_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.normal_testing_bypass_title),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = if (liveState.isNormalModeTestingBypassEnabled) TapMindCyan else MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(R.string.normal_testing_bypass_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = liveState.isNormalModeTestingBypassEnabled,
+                            onCheckedChange = onToggleNormalModeTestingBypass,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("hub_normal_testing_bypass_toggle")
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.task_testing_bypass_title),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = if (liveState.isTaskModeTestingBypassEnabled) TapMindCyan else MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(R.string.task_testing_bypass_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = liveState.isTaskModeTestingBypassEnabled,
+                            onCheckedChange = onToggleTaskModeTestingBypass,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("hub_task_testing_bypass_toggle")
+                        )
+                    }
+                }
+            }
+        }
+
         // 2. 3 Flexible Activation Modes
         item {
             Card(

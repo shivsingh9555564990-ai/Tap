@@ -87,6 +87,11 @@ sealed class LocalUtilityMatch {
     data object SwitchToNormalMode : LocalUtilityMatch()
     data object SwitchToPlanMode : LocalUtilityMatch()
     data object SwitchToExecuteMode : LocalUtilityMatch()
+    data class MusicControl(
+        val action: String,
+        val query: String = "",
+        val offlineOnly: Boolean = false
+    ) : LocalUtilityMatch()
 }
 
 data class SosDispatchResult(
@@ -871,6 +876,12 @@ object TapMindUtilityEngine {
             }
         }
 
+        // 4b. Instant Music Transport & Offline Library Commands
+        val musicMatch = parseMusicControlCommand(rawText)
+        if (musicMatch != null) {
+            return musicMatch
+        }
+
         // 5. Offline Quick Utilities (Time, Date, Battery, Band Status)
         val asksTime = lower.contains("time btao") ||
             lower.contains("time batao") ||
@@ -941,6 +952,69 @@ object TapMindUtilityEngine {
         }
 
         return null
+    }
+
+    /**
+     * Fast-path parser for direct music transport commands & explicit offline music playback
+     * (works both offline & online via voice/Band button without needing an LLM round-trip).
+     */
+    fun parseMusicControlCommand(rawText: String): LocalUtilityMatch.MusicControl? {
+        val clean = rawText.trim()
+        val lower = clean.lowercase(Locale.ROOT)
+        if (lower.isBlank()) return null
+
+        val mentionsMusicWord = lower.contains("music") ||
+            lower.contains("song") ||
+            lower.contains("songs") ||
+            lower.contains("gaana") ||
+            lower.contains("gana") ||
+            lower.contains("track") ||
+            lower.contains("गाना") ||
+            lower.contains("म्यूजिक") ||
+            lower.contains("म्यूज़िक") ||
+            lower.contains("सॉन्ग")
+        if (!mentionsMusicWord) return null
+
+        val asksStop = lower.contains("stop") || lower.contains("band") || lower.contains("बंद") || lower.contains("खत्म")
+        val asksPause = lower.contains("pause") || lower.contains("rok") || lower.contains("roko") || lower.contains("रोक") || lower.contains("पॉज")
+        val asksResume = lower.contains("resume") || lower.contains("continue") || lower.contains("unpause") ||
+            lower.contains("fir se chala") || lower.contains("phir se chala") || lower.contains("फिर से चला")
+        val asksNext = lower.contains("next") || lower.contains("agla") || lower.contains("अगला") || lower.contains("skip")
+        val asksPrev = lower.contains("previous") || lower.contains("prev") || lower.contains("pichhla") || lower.contains("पिछला")
+
+        return when {
+            asksNext && !lower.contains("youtube") -> LocalUtilityMatch.MusicControl(action = "next_track")
+            asksPrev && !lower.contains("youtube") -> LocalUtilityMatch.MusicControl(action = "previous_track")
+            asksPause && !lower.contains("youtube") -> LocalUtilityMatch.MusicControl(action = "pause_music")
+            asksStop && !lower.contains("youtube") -> LocalUtilityMatch.MusicControl(action = "stop_music")
+            asksResume && !lower.contains("youtube") -> LocalUtilityMatch.MusicControl(action = "resume_music")
+            lower.contains("offline") || lower.contains("ऑफलाइन") || lower.contains("downloaded") -> {
+                if (lower.contains("list") || lower.contains("dikhao") || lower.contains("kaun") || lower.contains("लिस्ट")) {
+                    LocalUtilityMatch.MusicControl(action = "list_offline_music")
+                } else {
+                    val offlineFiller = setOf(
+                        "offline", "downloaded", "download", "saved", "local",
+                        "music", "song", "songs", "gaana", "gana", "gane", "track",
+                        "play", "chalao", "chala", "bajao", "baja", "lagao", "laga",
+                        "sunao", "karo", "wala", "wali", "ka", "ki", "ke", "se", "me", "mein",
+                        "ऑफलाइन", "गाना", "गाने", "म्यूजिक", "म्यूज़िक", "सॉन्ग", "चलाओ", "चला", "बजाओ", "लगाओ"
+                    )
+                    val extractedQuery = clean.split(Regex("\\s+"))
+                        .filter { token ->
+                            val tokNorm = token.lowercase(Locale.ROOT).trim(',', '.', '?', '!', '"', '\'')
+                            tokNorm.isNotBlank() && tokNorm !in offlineFiller
+                        }
+                        .joinToString(" ")
+                        .trim()
+                    LocalUtilityMatch.MusicControl(
+                        action = "play_music",
+                        query = extractedQuery,
+                        offlineOnly = true
+                    )
+                }
+            }
+            else -> null
+        }
     }
 
     fun buildOfflineStatusReport(

@@ -31,11 +31,16 @@ import com.example.band.SosContact
 import com.example.band.SosSaveStatus
 import com.example.band.TapMindBluetoothBandManager
 import com.example.band.TapMindUtilityEngine
+import com.example.browser.TapMindVirtualBrowserManager
+import com.example.browser.VirtualBrowserUiState
 import com.example.data.ChatMessageEntity
 import com.example.data.ChatRepository
 import com.example.data.ChatSessionEntity
 import com.example.data.LectureNoteEntity
 import com.example.data.NormalMemoryEntity
+import com.example.music.MusicPlayerUiState
+import com.example.music.TapMindMusicPlayerManager
+import com.example.music.TapMindMusicTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -53,6 +58,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = ChatRepository.getInstance(application)
     private val bandManager = TapMindBluetoothBandManager.getInstance(application)
     private val maleVoiceTtsEngine = GeminiMaleVoiceTtsEngine.getInstance(application)
+    private val musicPlayer = TapMindMusicPlayerManager.getInstance(application)
+    private val virtualBrowser = TapMindVirtualBrowserManager.getInstance(application)
 
     // Strictly separated Task Mode history
     val taskMessages: StateFlow<List<ChatMessageEntity>> = repository.taskMessages
@@ -114,6 +121,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val bandState: StateFlow<BluetoothBandState> = bandManager.state
 
     val maleVoiceState: StateFlow<MaleVoicePlaybackState> = maleVoiceTtsEngine.state
+
+    val musicState: StateFlow<MusicPlayerUiState> = musicPlayer.uiState
+    val virtualBrowserState: StateFlow<VirtualBrowserUiState> = virtualBrowser.uiState
 
     val providerConfig: StateFlow<AiProviderConfig> = AiProviderConfigStore.config
 
@@ -320,6 +330,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setAlwaysMaxExecuteThinkingEnabled(enabled: Boolean) {
+        AgentRuntimeState.setAlwaysMaxExecuteThinkingEnabled(getApplication(), enabled)
+        AgentRuntimeState.update {
+            it.copy(
+                lastBandHubFeedback = if (enabled) {
+                    "🧠 Always Max Thinking ON — अब Task Mode हमेशा MAX (HIGH) thinking पर चलेगा!"
+                } else {
+                    "🧠 Always Max Thinking OFF — अब पहले जैसा FAST default thinking चालू है (no late)!"
+                }
+            )
+        }
+    }
+
     fun setScreenHighlighterEnabled(enabled: Boolean) {
         AgentRuntimeState.setScreenHighlighterEnabled(getApplication(), enabled)
         if (!enabled) {
@@ -328,7 +351,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun isTaskModeUnlocked(): Boolean {
-        return bandManager.refreshState().isAppUnlockedForBand
+        return bandManager.refreshState().isAppUnlockedForBand ||
+            AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled
+    }
+
+    fun isNormalModeUnlocked(): Boolean {
+        return bandManager.refreshState().isAppUnlockedForBand ||
+            AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled
     }
 
     // Dual-Mode, Auto-Routing & Persistent Normal Live WebSocket Controls
@@ -344,11 +373,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         TapMindAgentService.switchTaskSubMode(getApplication(), TaskSubMode.EXECUTE_MODE)
     }
 
-    fun setTaskModeTestingBypass(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
-        AgentRuntimeState.setTaskModeTestingBypass(getApplication(), false)
+    fun setTaskModeTestingBypass(enabled: Boolean) {
+        AgentRuntimeState.setTaskModeTestingBypass(getApplication(), enabled)
         AgentRuntimeState.update {
             it.copy(
-                lastBandHubFeedback = "🔒 Task Mode sirf Mini boost 4 smart band connect hone par unlock hoga."
+                lastBandHubFeedback = if (enabled) {
+                    "⚡ Task Mode Testing Bypass ON — Mini boost 4 ke bina Task Mode test karein."
+                } else {
+                    "🔒 Task Mode Testing Bypass OFF — Mini boost 4 hardware lock active."
+                }
+            )
+        }
+    }
+
+    fun setNormalModeTestingBypass(enabled: Boolean) {
+        AgentRuntimeState.setNormalModeTestingBypass(getApplication(), enabled)
+        AgentRuntimeState.update {
+            it.copy(
+                lastBandHubFeedback = if (enabled) {
+                    "⚡ Normal Mode Testing Bypass ON — Mini boost 4 ke bina Normal AI test karein."
+                } else {
+                    "🔒 Normal Mode Testing Bypass OFF — Mini boost 4 hardware lock active."
+                }
             )
         }
     }
@@ -383,6 +429,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun disconnectTaskLiveVoiceSession() {
         TapMindAgentService.disconnectTaskLiveVoiceSession(getApplication())
+    }
+
+    fun startUvAlwaysLiveSession() {
+        TapMindAgentService.startUvAlwaysLiveSession(getApplication())
+    }
+
+    fun stopUvAlwaysLiveSession() {
+        TapMindAgentService.stopUvAlwaysLiveSession(getApplication())
     }
 
     fun selectActivationMode(mode: BandActivationMode) {
@@ -1407,7 +1461,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val unlockedForTarget = if (targetNormal) {
-            bandManager.refreshState().isAppUnlockedForBand
+            isNormalModeUnlocked()
         } else {
             isTaskModeUnlocked()
         }
@@ -1429,8 +1483,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun postHardwareLockedChatFeedback(textToSend: String, isNormalMode: Boolean) {
-        val lockShort = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) first."
-        val lockChatBody = "🔒 Hardware Lock Active: पहले ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) Bluetooth से कनेक्ट करें — Audio और AI सिर्फ़ verified डिवाइस पर ही चलेगा।"
+        val lockShort = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} or tap Bypass ON."
+        val lockChatBody = "🔒 Hardware Lock Active: ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) connect karein ya testing ke liye ऊपर 'Bypass ON' दबाएँ।"
         AgentRuntimeState.update {
             it.copy(lastBandHubFeedback = lockShort)
         }
@@ -1458,7 +1512,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (customPrompt == null) {
             _inputText.value = ""
         }
-        if (!bandManager.refreshState().isAppUnlockedForBand) {
+        if (!isNormalModeUnlocked()) {
             postHardwareLockedChatFeedback(textToSend = textToSend, isNormalMode = true)
             return
         }
@@ -1471,10 +1525,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun triggerNormalVoiceTurn() {
-        if (!bandManager.refreshState().isAppUnlockedForBand) {
+        if (!isNormalModeUnlocked()) {
             AgentRuntimeState.update {
                 it.copy(
-                    lastBandHubFeedback = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) first."
+                    lastBandHubFeedback = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} or tap Bypass ON."
                 )
             }
             return
@@ -1591,5 +1645,96 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.clearHistory()
         }
+    }
+
+    // ===== IN-APP BACKGROUND MUSIC PLAYER & OFFLINE LIBRARY =====
+    fun searchMusic(query: String) {
+        viewModelScope.launch {
+            musicPlayer.searchTracks(query = query, forceOnline = true)
+        }
+    }
+
+    fun playMusicTrack(track: TapMindMusicTrack, queue: List<TapMindMusicTrack>) {
+        viewModelScope.launch {
+            musicPlayer.playTrack(track = track, queueOverride = queue)
+        }
+    }
+
+    fun toggleMusicPlayPause() {
+        musicPlayer.togglePlayPause()
+    }
+
+    fun musicNext() {
+        viewModelScope.launch {
+            musicPlayer.nextTrack(fromAutoAdvance = false)
+        }
+    }
+
+    fun musicPrevious() {
+        viewModelScope.launch {
+            musicPlayer.previousTrack()
+        }
+    }
+
+    fun musicSeekTo(positionMs: Long) {
+        musicPlayer.seekTo(positionMs)
+    }
+
+    fun musicStop() {
+        musicPlayer.stop()
+    }
+
+    fun toggleMusicShuffle() {
+        musicPlayer.toggleShuffle()
+    }
+
+    fun cycleMusicRepeat() {
+        musicPlayer.cycleRepeatMode()
+    }
+
+    fun downloadMusicTrack(track: TapMindMusicTrack) {
+        viewModelScope.launch {
+            musicPlayer.downloadTrackOffline(track)
+        }
+    }
+
+    fun deleteOfflineMusicTrack(trackId: String) {
+        viewModelScope.launch {
+            musicPlayer.deleteOfflineTrack(trackId)
+        }
+    }
+
+    fun importLocalAudioUri(uri: Uri) {
+        viewModelScope.launch {
+            val res = musicPlayer.importLocalAudioFromUri(uri)
+            res.onSuccess { imported ->
+                musicPlayer.playTrack(imported, listOf(imported) + musicState.value.offlineTracks)
+            }
+        }
+    }
+
+    fun setCustomMusicBaseUrl(rawUrl: String) {
+        musicPlayer.setCustomMusicBaseUrl(rawUrl)
+    }
+
+    // ===== SELECTIVE BACKGROUND VIRTUAL BROWSER =====
+    fun attachVirtualBrowserView(container: android.widget.FrameLayout) {
+        virtualBrowser.attachToLiveContainer(container)
+    }
+
+    fun detachVirtualBrowserView(container: android.widget.FrameLayout) {
+        virtualBrowser.detachLiveContainer(container)
+    }
+
+    fun virtualBrowserBack() {
+        virtualBrowser.goBackFromUi()
+    }
+
+    fun virtualBrowserReload() {
+        virtualBrowser.reloadFromUi()
+    }
+
+    fun closeVirtualBrowser() {
+        virtualBrowser.closeSession()
     }
 }

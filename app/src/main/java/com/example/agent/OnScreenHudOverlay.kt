@@ -1631,7 +1631,8 @@ class OnScreenHudOverlay(
             val bUpper = cleanBadge.uppercase()
 
             val phase = when {
-                isListeningMic || bUpper.startsWith("WAKE") || bUpper.startsWith("LISTENING") ->
+                isListeningMic || bUpper.startsWith("WAKE") || bUpper.startsWith("LISTENING") ||
+                    bUpper.startsWith("UV ") || bUpper.startsWith("JI BOLIYE") ->
                     HudExecutionPhase.LISTENING
                 isPaused || bUpper.startsWith("PAUSED") || bUpper.startsWith("DONE") ->
                     HudExecutionPhase.PAUSED

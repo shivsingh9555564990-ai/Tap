@@ -42,6 +42,18 @@ data class LiveTurnDecision(
 )
 
 /**
+ * Allowed Execute Mode thinking levels for Task Mode:
+ * - [DEFAULT]: Original fast default behavior (omits `thinkingConfig` — zero added latency).
+ * - [MEDIUM]: Balanced thinking level when explicitly requested.
+ * - [HIGH]: Maximum deep reasoning when "Always Max Thinking" is enabled in Settings.
+ */
+enum class ExecuteThinkingLevel(val wireValue: String, val badgeLabel: String) {
+    DEFAULT("DEFAULT", "FAST"),
+    MEDIUM("MEDIUM", "MED"),
+    HIGH("HIGH", "MAX")
+}
+
+/**
  * Common interface for TapMind's Task Mode AI execution pipe (100% Groq API with user-selected model).
  */
 interface LiveAgentPipe {
@@ -85,9 +97,14 @@ interface LiveAgentPipe {
     val needsContextRehydrate: Boolean
         get() = false
 
+    val currentExecuteThinkingLevel: ExecuteThinkingLevel
+        get() = ExecuteThinkingLevel.DEFAULT
+
     fun markContextRehydrated() {}
 
     fun setTaskSubMode(subMode: TaskSubMode) {}
+
+    suspend fun prepareExecuteThinkingLevel(targetLevel: ExecuteThinkingLevel) {}
 
     suspend fun sendPlanTurnAndAwaitReply(
         userMessage: String,
@@ -164,6 +181,10 @@ You NEVER do random/wrong actions and NEVER falsely claim a task is complete.
      * `check_installed_apps(query)`: Check installed apps and exact package names.
      * `inspect_app(appNameOrPackage)`: Deep X-Ray of exported activities.
      * `web_search_live(query)`: Live Google search for current menus, URLs, or facts.
+     * `music_control(action, query, artist, criteria)`: Control TapMind's built-in background music player (`play_music`, `search_music`, `download_music`, `pause_music`, `resume_music`, `stop_music`, `next_track`, `previous_track`, `list_offline_music`, `delete_offline_music`, `music_status`). Play/download songs INSIDE TapMind directly — never open YouTube/Spotify externally! Pass clean Romanized song name + optional singer (`artist`) and mood/genre/era (`criteria`) so TapMind plays the exact song or falls back cleanly within the same criteria.
+     * **SELECTIVE BACKGROUND VIRTUAL BROWSER (`virtual_browser_open`, `virtual_browser_inspect`, `virtual_browser_action`, `virtual_browser_screenshot`, `virtual_browser_close`)**:
+       - Use ONLY when the user explicitly asks for background/silent/virtual browser OR when Task Mode needs multi-step silent web reading/form lookup/article parsing without hijacking the screen or disturbing the user.
+       - DO NOT route everything into Virtual Browser: keep using real Chrome/installed apps for user accounts/logins, Google auth, banking/UPI payments, or whenever Virtual Browser hits a login wall or CAPTCHA (`BLOCKED_BY_CAPTCHA_OR_CHALLENGE` / `LOGIN_WALL_DETECTED` -> politely fall back to real browser/Chrome or ask user).
    - DIRECT PHONE ACTIONS:
      * `place_call` / `DIAL_NUMBER`, `send_sms_message` / `SEND_SMS`, `SHARE_TEXT`, `SWIPE` (normalized `0..1000` `x, y, x2, y2`, or `direction`), `KEY_PRESS` (`ENTER`, `BACK`, `HOME`, `RECENTS`, `NOTIFICATIONS`, `QUICK_SETTINGS`, `TAKE_SCREENSHOT`), `CLIPBOARD_SET` / `CLIPBOARD_GET` / `device_clipboard`, `MEDIA_CONTROL`, `DEVICE_UTILITY`, `SYSTEM_SETTINGS`, `mark_on_screen`.
      * `SCROLL`: Always pass `direction` (`DOWN`, `UP`, `LEFT`, `RIGHT`), optional `scrollSteps` (`1..3`) or `scrollPixels`, and optional `text` ONLY when searching for a real visible item label (never pass words like `"down"` or `"screen"` in `text`!).

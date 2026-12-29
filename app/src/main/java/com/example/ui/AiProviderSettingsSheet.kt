@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
@@ -89,6 +90,8 @@ fun AiProviderSettingsSheet(
     onToggleFloatingTtsMode: (Boolean) -> Unit = {},
     isDemoMaxStreamingEnabled: Boolean = false,
     onToggleDemoMaxStreaming: (Boolean) -> Unit = {},
+    isAlwaysMaxExecuteThinkingEnabled: Boolean = false,
+    onToggleAlwaysMaxExecuteThinking: (Boolean) -> Unit = {},
     isScreenHighlighterEnabled: Boolean = true,
     onToggleScreenHighlighter: (Boolean) -> Unit = {},
     onFetchModels: (AiProviderConfig, AiProviderMode) -> Unit,
@@ -99,9 +102,12 @@ fun AiProviderSettingsSheet(
     onReloadPreloadedGeminiNormalKey: () -> String? = { null },
     planCustomFetchedModels: List<String> = emptyList(),
     onFetchPlanCustomModels: (AiProviderConfig) -> Unit = {},
+    customMusicBaseUrl: String = "",
+    onUpdateCustomMusicBaseUrl: (String) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var customMusicUrlInput by remember(customMusicBaseUrl) { mutableStateOf(customMusicBaseUrl) }
 
     var selectedNormalProviderMode by remember {
         mutableStateOf(
@@ -933,6 +939,62 @@ fun AiProviderSettingsSheet(
                             checkedTrackColor = TapMindWarningAmber
                         ),
                         modifier = Modifier.testTag("demo_max_streaming_switch")
+                    )
+                }
+            }
+
+            // Always Max Thinking (Execute Mode) Toggle Card
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = if (isAlwaysMaxExecuteThinkingEnabled) TapMindSuccessGreen.copy(alpha = 0.14f)
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border = BorderStroke(
+                    width = 1.2.dp,
+                    color = if (isAlwaysMaxExecuteThinkingEnabled) TapMindSuccessGreen.copy(alpha = 0.78f)
+                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggleAlwaysMaxExecuteThinking(!isAlwaysMaxExecuteThinkingEnabled) }
+                    .testTag("always_max_execute_thinking_card")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bolt,
+                        contentDescription = stringResource(R.string.always_max_execute_thinking_title),
+                        tint = if (isAlwaysMaxExecuteThinkingEnabled) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.always_max_execute_thinking_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(
+                                if (isAlwaysMaxExecuteThinkingEnabled) R.string.always_max_execute_thinking_on_desc
+                                else R.string.always_max_execute_thinking_off_desc
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = isAlwaysMaxExecuteThinkingEnabled,
+                        onCheckedChange = onToggleAlwaysMaxExecuteThinking,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                            checkedTrackColor = TapMindSuccessGreen
+                        ),
+                        modifier = Modifier.testTag("always_max_execute_thinking_switch")
                     )
                 }
             }
@@ -2108,6 +2170,51 @@ fun AiProviderSettingsSheet(
                 }
             }
 
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.LibraryMusic,
+                            contentDescription = null,
+                            tint = TapMindCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.music_custom_source_title),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.music_custom_source_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = customMusicUrlInput,
+                        onValueChange = { customMusicUrlInput = it },
+                        placeholder = { Text(stringResource(R.string.music_custom_source_hint)) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("custom_music_base_url_input")
+                    )
+                }
+            }
+
             if (statusMessage.isNotBlank()) {
                 val isError = statusMessage.startsWith("Could not", ignoreCase = true) ||
                     statusMessage.contains("failed", ignoreCase = true) ||
@@ -2133,6 +2240,7 @@ fun AiProviderSettingsSheet(
 
             Button(
                 onClick = {
+                    onUpdateCustomMusicBaseUrl(customMusicUrlInput)
                     onSaveAndRunDirect(buildDraftConfig())
                     onDismiss()
                 },

@@ -1751,6 +1751,115 @@ object TapMindDirectAiFallback {
     }
 
     /**
+     * Ultra-fast short clause WAV (16kHz PCM16 mono) transcription for Task Mode UV Always-Live.
+     * Prefers Groq Whisper turbo (`~250-450ms`) when a Groq key is configured, and falls back
+     * seamlessly to the fastest available Gemini Flash key from Task/Normal profiles.
+     */
+    suspend fun transcribeUvShortSpeechWav(
+        wavBytes: ByteArray,
+        languageTag: String = "hi-IN"
+    ): String = withContext(Dispatchers.IO) {
+        if (wavBytes.size <= 44) return@withContext ""
+        val cfg = AiProviderConfigStore.current()
+        val groqKeys = cfg.groqProfile.orderedKeysForFailover()
+        val geminiKeys = cfg.geminiTaskProfile.orderedKeysForFailover()
+            .ifEmpty { cfg.geminiNormalProfile.orderedKeysForFailover() }
+
+        // 1. Try Groq Whisper turbo directly with in-memory WAV bytes (no extra disk I/O)
+        for (groqKey in groqKeys) {
+            currentCoroutineContext().ensureActive()
+            val whisperModel = cachedLiveWhisperModels.firstOrNull { it.contains("turbo", ignoreCase = true) }
+                ?: cachedLiveWhisperModels.firstOrNull()
+                ?: "whisper-large-v3-turbo"
+            try {
+                val multipart = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart(
+                        "file",
+                        "uv_clause.wav",
+                        wavBytes.toRequestBody("audio/wav".toMediaType())
+                    )
+                    .addFormDataPart("model", whisperModel)
+                    .addFormDataPart("response_format", "text")
+                    .addFormDataPart("temperature", "0")
+                    .build()
+
+                val req = Request.Builder()
+                    .url(buildAudioTranscriptionsUrl())
+                    .header("Authorization", "Bearer ${groqKey.trim()}")
+                    .post(multipart)
+                    .build()
+
+                fastChatHttpClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty().trim()
+                    if (resp.isSuccessful) {
+                        return@withContext raw
+                    }
+                    Log.w(TAG, "UV Groq Whisper HTTP ${resp.code}: ${raw.take(120)}")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "UV Groq Whisper attempt error: ${t.message}")
+            }
+        }
+
+        // 2. Fallback to fast Gemini Flash audio transcription
+        if (geminiKeys.isNotEmpty()) {
+            val audioB64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+            val reqBody = buildGeminiAudioTranscriptionBodyJson(
+                audioBase64 = audioB64,
+                mimeType = "audio/wav",
+                languageTag = languageTag
+            )
+            var modelId = cfg.geminiNormalProfile.selectedModel.trim()
+                .takeIf { it.isNotBlank() && it.contains("flash", ignoreCase = true) }
+                ?: AiProviderConfig.rankPlanFlashModels(cfg.geminiPlanProfile.cachedFetchedModels).firstOrNull()
+                ?: "gemini-2.5-flash"
+
+            for (key in geminiKeys) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    val respJson = try {
+                        executeGeminiNormalGenerateContent(
+                            client = fastChatHttpClient,
+                            apiKey = key,
+                            modelId = modelId,
+                            requestBodyJson = reqBody
+                        )
+                    } catch (httpErr: GroqHttpException) {
+                        if (isModelUnavailableError(httpErr)) {
+                            val fetched = fetchGeminiNormalModels(listOf(key), 0).getOrNull()
+                            val replacement = fetched?.models?.firstOrNull {
+                                it.contains("flash", ignoreCase = true)
+                            } ?: fetched?.models?.firstOrNull()
+                            if (!replacement.isNullOrBlank()) {
+                                modelId = replacement
+                                executeGeminiNormalGenerateContent(
+                                    client = fastChatHttpClient,
+                                    apiKey = key,
+                                    modelId = modelId,
+                                    requestBodyJson = reqBody
+                                )
+                            } else {
+                                throw httpErr
+                            }
+                        } else {
+                            throw httpErr
+                        }
+                    }
+                    return@withContext parseGeminiNormalResponse(respJson).text.trim()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Log.w(TAG, "UV Gemini Flash STT fallback failed: ${t.message}")
+                }
+            }
+        }
+        return@withContext ""
+    }
+
+    /**
      * Synthesizes structured Notes JSON from text/transcript via `pdfRestHttpClient` (240s timeout)
      * with automatic 404 model recovery & 429 rate-limit retry/failover.
      */

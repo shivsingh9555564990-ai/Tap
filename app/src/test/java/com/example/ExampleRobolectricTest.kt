@@ -306,19 +306,28 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `task mode testing bypass stays permanently disabled and submode persists`() {
+    fun `normal mode and task mode testing bypass toggle independently while band lock default stays false`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
+        assertFalse(com.example.band.BluetoothBandState().isAppUnlockedForBand)
+
         com.example.agent.AgentRuntimeState.setTaskModeTestingBypass(context, true)
+        com.example.agent.AgentRuntimeState.setNormalModeTestingBypass(context, true)
         com.example.agent.AgentRuntimeState.setTaskSubMode(context, com.example.agent.TaskSubMode.EXECUTE_MODE)
-        assertFalse(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
         assertEquals(
             com.example.agent.TaskSubMode.EXECUTE_MODE,
             com.example.agent.AgentRuntimeState.state.value.taskSubMode
         )
 
+        com.example.agent.AgentRuntimeState.setNormalModeTestingBypass(context, false)
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
+
         com.example.agent.AgentRuntimeState.setTaskModeTestingBypass(context, false)
         com.example.agent.AgentRuntimeState.setTaskSubMode(context, com.example.agent.TaskSubMode.PLAN_MODE)
         assertFalse(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
         assertEquals(
             com.example.agent.TaskSubMode.PLAN_MODE,
             com.example.agent.AgentRuntimeState.state.value.taskSubMode
@@ -848,5 +857,401 @@ class ExampleRobolectricTest {
                 modelTag = "Plan URL Test"
             )
         )
+    }
+
+    @Test
+    fun `in-app music catalog parsers, Room MusicDao persistence, and Normal AI music tools work offline`() =
+        kotlinx.coroutines.runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+
+            // 1. Audius host + track parser + Internet Archive + custom URL JSON parsers
+            val hosts = com.example.music.TapMindMusicCatalogClient.parseAudiusHostDiscovery(
+                """{"data":["https://discoveryprovider.audius.co/","http://insecure.ignored","https://audius-dn.example.org"]}"""
+            )
+            assertEquals(2, hosts.size)
+            assertEquals("https://discoveryprovider.audius.co", hosts[0])
+
+            val audiusTracks = com.example.music.TapMindMusicCatalogClient.parseAudiusTracksJson(
+                rawJson = """{"data":[{"id":"t99","title":"Sunset Lofi","duration":185,"user":{"name":"Aarav Beats"},"artwork":{"480x480":"https://img.example.com/art.jpg"}}]}""",
+                discoveryHost = "https://discoveryprovider.audius.co"
+            )
+            assertEquals(1, audiusTracks.size)
+            assertEquals("aud_t99", audiusTracks[0].trackId)
+            assertEquals("Sunset Lofi", audiusTracks[0].title)
+            assertEquals("Aarav Beats", audiusTracks[0].artist)
+            assertTrue(audiusTracks[0].streamUrl.contains("/v1/tracks/t99/stream"))
+
+            val pickedFile = com.example.music.TapMindMusicCatalogClient.pickPlayableArchiveFile(
+                """{"result":[{"name":"cover.jpg"},{"name":"bhajan_audio.mp3","length":"241.8"}]}"""
+            )
+            assertEquals("bhajan_audio.mp3", pickedFile?.fileName)
+            assertEquals(241, pickedFile?.durationSec)
+
+            val multiFiles = com.example.music.TapMindMusicCatalogClient.pickPlayableArchiveFiles(
+                """{"result":[{"name":"track1_64kb.mp3","length":"180"},{"name":"01_Kesariya_Lofi.mp3","length":"210","title":"Kesariya Lofi"},{"name":"02_Tum_Hi_Ho.mp3","length":"260"}]}""",
+                maxPerItem = 3
+            )
+            assertEquals(2, multiFiles.size)
+            assertEquals("01_Kesariya_Lofi.mp3", multiFiles[0].fileName)
+            assertEquals("Kesariya Lofi", multiFiles[0].trackTitle)
+
+            assertTrue(com.example.music.TapMindMusicCatalogClient.isLikelyIndianMusicQuery(""))
+            assertTrue(com.example.music.TapMindMusicCatalogClient.isLikelyIndianMusicQuery("Arijit Singh Hindi songs"))
+            assertTrue(com.example.music.TapMindMusicCatalogClient.isLikelyIndianMusicQuery("हिंदी गाना"))
+            assertFalse(com.example.music.TapMindMusicCatalogClient.isLikelyIndianMusicQuery("Mozart symphony"))
+
+            val defaultLucene = com.example.music.TapMindMusicCatalogClient.buildArchiveLuceneQuery("")
+            assertTrue(defaultLucene.contains("hindi") && defaultLucene.contains("bollywood"))
+            assertTrue(defaultLucene.contains("mediatype:(audio)"))
+
+            val customTracks = com.example.music.TapMindMusicCatalogClient.parseCustomMusicTracksJson(
+                """{"tracks":[{"id":"c1","title":"Focus Rain","artist":"TapMind","durationSec":300,"url":"https://cdn.example.com/rain.mp3"}]}"""
+            )
+            assertEquals(1, customTracks.size)
+            assertEquals("Focus Rain", customTracks[0].title)
+
+            // 2. Room Database v6 MusicDao persistence
+            val db = androidx.room.Room.inMemoryDatabaseBuilder(
+                context,
+                com.example.data.TapMindDatabase::class.java
+            ).allowMainThreadQueries().build()
+            try {
+                val dao = db.musicDao()
+                dao.upsertTrack(
+                    com.example.data.DownloadedMusicEntity(
+                        trackId = "aud_t99",
+                        title = "Sunset Lofi",
+                        artist = "Aarav Beats",
+                        durationSec = 185,
+                        artworkUrl = "",
+                        streamUrl = "https://discoveryprovider.audius.co/v1/tracks/t99/stream",
+                        localFilePath = "/tmp/sunset_lofi.mp3",
+                        sourceProvider = com.example.data.DownloadedMusicEntity.PROVIDER_AUDIUS,
+                        fileSizeBytes = 3_200_000L
+                    )
+                )
+                val queried = dao.searchOfflineTracks("Sunset")
+                assertEquals(1, queried.size)
+                assertEquals("aud_t99", queried[0].trackId)
+                dao.deleteTrackById("aud_t99")
+                assertEquals(0, dao.getAllTracksList().size)
+            } finally {
+                db.close()
+            }
+
+            // 3. Normal AI tools array keeps length 4 and includes music category/actions
+            val normalTools = com.example.ai.NormalLiveWebSocketEngine.buildNormalAiToolsJsonArray()
+            assertEquals(4, normalTools.length())
+            assertTrue(normalTools.toString().contains("play_music"))
+
+            // 4. Virtual browser JS string decoding handles quoted JSON strings cleanly
+            assertEquals(
+                "{\"ok\":true}",
+                com.example.browser.TapMindVirtualBrowserManager.decodeJsStringResult("\"{\\\"ok\\\":true}\"")
+            )
+        }
+
+    @Test
+    fun `exact song matching, Archive multi-file ranking, and same-criteria fallback preserve user intent`() {
+        // 1. Hinglish & Devanagari criteria parsing strips filler words cleanly
+        val arijitSad = com.example.music.TapMindMusicCatalogClient.parseSongCriteria(
+            rawQuery = "Arijit Singh ka sad gaana bajao"
+        )
+        assertEquals("arijit singh", arijitSad.matchedArtistPhrase)
+        assertTrue(arijitSad.criteriaTokens.contains("sad"))
+        assertFalse(arijitSad.hasSpecificSongName)
+
+        val specificHindi = com.example.music.TapMindMusicCatalogClient.parseSongCriteria(
+            rawQuery = "तुम ही हो गाना बजाओ"
+        )
+        assertEquals(listOf("tum", "hi", "ho"), specificHindi.songTitleTokens)
+        assertTrue(specificHindi.hasSpecificSongName)
+        assertTrue(specificHindi.isIndianPreferred)
+
+        val hanuman = com.example.music.TapMindMusicCatalogClient.parseSongCriteria(
+            rawQuery = "हनुमान चालीसा चलाओ"
+        )
+        assertTrue(hanuman.criteriaTokens.contains("chalisa"))
+        assertTrue(hanuman.cleanedQuery.contains("hanuman"))
+
+        // 2. Multi-file Archive album picks the exact requested song inside the album first
+        val albumJson = """{"result":[
+            {"name":"01_Meri_Aashiqui.mp3","length":"240","title":"Meri Aashiqui"},
+            {"name":"02_Chahu_Main_Ya_Naa.mp3","length":"255","title":"Chahu Main Ya Naa"},
+            {"name":"05_Tum_Hi_Ho.mp3","length":"262","title":"Tum Hi Ho"}
+        ]}"""
+        val rankedFiles = com.example.music.TapMindMusicCatalogClient.pickPlayableArchiveFiles(
+            rawFilesMetaJson = albumJson,
+            maxPerItem = 2,
+            queryTokens = listOf("tum", "hi", "ho"),
+            rawQueryPhrase = "tum hi ho"
+        )
+        assertEquals(2, rankedFiles.size)
+        assertEquals("05_Tum_Hi_Ho.mp3", rankedFiles[0].fileName)
+
+        // 3. Track scoring ranks exact song title strictly above generic mood/cover tracks
+        val parsedTumHiHo = com.example.music.TapMindMusicCatalogClient.parseSongCriteria(
+            rawQuery = "Tum Hi Ho",
+            artistHint = "Arijit Singh",
+            criteriaHint = "romantic hindi"
+        )
+        val unrelatedEdm = com.example.music.TapMindMusicTrack(
+            trackId = "edm_1",
+            title = "Random EDM Beat",
+            artist = "DJ Zero",
+            durationSec = 190
+        )
+        val sameCriteriaOther = com.example.music.TapMindMusicTrack(
+            trackId = "arch_2",
+            title = "Channa Mereya",
+            artist = "Arijit Singh",
+            durationSec = 280,
+            sourceProvider = com.example.data.DownloadedMusicEntity.PROVIDER_ARCHIVE,
+            criteriaTags = "hindi romantic bollywood"
+        )
+        val exactSong = com.example.music.TapMindMusicTrack(
+            trackId = "arch_3",
+            title = "Tum Hi Ho",
+            artist = "Arijit Singh",
+            durationSec = 262,
+            sourceProvider = com.example.data.DownloadedMusicEntity.PROVIDER_ARCHIVE,
+            criteriaTags = "hindi romantic bollywood"
+        )
+        val rankedTracks = com.example.music.TapMindMusicCatalogClient.rankAndDedupeTracks(
+            tracks = listOf(unrelatedEdm, sameCriteriaOther, exactSong),
+            parsed = parsedTumHiHo,
+            limit = 5
+        )
+        assertEquals("arch_3", rankedTracks[0].trackId)
+        assertEquals("arch_2", rankedTracks[1].trackId)
+        assertTrue(com.example.music.TapMindMusicCatalogClient.isStrongExactMatch(rankedTracks[0], parsedTumHiHo))
+        assertFalse(com.example.music.TapMindMusicCatalogClient.isStrongExactMatch(rankedTracks[1], parsedTumHiHo))
+
+        // 4. Same-criteria fallback queries preserve artist + mood/genre + language when exact song missing
+        val fallbacks = com.example.music.TapMindMusicCatalogClient.buildCriteriaFallbackQueries(
+            com.example.music.TapMindMusicCatalogClient.parseSongCriteria(
+                rawQuery = "Raabta Arijit Singh romantic",
+                artistHint = "Arijit Singh",
+                criteriaHint = "romantic hindi"
+            )
+        )
+        assertTrue(fallbacks.any { it.contains("arijit singh") && it.contains("romantic") })
+        assertTrue(fallbacks.any { it.contains("hindi") && it.contains("romantic") })
+
+        // 5. Normal AI app_control schema exposes artist & criteria fields while keeping length 4
+        val normalTools = com.example.ai.NormalLiveWebSocketEngine.buildNormalAiToolsJsonArray()
+        assertEquals(4, normalTools.length())
+        assertTrue(normalTools.toString().contains("\"artist\""))
+        assertTrue(normalTools.toString().contains("\"criteria\""))
+    }
+
+    @Test
+    fun `fast default execute thinking omits thinkingConfig unless always-max is enabled`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.agent.AgentRuntimeState.ensureVaultLoaded(context)
+        com.example.agent.AgentRuntimeState.setAlwaysMaxExecuteThinkingEnabled(context, false)
+
+        // 1. Plan Mode max thinking strategies across model families stay strong when requested
+        assertEquals(
+            com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.LEVEL_XHIGH,
+            com.example.ai.GeminiTaskLiveWebSocketEngine.initialPlanThinkingStrategyForModel("gemini-4-hydrogen")
+        )
+        assertEquals(
+            "XHIGH",
+            com.example.ai.GeminiTaskLiveWebSocketEngine.buildPlanMaxThinkingConfig(
+                com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.LEVEL_XHIGH
+            )?.optString("thinkingLevel")
+        )
+        assertEquals(
+            com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.LEVEL_HIGH,
+            com.example.ai.GeminiTaskLiveWebSocketEngine.initialPlanThinkingStrategyForModel("gemini-3.5-flash")
+        )
+        assertEquals(
+            "HIGH",
+            com.example.ai.GeminiTaskLiveWebSocketEngine.buildPlanMaxThinkingConfig(
+                com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.LEVEL_HIGH
+            )?.optString("thinkingLevel")
+        )
+        assertEquals(
+            com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.BUDGET_DYNAMIC_MAX,
+            com.example.ai.GeminiTaskLiveWebSocketEngine.initialPlanThinkingStrategyForModel("gemini-2.5-flash")
+        )
+        assertEquals(
+            -1,
+            com.example.ai.GeminiTaskLiveWebSocketEngine.buildPlanMaxThinkingConfig(
+                com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.BUDGET_DYNAMIC_MAX
+            )?.optInt("thinkingBudget")
+        )
+        assertEquals(
+            com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.NONE,
+            com.example.ai.GeminiTaskLiveWebSocketEngine.initialPlanThinkingStrategyForModel("gemini-2.0-flash")
+        )
+
+        // 2. Execute Mode stays DEFAULT (fast, no forced thinkingConfig) when Always Max is OFF
+        assertEquals(
+            com.example.ai.ExecuteThinkingLevel.DEFAULT,
+            com.example.ai.GeminiTaskLiveWebSocketEngine.evaluateExecuteThinkingLevel(
+                isInitialGoal = true,
+                alwaysMaxEnabled = false
+            )
+        )
+        assertEquals(
+            com.example.ai.ExecuteThinkingLevel.DEFAULT,
+            com.example.ai.GeminiTaskLiveWebSocketEngine.evaluateExecuteThinkingLevel(
+                isInitialGoal = false,
+                lastStepSucceeded = false,
+                loopWarning = "APP_LOOP_ALERT",
+                hasScreenStallOrAudit = true,
+                alwaysMaxEnabled = false
+            )
+        )
+
+        // 3. WebSocket setup JSON omits thinkingConfig in default Execute Mode, attaches HIGH when Always Max / HIGH is applied
+        val wsEngine = com.example.ai.GeminiTaskLiveWebSocketEngine(apiKeys = listOf("AIzaTestWsKey123456"))
+        val defaultGenCfg = org.json.JSONObject(wsEngine.buildSetupPayloadJson())
+            .getJSONObject("setup")
+            .getJSONObject("generationConfig")
+        assertFalse(defaultGenCfg.has("thinkingConfig"))
+
+        wsEngine.applyExecuteThinkingLevelLocked(com.example.ai.ExecuteThinkingLevel.HIGH)
+        val highSetup = org.json.JSONObject(wsEngine.buildSetupPayloadJson())
+            .getJSONObject("setup")
+            .getJSONObject("generationConfig")
+            .getJSONObject("thinkingConfig")
+            .getString("thinkingLevel")
+        assertEquals("HIGH", highSetup)
+
+        // 4. Settings Always Max Execute Mode toggle persists & overrides to HIGH across all steps
+        com.example.agent.AgentRuntimeState.setAlwaysMaxExecuteThinkingEnabled(context, true)
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled)
+        assertEquals(
+            com.example.ai.ExecuteThinkingLevel.HIGH,
+            com.example.ai.GeminiTaskLiveWebSocketEngine.evaluateExecuteThinkingLevel(
+                isInitialGoal = true,
+                alwaysMaxEnabled = com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled
+            )
+        )
+        assertEquals(
+            com.example.ai.ExecuteThinkingLevel.HIGH,
+            com.example.ai.GeminiTaskLiveWebSocketEngine.evaluateExecuteThinkingLevel(
+                isInitialGoal = false,
+                lastStepSucceeded = true,
+                lastActionOutcome = "Clicked clean button",
+                alwaysMaxEnabled = com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled
+            )
+        )
+
+        // Reset toggle cleanly to false
+        com.example.agent.AgentRuntimeState.setAlwaysMaxExecuteThinkingEnabled(context, false)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled)
+    }
+
+    @Test
+    fun `uv command router and runtime state handle wake barge in instant local actions and complex task fallthrough`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.agent.AgentRuntimeState.ensureVaultLoaded(context)
+
+        // 1. Voice stop command
+        assertTrue(
+            com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("uv band karo")
+                is com.example.agent.UvRouteAction.StopUvMode
+        )
+
+        // 2. Hey Mind barge-in (bare & inline)
+        val bareWake = com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("Hey Mind")
+        assertTrue(bareWake is com.example.agent.UvRouteAction.HeyMindBargeIn)
+        assertEquals("", (bareWake as com.example.agent.UvRouteAction.HeyMindBargeIn).inlineCommand)
+
+        val inlineWake = com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("Hey Mind youtube open karo")
+        assertTrue(inlineWake is com.example.agent.UvRouteAction.HeyMindBargeIn)
+        assertEquals("youtube open karo", (inlineWake as com.example.agent.UvRouteAction.HeyMindBargeIn).inlineCommand)
+
+        // 3. Instant local gestures & global navigation
+        val scrollDown = com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("neeche karo")
+        assertEquals(com.example.agent.UvRouteAction.InstantLocalScroll("DOWN"), scrollDown)
+
+        val goBack = com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("back jao")
+        assertEquals(com.example.agent.UvRouteAction.InstantLocalGlobalNav("BACK"), goBack)
+
+        val clickSend = com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("send button click karo")
+        assertEquals(com.example.agent.UvRouteAction.InstantLocalClickTarget("send"), clickSend)
+
+        // 4. Multi-step / complex tasks stay on full gemini-4-live AI engine
+        val researchCmd = com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("amazon par shoes search karo")
+        assertTrue(researchCmd is com.example.agent.UvRouteAction.ExecuteOrSteerWithAi)
+
+        // 5. Unique vs ambiguous element matching
+        val fakeNode1 = android.view.accessibility.AccessibilityNodeInfo.obtain()
+        val fakeNode2 = android.view.accessibility.AccessibilityNodeInfo.obtain()
+        val fakeNode3 = android.view.accessibility.AccessibilityNodeInfo.obtain()
+        val sendNode = com.example.agent.UiElementNode(
+            id = 7,
+            label = "Send",
+            className = "android.widget.Button",
+            viewIdName = "com.example:id/send_btn",
+            bounds = android.graphics.Rect(0, 0, 100, 100),
+            isClickable = true,
+            isLongClickable = false,
+            isEditable = false,
+            isScrollable = false,
+            isFocused = false,
+            nodeRef = fakeNode1
+        )
+        val duplicateSendNode = sendNode.copy(id = 8, nodeRef = fakeNode2)
+        val cancelNode = sendNode.copy(id = 9, label = "Cancel", viewIdName = "com.example:id/cancel_btn", nodeRef = fakeNode3)
+
+        assertEquals(
+            7,
+            com.example.agent.TapMindUvCommandRouter.matchUniqueClickableElementNode(
+                listOf(sendNode, cancelNode),
+                "send"
+            )?.id
+        )
+        assertEquals(
+            null,
+            com.example.agent.TapMindUvCommandRouter.matchUniqueClickableElementNode(
+                listOf(sendNode, duplicateSendNode, cancelNode),
+                "send"
+            )
+        )
+        assertEquals(
+            null,
+            com.example.agent.TapMindUvCommandRouter.matchUniqueClickableElementNode(
+                listOf(cancelNode),
+                "send"
+            )
+        )
+
+        // 6. TTS echo filter skips self-speech while preserving Hey Mind wake triggers
+        assertTrue(
+            com.example.agent.TapMindUvCommandRouter.isLikelyTtsEcho(
+                transcript = "यूवी ऑन हो गया है",
+                recentSpokenText = "यूवी ऑन हो गया है।"
+            )
+        )
+        assertFalse(
+            com.example.agent.TapMindUvCommandRouter.isLikelyTtsEcho(
+                transcript = "Hey Mind",
+                recentSpokenText = "यूवी ऑन हो गया है।"
+            )
+        )
+
+        // 7. WAV header encoding check (44-byte RIFF/WAVE header + PCM payload)
+        val pcm = ByteArray(320)
+        val wav = com.example.agent.TapMindUvCommandRouter.buildWavPcm16Mono16k(pcm)
+        assertEquals(44 + pcm.size, wav.size)
+        assertEquals('R'.code.toByte(), wav[0])
+        assertEquals('I'.code.toByte(), wav[1])
+        assertEquals('W'.code.toByte(), wav[8])
+        assertEquals('E'.code.toByte(), wav[11])
+
+        // 8. UV Always-Live state survives task reset unless clearFloatingMode = true
+        com.example.agent.AgentRuntimeState.setUvAlwaysLiveState(true, true, "जी बोलिए")
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isUvAlwaysLiveActive)
+        com.example.agent.AgentRuntimeState.resetToIdle(clearFloatingMode = false)
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isUvAlwaysLiveActive)
+        com.example.agent.AgentRuntimeState.resetToIdle(clearFloatingMode = true)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isUvAlwaysLiveActive)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isUvBargeInWindowOpen)
     }
 }

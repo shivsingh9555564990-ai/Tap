@@ -92,9 +92,9 @@ class ExampleUnitTest {
         assertEquals("AQ.test_gemini_key_1", restored?.geminiTaskProfile?.primaryApiKey())
         assertEquals("gemini-4-live", restored?.geminiTaskProfile?.selectedModel)
 
-        // Silent Tool-Only + Plan/Execute Gemini 4 Live engine declares 18 task tools (no chat_reply!)
+        // Silent Tool-Only + Plan/Execute Gemini 4 Live engine declares 24 task tools (including music & selective virtual browser!)
         val geminiTools = com.example.ai.GeminiTaskLiveWebSocketEngine.GEMINI_TASK_TOOL_NAMES
-        assertEquals(18, geminiTools.size)
+        assertEquals(24, geminiTools.size)
         assertFalse(geminiTools.contains("chat_reply"))
         assertTrue(geminiTools.contains("execute_actions"))
         assertTrue(geminiTools.contains("finish_task"))
@@ -107,6 +107,12 @@ class ExampleUnitTest {
         assertTrue(geminiTools.contains("switch_to_execute_mode"))
         assertTrue(geminiTools.contains("switch_to_normal_mode"))
         assertTrue(geminiTools.contains("switch_to_plan_mode"))
+        assertTrue(geminiTools.contains("music_control"))
+        assertTrue(geminiTools.contains("virtual_browser_open"))
+        assertTrue(geminiTools.contains("virtual_browser_inspect"))
+        assertTrue(geminiTools.contains("virtual_browser_action"))
+        assertTrue(geminiTools.contains("virtual_browser_screenshot"))
+        assertTrue(geminiTools.contains("virtual_browser_close"))
         assertTrue(com.example.ai.GeminiTaskLiveWebSocketEngine.SILENT_TOOL_ONLY_HEADER.contains("ZERO SPEECH"))
     }
 
@@ -2921,5 +2927,53 @@ class ExampleUnitTest {
         assertEquals(AgentActionType.SCROLL, directTurn.decision.action)
         assertEquals("RIGHT", directTurn.decision.direction)
         assertEquals(2, directTurn.decision.scrollSteps)
+    }
+
+    @Test
+    fun musicUtilityAndSelectiveVirtualBrowserRouting_followStrictSafetyPolicies() {
+        val nextMatch = com.example.band.TapMindUtilityEngine.parseMusicControlCommand("next song")
+        assertEquals("next_track", nextMatch?.action)
+
+        val pauseMatch = com.example.band.TapMindUtilityEngine.parseMusicControlCommand("gaana pause karo")
+        assertEquals("pause_music", pauseMatch?.action)
+
+        val stopMatch = com.example.band.TapMindUtilityEngine.parseMusicControlCommand("stop music")
+        assertEquals("stop_music", stopMatch?.action)
+
+        val offlinePlay = com.example.band.TapMindUtilityEngine.parseMusicControlCommand("offline song chalao")
+        assertEquals("play_music", offlinePlay?.action)
+        assertEquals("", offlinePlay?.query)
+        assertEquals(true, offlinePlay?.offlineOnly)
+
+        val offlineSpecificPlay = com.example.band.TapMindUtilityEngine.parseMusicControlCommand("offline Arijit song chalao")
+        assertEquals("play_music", offlineSpecificPlay?.action)
+        assertEquals("Arijit", offlineSpecificPlay?.query)
+        assertEquals(true, offlineSpecificPlay?.offlineOnly)
+
+        // YouTube requests must NOT be stolen by the music transport shortcut
+        assertEquals(null, com.example.band.TapMindUtilityEngine.parseMusicControlCommand("YouTube par pause karo"))
+
+        // Virtual browser URL normalization enforces HTTP/HTTPS and blocks file:// or javascript:// schemes
+        assertEquals(
+            "https://example.com",
+            com.example.browser.TapMindVirtualBrowserManager.normalizeRequestedUrl("https://example.com")
+        )
+        assertEquals(
+            "https://wikipedia.org/wiki/India",
+            com.example.browser.TapMindVirtualBrowserManager.normalizeRequestedUrl("wikipedia.org/wiki/India")
+        )
+        assertEquals(
+            null,
+            com.example.browser.TapMindVirtualBrowserManager.normalizeRequestedUrl("file:///etc/passwd")
+        )
+        assertEquals(
+            null,
+            com.example.browser.TapMindVirtualBrowserManager.normalizeRequestedUrl("javascript:alert(1)")
+        )
+
+        val prompt = com.example.ai.LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT
+        assertTrue(prompt.contains("music_control"))
+        assertTrue(prompt.contains("SELECTIVE BACKGROUND VIRTUAL BROWSER"))
+        assertTrue(prompt.contains("virtual_browser_open"))
     }
 }

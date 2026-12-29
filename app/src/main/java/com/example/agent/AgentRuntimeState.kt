@@ -177,11 +177,15 @@ data class AgentLiveState(
     val lastBandHubFeedback: String = "",
     val isFloatingSkydiveActive: Boolean = false,
     val isFloatingListeningGlow: Boolean = false,
+    val isUvAlwaysLiveActive: Boolean = false,
+    val isUvBargeInWindowOpen: Boolean = false,
+    val uvLiveStatusText: String = "",
     val floatingReplyText: String = "",
     val floatingReplySeq: Long = 0L,
     val floatingStatusSummary: String = "",
     val isFloatingTtsModeEnabled: Boolean = false,
     val isDemoMaxStreamingEnabled: Boolean = false,
+    val isAlwaysMaxExecuteThinkingEnabled: Boolean = false,
     val isScreenHighlighterEnabled: Boolean = true,
     val demoMaxLiveFramesSentCount: Int = 0,
     val activeScreenHighlightLabel: String = "",
@@ -195,6 +199,7 @@ data class AgentLiveState(
     val activePlanItemIndex: Int = -1,
     val queuedPlanBatchesCount: Int = 0,
     val isTaskModeTestingBypassEnabled: Boolean = false,
+    val isNormalModeTestingBypassEnabled: Boolean = false,
     val lastTaskError: String = ""
 ) {
     val isActiveOrPaused: Boolean
@@ -217,10 +222,12 @@ object AgentRuntimeState {
     private const val KEY_LECTURE_MIC_SOURCE = "tapmind_lecture_mic_source"
     private const val KEY_FLOATING_TTS_MODE = "tapmind_floating_tts_mode_enabled"
     private const val KEY_DEMO_MAX_STREAMING = "tapmind_demo_max_vision_streaming"
+    private const val KEY_ALWAYS_MAX_EXECUTE_THINKING = "tapmind_always_max_execute_thinking"
     private const val KEY_SCREEN_HIGHLIGHTER_ENABLED = "tapmind_screen_highlighter_enabled"
     private const val KEY_OFFLINE_VOICE_LANG = "tapmind_offline_voice_lang"
     private const val KEY_TASK_SUB_MODE = "tapmind_task_sub_mode"
     private const val KEY_TASK_MODE_TESTING_BYPASS = "tapmind_task_mode_testing_bypass"
+    private const val KEY_NORMAL_MODE_TESTING_BYPASS = "tapmind_normal_mode_testing_bypass"
 
     private val vaultJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -418,6 +425,7 @@ object AgentRuntimeState {
             }.getOrDefault(LectureMicSource.BAND_MIC)
             val savedFloatingTts = prefs.getBoolean(KEY_FLOATING_TTS_MODE, false)
             val savedDemoMaxStreaming = prefs.getBoolean(KEY_DEMO_MAX_STREAMING, false)
+            val savedAlwaysMaxExecuteThinking = prefs.getBoolean(KEY_ALWAYS_MAX_EXECUTE_THINKING, false)
             val savedScreenHighlighter = prefs.getBoolean(KEY_SCREEN_HIGHLIGHTER_ENABLED, true)
             val savedOfflineLang = runCatching {
                 OfflineVoiceLanguage.valueOf(prefs.getString(KEY_OFFLINE_VOICE_LANG, OfflineVoiceLanguage.HINDI.name).orEmpty())
@@ -426,10 +434,8 @@ object AgentRuntimeState {
             if (prefs.getString(KEY_TASK_SUB_MODE, "") != TaskSubMode.EXECUTE_MODE.name) {
                 prefs.edit().putString(KEY_TASK_SUB_MODE, TaskSubMode.EXECUTE_MODE.name).apply()
             }
-            val savedTaskTestingBypass = false
-            if (prefs.contains(KEY_TASK_MODE_TESTING_BYPASS)) {
-                prefs.edit().remove(KEY_TASK_MODE_TESTING_BYPASS).apply()
-            }
+            val savedTaskTestingBypass = prefs.getBoolean(KEY_TASK_MODE_TESTING_BYPASS, false)
+            val savedNormalTestingBypass = prefs.getBoolean(KEY_NORMAL_MODE_TESTING_BYPASS, false)
 
             val map = linkedMapOf<String, String>()
             runCatching {
@@ -530,10 +536,12 @@ object AgentRuntimeState {
                 lectureMicSource = savedLectureMic,
                 isFloatingTtsModeEnabled = savedFloatingTts,
                 isDemoMaxStreamingEnabled = savedDemoMaxStreaming,
+                isAlwaysMaxExecuteThinkingEnabled = savedAlwaysMaxExecuteThinking,
                 isScreenHighlighterEnabled = savedScreenHighlighter,
                 offlineSpeechActiveLang = savedOfflineLang,
                 taskSubMode = savedTaskSubMode,
-                isTaskModeTestingBypassEnabled = savedTaskTestingBypass
+                isTaskModeTestingBypassEnabled = savedTaskTestingBypass,
+                isNormalModeTestingBypassEnabled = savedNormalTestingBypass
             )
             vaultLoaded = true
         }
@@ -564,14 +572,26 @@ object AgentRuntimeState {
         }
     }
 
-    fun setTaskModeTestingBypass(context: Context, @Suppress("UNUSED_PARAMETER") enabled: Boolean) {
+    fun setTaskModeTestingBypass(context: Context, enabled: Boolean) {
         ensureVaultLoaded(context)
-        _state.value = _state.value.copy(isTaskModeTestingBypassEnabled = false)
+        _state.value = _state.value.copy(isTaskModeTestingBypassEnabled = enabled)
         runCatching {
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .remove(KEY_TASK_MODE_TESTING_BYPASS)
+                .putBoolean(KEY_TASK_MODE_TESTING_BYPASS, enabled)
+                .apply()
+        }
+    }
+
+    fun setNormalModeTestingBypass(context: Context, enabled: Boolean) {
+        ensureVaultLoaded(context)
+        _state.value = _state.value.copy(isNormalModeTestingBypassEnabled = enabled)
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_NORMAL_MODE_TESTING_BYPASS, enabled)
                 .apply()
         }
     }
@@ -759,6 +779,18 @@ object AgentRuntimeState {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_DEMO_MAX_STREAMING, enabled)
+                .apply()
+        }
+    }
+
+    fun setAlwaysMaxExecuteThinkingEnabled(context: Context, enabled: Boolean) {
+        ensureVaultLoaded(context)
+        _state.value = _state.value.copy(isAlwaysMaxExecuteThinkingEnabled = enabled)
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_ALWAYS_MAX_EXECUTE_THINKING, enabled)
                 .apply()
         }
     }
@@ -1188,6 +1220,18 @@ object AgentRuntimeState {
         return nextMuted
     }
 
+    fun setUvAlwaysLiveState(
+        active: Boolean,
+        bargeInOpen: Boolean = false,
+        statusText: String = ""
+    ) {
+        _state.value = _state.value.copy(
+            isUvAlwaysLiveActive = active,
+            isUvBargeInWindowOpen = if (active) bargeInOpen else false,
+            uvLiveStatusText = if (active) statusText else ""
+        )
+    }
+
     fun resetToIdle(
         message: String = "TapMind Agent Ready",
         clearFloatingMode: Boolean = false
@@ -1199,10 +1243,13 @@ object AgentRuntimeState {
             activeActionBadge = "IDLE",
             isSpeaking = false,
             isListeningVoice = false,
-            isFloatingListeningGlow = false,
+            isFloatingListeningGlow = if (clearFloatingMode) false else _state.value.isUvAlwaysLiveActive,
             pendingUpfrontInputs = null,
             isTaskCompletedPaused = false,
             isFloatingSkydiveActive = if (clearFloatingMode) false else _state.value.isFloatingSkydiveActive,
+            isUvAlwaysLiveActive = if (clearFloatingMode) false else _state.value.isUvAlwaysLiveActive,
+            isUvBargeInWindowOpen = if (clearFloatingMode) false else _state.value.isUvBargeInWindowOpen,
+            uvLiveStatusText = if (clearFloatingMode) "" else _state.value.uvLiveStatusText,
             floatingReplyText = if (clearFloatingMode) "" else _state.value.floatingReplyText,
             floatingStatusSummary = if (clearFloatingMode) "" else _state.value.floatingStatusSummary
         )

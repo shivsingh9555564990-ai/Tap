@@ -285,10 +285,25 @@ class TapMindBandAudioEngine(
         engineScope.launch {
             for (req in speechQueue) {
                 val myEpoch = cancelEpoch.get()
+                runCatching {
+                    com.example.music.TapMindMusicPlayerManager
+                        .getInstance(context)
+                        .pauseForVoiceInteraction()
+                }
                 val played = runCatching {
                     synthesizeAndPlayStrictlyOnBand(req, myEpoch)
                 }.getOrDefault(false)
                 req.completion.complete(played)
+                if (speechQueue.isEmpty &&
+                    !AgentRuntimeState.state.value.isListeningVoice &&
+                    !isCurrentlyPlaying.get()
+                ) {
+                    runCatching {
+                        com.example.music.TapMindMusicPlayerManager
+                            .getInstance(context)
+                            .resumeAfterVoiceInteractionIfAutoPaused()
+                    }
+                }
             }
         }
     }
@@ -410,6 +425,13 @@ class TapMindBandAudioEngine(
         activeAudioTrack = null
         isCurrentlyPlaying.set(false)
         AgentRuntimeState.update { it.copy(isSpeaking = false) }
+        if (!AgentRuntimeState.state.value.isListeningVoice) {
+            runCatching {
+                com.example.music.TapMindMusicPlayerManager
+                    .getInstance(context)
+                    .resumeAfterVoiceInteractionIfAutoPaused()
+            }
+        }
     }
 
     private suspend fun synthesizeAndPlayStrictlyOnBand(

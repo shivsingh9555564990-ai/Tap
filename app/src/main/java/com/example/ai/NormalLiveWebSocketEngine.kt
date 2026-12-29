@@ -99,9 +99,10 @@ class NormalLiveWebSocketEngine(
             }
             appendLine("TOOLS (never fake actions without calling):")
             appendLine("- `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)`: live news, scores, weather, prices, facts.")
-            appendLine("- `app_control(category, action, ...)`: recording, notes_pdf, sos, documents, band, memory_fields, mode_nav (dispatch_to_task_mode, update_running_task, switch_to_task_mode, switch_to_normal_mode, open_app_tab, switch_translator, set_activation_mode, set_wake_word, new_normal_chat), direct_system (`direct_system_api` JSON: volume/brightness/dnd/ringer/torch/media/clipboard/info — never open Settings app), screen_highlight, utility (time/date/battery/timer/stop_alarm).")
+            appendLine("- `app_control(category, action, ...)`: recording, notes_pdf, sos, documents, band, memory_fields, music (play_music, search_music, download_music, pause_music, resume_music, stop_music, next_track, previous_track, list_offline_music, delete_offline_music, music_status), mode_nav (dispatch_to_task_mode, update_running_task, switch_to_task_mode, switch_to_normal_mode, open_app_tab, switch_translator, set_activation_mode, set_wake_word, new_normal_chat), direct_system (`direct_system_api` JSON: volume/brightness/dnd/ringer/torch/media/clipboard/info — never open Settings app), screen_highlight, utility (time/date/battery/timer/stop_alarm).")
+            appendLine("MUSIC RULE (STRICT): Whenever user asks to play/download/find ANY song, singer, bhajan, mood, or genre, ALWAYS call `app_control(category=\"music\", action=\"play_music\", query=\"<clean Romanized song title/keywords>\", artist=\"<optional singer>\", criteria=\"<optional mood/genre/era/language e.g. hindi sad, punjabi, bhajan, 90s romantic, lofi>\")` inside TapMind — NEVER dispatch music to YouTube/Task Mode unless user explicitly asks for YouTube app! Report the exact track returned by the tool.")
             appendLine("- `save_memory(key, value)`: save lasting user facts.")
-            appendLine("TASK HANDOFF: For phone app automation (WhatsApp, YouTube, Chrome, calls, messages, WiFi/BT), call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=<goal, app, details>, label=<short title>)` — Gemini 4 Live executes it directly.")
+            appendLine("TASK HANDOFF: For phone app automation (WhatsApp, Chrome, calls, messages, WiFi/BT, or explicit YouTube), call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=<goal, app, details>, label=<short title>)` — Gemini 4 Live executes it directly.")
             if (activeRunningTaskContext.isNotBlank()) {
                 appendLine("RUNNING_TASK: ${activeRunningTaskContext.take(180)}")
             }
@@ -390,10 +391,7 @@ class NormalLiveWebSocketEngine(
                         }
 
                         val parsed = TapMindDirectAiFallback.parseGroqChatResponse(respJson)
-                        val embeddedCalls = if (parsed.toolCalls.isEmpty() &&
-                            endpoint.mode == AiProviderMode.CUSTOM_BASE_URL &&
-                            !isTranslator
-                        ) {
+                        val embeddedCalls = if (parsed.toolCalls.isEmpty() && !isTranslator) {
                             TapMindDirectAiFallback.extractEmbeddedToolCalls(
                                 rawText = parsed.text,
                                 allowedToolNames = NORMAL_EMBEDDED_TOOL_NAMES,
@@ -515,6 +513,48 @@ class NormalLiveWebSocketEngine(
                                             .put("key", memKey)
                                             .put("value", memVal)
                                             .toString()
+                                    }
+
+                                    callName == "music_control" ||
+                                        callName in setOf(
+                                            "play_music", "search_music", "download_music",
+                                            "pause_music", "resume_music", "stop_music",
+                                            "next_track", "previous_track", "list_offline_music",
+                                            "delete_offline_music", "music_status"
+                                        ) -> {
+                                        val actionName = if (callName == "music_control") {
+                                            argsObj.optString("action").trim().ifBlank { "play_music" }
+                                        } else {
+                                            callName
+                                        }
+                                        val outcome = runCatching {
+                                            onAppControlCall?.invoke("music", actionName, argsObj)
+                                                ?: JSONObject().put("status", "error").put("message", "Music handler unavailable").toString()
+                                        }.getOrElse { err ->
+                                            JSONObject().put("status", "error").put("message", "Error: ${err.message ?: "Unknown"}").toString()
+                                        }
+                                        if (outcome.trimStart().startsWith("{")) outcome else JSONObject().put("status", "ok").put("result", outcome).toString()
+                                    }
+
+                                    callName == "music_control" ||
+                                        callName in setOf(
+                                            "play_music", "search_music", "download_music",
+                                            "pause_music", "resume_music", "stop_music",
+                                            "next_track", "previous_track", "list_offline_music",
+                                            "delete_offline_music", "music_status"
+                                        ) -> {
+                                        val actionName = if (callName == "music_control") {
+                                            argsObj.optString("action").trim().ifBlank { "play_music" }
+                                        } else {
+                                            callName
+                                        }
+                                        val outcome = runCatching {
+                                            onAppControlCall?.invoke("music", actionName, argsObj)
+                                                ?: JSONObject().put("status", "error").put("message", "Music handler unavailable").toString()
+                                        }.getOrElse { err ->
+                                            JSONObject().put("status", "error").put("message", "Error: ${err.message ?: "Unknown"}").toString()
+                                        }
+                                        if (outcome.trimStart().startsWith("{")) outcome else JSONObject().put("status", "ok").put("result", outcome).toString()
                                     }
 
                                     else -> JSONObject().put("status", "unsupported_tool").toString()
@@ -685,6 +725,68 @@ class NormalLiveWebSocketEngine(
                     .put("key", memKey)
                     .put("value", memVal)
                     .toString()
+                formatted to null
+            }
+
+            callName == "music_control" ||
+                callName in setOf(
+                    "play_music", "search_music", "download_music",
+                    "pause_music", "resume_music", "stop_music",
+                    "next_track", "previous_track", "list_offline_music",
+                    "delete_offline_music", "music_status"
+                ) -> {
+                val actionName = if (callName == "music_control") {
+                    argsObj.optString("action").trim().ifBlank { "play_music" }
+                } else {
+                    callName
+                }
+                val outcome = runCatching {
+                    onAppControlCall?.invoke("music", actionName, argsObj)
+                        ?: JSONObject().put("status", "error").put("message", "Music handler unavailable").toString()
+                }.getOrElse { err ->
+                    JSONObject().put("status", "error").put("message", "Error: ${err.message ?: "Unknown"}").toString()
+                }
+                val formatted = if (outcome.trimStart().startsWith("{")) {
+                    outcome
+                } else {
+                    JSONObject()
+                        .put("status", "ok")
+                        .put("category", "music")
+                        .put("action", actionName)
+                        .put("result", outcome)
+                        .toString()
+                }
+                formatted to null
+            }
+
+            callName == "music_control" ||
+                callName in setOf(
+                    "play_music", "search_music", "download_music",
+                    "pause_music", "resume_music", "stop_music",
+                    "next_track", "previous_track", "list_offline_music",
+                    "delete_offline_music", "music_status"
+                ) -> {
+                val actionName = if (callName == "music_control") {
+                    argsObj.optString("action").trim().ifBlank { "play_music" }
+                } else {
+                    callName
+                }
+                val outcome = runCatching {
+                    onAppControlCall?.invoke("music", actionName, argsObj)
+                        ?: JSONObject().put("status", "error").put("message", "Music handler unavailable").toString()
+                }.getOrElse { err ->
+                    JSONObject().put("status", "error").put("message", "Error: ${err.message ?: "Unknown"}").toString()
+                }
+                val formatted = if (outcome.trimStart().startsWith("{")) {
+                    outcome
+                } else {
+                    JSONObject()
+                        .put("status", "ok")
+                        .put("category", "music")
+                        .put("action", actionName)
+                        .put("result", outcome)
+                        .toString()
+                }
                 formatted to null
             }
 
@@ -937,6 +1039,7 @@ class NormalLiveWebSocketEngine(
             "mode_nav",
             "direct_system",
             "screen_highlight",
+            "music",
             "utility"
         )
 
@@ -953,6 +1056,8 @@ class NormalLiveWebSocketEngine(
             "band_status", "list_paired_bands", "connect_band", "disconnect_band", "bind_band", "unbind_band", "set_hardware_lock", "test_band_audio", "mute_voice", "unmute_voice",
             // memory_fields
             "list_memories", "save_memory", "delete_memory", "list_saved_fields", "save_user_field", "delete_user_field",
+            // music (in-app player + offline downloads)
+            "play_music", "search_music", "download_music", "pause_music", "resume_music", "stop_music", "next_track", "previous_track", "list_offline_music", "delete_offline_music", "music_status",
             // mode_nav
             "dispatch_to_task_mode", "update_running_task",
             "switch_to_task_mode", "switch_to_normal_mode", "switch_to_plan_mode", "switch_to_execute_mode",
@@ -1006,7 +1111,7 @@ class NormalLiveWebSocketEngine(
                                 .put("name", "app_control")
                                 .put(
                                     "description",
-                                    "Run real TapMind features (recording, notes_pdf, sos, documents, band, memory_fields, mode_nav, direct_system, screen_highlight, utility)."
+                                    "Run real TapMind features (recording, notes_pdf, sos, documents, band, memory_fields, music, mode_nav, direct_system, screen_highlight, utility)."
                                 )
                                 .put(
                                     "parameters",
@@ -1027,7 +1132,9 @@ class NormalLiveWebSocketEngine(
                                                         .put("type", "string")
                                                         .put("enum", JSONArray(allAppControlActions))
                                                 )
-                                                .put("query", JSONObject().put("type", "string"))
+                                                .put("query", JSONObject().put("type", "string").put("description", "Clean title/keywords"))
+                                                .put("artist", JSONObject().put("type", "string"))
+                                                .put("criteria", JSONObject().put("type", "string").put("description", "Mood/genre/lang"))
                                                 .put("name", JSONObject().put("type", "string"))
                                                 .put("phone", JSONObject().put("type", "string"))
                                                 .put("key", JSONObject().put("type", "string"))
