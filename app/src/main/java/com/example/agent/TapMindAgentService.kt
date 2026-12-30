@@ -2917,9 +2917,9 @@ class TapMindAgentService : Service() {
         if (alwaysOnLiveJob?.isActive == true) return
         if (!PermissionUtils.isMicrophonePermissionGranted(applicationContext)) return
         promoteToForeground(
-            title = "TapMind • Always-On Live Band 🎧",
+            title = "TapMind • Always-On Live 🎧",
             body = "बिना बटन और बिना वेक-वर्ड लगातार बातचीत चालू है",
-            badge = "LIVE BAND 🎧",
+            badge = "LIVE 🎧",
             isPaused = false,
             isRunning = true,
             showHud = false,
@@ -4483,7 +4483,7 @@ class TapMindAgentService : Service() {
                     return errJson("Smart Band abhi Bluetooth se connected nahi hai — pehle Band connect karein (phone speaker par test audio block hai).")
                 }
                 voiceController.speakSmartBandTextNonBlocking(
-                    "टैपमाइंड स्मार्ट बैंड ऑडियो टेस्ट सफल।",
+                    "टैपमाइंड ऑडियो टेस्ट सफल।",
                     languageTag = "hi-IN",
                     flushQueue = true
                 )

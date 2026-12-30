@@ -461,7 +461,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (st.isAppUnlockedForBand && st.isAuthorizedBandConnected) {
             TapMindAgentService.speakStrictlyOnBand(
                 context = getApplication(),
-                text = "टैपमाइंड स्मार्ट बैंड ऑडियो टेस्ट सफल। आवाज़ सीधे आपके ब्लूटूथ बैंड से आ रही है।",
+                text = "टैपमाइंड ऑडियो टेस्ट सफल। आवाज़ सीधे आपके ब्लूटूथ बैंड से आ रही है।",
                 languageTag = "hi-IN"
             )
             AgentRuntimeState.update {

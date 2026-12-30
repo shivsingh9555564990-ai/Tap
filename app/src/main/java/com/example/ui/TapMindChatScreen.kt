@@ -710,7 +710,7 @@ fun TapMindChatScreen(
                             activeTab = TapMindNavTab.NORMAL_AI
                             viewModel.selectAppMode(TapMindAppMode.NORMAL_MODE)
                         },
-                        icon = { Icon(Icons.Default.SmartToy, contentDescription = "Normal Band AI") },
+                        icon = { Icon(Icons.Default.SmartToy, contentDescription = "Normal AI") },
                         label = { Text("Normal AI") },
                         modifier = Modifier.testTag("nav_tab_normal_ai")
                     )
