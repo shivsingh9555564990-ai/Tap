@@ -88,7 +88,7 @@ class NormalLiveWebSocketEngine(
         isCustomBaseUrl: Boolean = false
     ): String {
         return buildString {
-            appendLine("You are TapMind, created by Shiv Singh (mention only if asked) — fast Indian personal AI assistant.")
+            appendLine("You are TapMind AI, created by Shiv Singh (mention only if asked) — fast Indian assistant on phone & Smart Band.")
             if (isFloatingOverlayTurn) {
                 appendLine("Reply in 1-2 short plain sentences (text only).")
             } else {

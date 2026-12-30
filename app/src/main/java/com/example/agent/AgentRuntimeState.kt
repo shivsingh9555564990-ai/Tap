@@ -194,6 +194,8 @@ data class AgentLiveState(
     val taskPlanItems: List<TaskPlanHeadingItem> = emptyList(),
     val activePlanItemIndex: Int = -1,
     val queuedPlanBatchesCount: Int = 0,
+    val isTaskModeTestingBypassEnabled: Boolean = false,
+    val isNormalModeTestingBypassEnabled: Boolean = false,
     val lastTaskError: String = ""
 ) {
     val isActiveOrPaused: Boolean
@@ -219,6 +221,8 @@ object AgentRuntimeState {
     private const val KEY_SCREEN_HIGHLIGHTER_ENABLED = "tapmind_screen_highlighter_enabled"
     private const val KEY_OFFLINE_VOICE_LANG = "tapmind_offline_voice_lang"
     private const val KEY_TASK_SUB_MODE = "tapmind_task_sub_mode"
+    private const val KEY_TASK_MODE_TESTING_BYPASS = "tapmind_task_mode_testing_bypass"
+    private const val KEY_NORMAL_MODE_TESTING_BYPASS = "tapmind_normal_mode_testing_bypass"
 
     private val vaultJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -424,11 +428,8 @@ object AgentRuntimeState {
             if (prefs.getString(KEY_TASK_SUB_MODE, "") != TaskSubMode.EXECUTE_MODE.name) {
                 prefs.edit().putString(KEY_TASK_SUB_MODE, TaskSubMode.EXECUTE_MODE.name).apply()
             }
-            prefs.edit()
-                .remove("tapmind_task_mode_testing_bypass")
-                .remove("tapmind_normal_mode_testing_bypass")
-                .remove("tapmind_deepx_testing_bypass")
-                .apply()
+            val savedTaskTestingBypass = prefs.getBoolean(KEY_TASK_MODE_TESTING_BYPASS, false)
+            val savedNormalTestingBypass = prefs.getBoolean(KEY_NORMAL_MODE_TESTING_BYPASS, false)
 
             val map = linkedMapOf<String, String>()
             runCatching {
@@ -531,7 +532,9 @@ object AgentRuntimeState {
                 isDemoMaxStreamingEnabled = savedDemoMaxStreaming,
                 isScreenHighlighterEnabled = savedScreenHighlighter,
                 offlineSpeechActiveLang = savedOfflineLang,
-                taskSubMode = savedTaskSubMode
+                taskSubMode = savedTaskSubMode,
+                isTaskModeTestingBypassEnabled = savedTaskTestingBypass,
+                isNormalModeTestingBypassEnabled = savedNormalTestingBypass
             )
             vaultLoaded = true
         }
@@ -558,6 +561,30 @@ object AgentRuntimeState {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_TASK_SUB_MODE, subMode.name)
+                .apply()
+        }
+    }
+
+    fun setTaskModeTestingBypass(context: Context, enabled: Boolean) {
+        ensureVaultLoaded(context)
+        _state.value = _state.value.copy(isTaskModeTestingBypassEnabled = enabled)
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_TASK_MODE_TESTING_BYPASS, enabled)
+                .apply()
+        }
+    }
+
+    fun setNormalModeTestingBypass(context: Context, enabled: Boolean) {
+        ensureVaultLoaded(context)
+        _state.value = _state.value.copy(isNormalModeTestingBypassEnabled = enabled)
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_NORMAL_MODE_TESTING_BYPASS, enabled)
                 .apply()
         }
     }

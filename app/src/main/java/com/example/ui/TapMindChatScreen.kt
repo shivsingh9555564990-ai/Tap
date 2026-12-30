@@ -30,7 +30,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -71,7 +70,6 @@ import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
@@ -106,7 +104,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -129,15 +126,12 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import ai.skydive.agent.core.DeepXHostBridge
-import ai.skydive.agent.ui.DeepXEmbeddedAppRoot
 import com.example.R
 import com.example.agent.AgentLiveState
 import com.example.agent.AgentRunStatus
@@ -166,7 +160,6 @@ import com.example.agent.TaskPlanStatus
 import com.example.agent.TaskSubMode
 import com.example.agent.TranslatorDirection
 import com.example.band.BluetoothBandState
-import com.example.band.TapMindBluetoothBandManager
 import com.example.ui.theme.TapMindCyan
 import com.example.ui.theme.TapMindErrorRose
 import com.example.ui.theme.TapMindIndigo
@@ -179,7 +172,7 @@ import java.util.Locale
 private enum class TapMindNavTab(val label: String) {
     TASK_AGENT("Task"),
     NORMAL_AI("Normal AI"),
-    DEEPX("DeepX"),
+    NOTES_PDF("Notes PDF"),
     BAND_HUB("Band Hub")
 }
 
@@ -241,14 +234,6 @@ fun TapMindChatScreen(
             }
         )
     }
-    var recordingSubTabSignal by remember { mutableIntStateOf(0) }
-    val deepXHostTabSignal by DeepXHostBridge.openDeepXTabSignal.collectAsStateWithLifecycle()
-
-    LaunchedEffect(deepXHostTabSignal) {
-        if (deepXHostTabSignal > 0) {
-            activeTab = TapMindNavTab.DEEPX
-        }
-    }
 
     var activeAiDocPickRequest by remember { mutableStateOf<PendingDocumentPickRequest?>(null) }
     val aiRequestedDocPickerLauncher = rememberLauncherForActivityResult(
@@ -280,10 +265,7 @@ fun TapMindChatScreen(
         when (req.target) {
             AppNavigationTarget.TASK_AGENT -> activeTab = TapMindNavTab.TASK_AGENT
             AppNavigationTarget.NORMAL_AI -> activeTab = TapMindNavTab.NORMAL_AI
-            AppNavigationTarget.NOTES_PDF -> {
-                activeTab = TapMindNavTab.BAND_HUB
-                recordingSubTabSignal += 1
-            }
+            AppNavigationTarget.NOTES_PDF -> activeTab = TapMindNavTab.NOTES_PDF
             AppNavigationTarget.BAND_HUB -> activeTab = TapMindNavTab.BAND_HUB
             AppNavigationTarget.SETTINGS -> showProviderSheet = true
         }
@@ -582,42 +564,40 @@ fun TapMindChatScreen(
         modifier = modifier.fillMaxSize(),
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
-            if (activeTab != TapMindNavTab.DEEPX) {
-                TapMindTopHeader(
-                    liveState = liveState,
-                    permissionStatus = permissionStatus,
-                    sessionsCount = displayedSessions.size,
-                    onNewChat = { viewModel.startNewChatForMode(isNormal = isNormalTab) },
-                    onOpenChatSessions = { showChatSessionsSheet = true },
-                    onOpenProviderSettings = {
-                        viewModel.clearProviderStatusMessage()
-                        showProviderSheet = true
-                    },
-                    onToggleMute = { viewModel.toggleVoiceMute() },
-                    onMinimizeToFloatingOrb = {
-                        val canDrawOrb = com.example.agent.TapMindAccessibilityService.instance.value != null ||
-                            PermissionUtils.isOverlayPermissionGranted(context)
-                        if (!canDrawOrb) {
-                            android.widget.Toast.makeText(
-                                context,
-                                "Floating AI Orb ke liye Display Over Other Apps permission Allow karein.",
-                                android.widget.Toast.LENGTH_LONG
-                            ).show()
-                            PermissionUtils.openOverlaySettingsDirect(context)
-                        } else {
-                            com.example.agent.TapMindAgentService.enterFloatingSkydiveMode(context)
-                            val moved = (context as? Activity)?.moveTaskToBack(true) == true
-                            if (!moved) {
-                                val homeIntent = Intent(Intent.ACTION_MAIN).apply {
-                                    addCategory(Intent.CATEGORY_HOME)
-                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                }
-                                runCatching { context.startActivity(homeIntent) }
+            TapMindTopHeader(
+                liveState = liveState,
+                permissionStatus = permissionStatus,
+                sessionsCount = displayedSessions.size,
+                onNewChat = { viewModel.startNewChatForMode(isNormal = isNormalTab) },
+                onOpenChatSessions = { showChatSessionsSheet = true },
+                onOpenProviderSettings = {
+                    viewModel.clearProviderStatusMessage()
+                    showProviderSheet = true
+                },
+                onToggleMute = { viewModel.toggleVoiceMute() },
+                onMinimizeToFloatingOrb = {
+                    val canDrawOrb = com.example.agent.TapMindAccessibilityService.instance.value != null ||
+                        PermissionUtils.isOverlayPermissionGranted(context)
+                    if (!canDrawOrb) {
+                        android.widget.Toast.makeText(
+                            context,
+                            "Floating AI Orb ke liye Display Over Other Apps permission Allow karein.",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                        PermissionUtils.openOverlaySettingsDirect(context)
+                    } else {
+                        com.example.agent.TapMindAgentService.enterFloatingSkydiveMode(context)
+                        val moved = (context as? Activity)?.moveTaskToBack(true) == true
+                        if (!moved) {
+                            val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                                addCategory(Intent.CATEGORY_HOME)
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
                             }
+                            runCatching { context.startActivity(homeIntent) }
                         }
                     }
-                )
-            }
+                }
+            )
         },
         bottomBar = {
             Column(modifier = Modifier.fillMaxWidth()) {
@@ -635,7 +615,9 @@ fun TapMindChatScreen(
                 }
                 if (activeTab == TapMindNavTab.TASK_AGENT || activeTab == TapMindNavTab.NORMAL_AI) {
                     val isNormalTab = activeTab == TapMindNavTab.NORMAL_AI
-                    val isLockedNow = !bandState.isAppUnlockedForBand
+                    val isNormalLocked = isNormalTab &&
+                        !bandState.isAppUnlockedForBand &&
+                        !liveState.isNormalModeTestingBypassEnabled
                     val isAiRunning = liveState.status == AgentRunStatus.RUNNING ||
                         liveState.status == AgentRunStatus.PLANNING ||
                         liveState.status == AgentRunStatus.ASKING_USER_VOICE ||
@@ -646,8 +628,8 @@ fun TapMindChatScreen(
                         isListeningVoice = liveState.isListeningVoice,
                         isAiRunning = isAiRunning,
                         isNormalMode = isNormalTab,
-                        isLockedByBand = isLockedNow,
-                        isBandDisconnectedNotice = isLockedNow,
+                        isLockedByBand = false,
+                        isBandDisconnectedNotice = isNormalLocked,
                         onInputChanged = viewModel::updateInputText,
                         onSendClick = {
                             if (!permissionStatus.isNotificationEnabled &&
@@ -710,16 +692,16 @@ fun TapMindChatScreen(
                             activeTab = TapMindNavTab.NORMAL_AI
                             viewModel.selectAppMode(TapMindAppMode.NORMAL_MODE)
                         },
-                        icon = { Icon(Icons.Default.SmartToy, contentDescription = "Normal AI") },
+                        icon = { Icon(Icons.Default.SmartToy, contentDescription = "Normal Band AI") },
                         label = { Text("Normal AI") },
                         modifier = Modifier.testTag("nav_tab_normal_ai")
                     )
                     NavigationBarItem(
-                        selected = activeTab == TapMindNavTab.DEEPX,
-                        onClick = { activeTab = TapMindNavTab.DEEPX },
-                        icon = { Icon(Icons.Default.Psychology, contentDescription = "DeepX Jarvis") },
-                        label = { Text("DeepX") },
-                        modifier = Modifier.testTag("nav_tab_deepx")
+                        selected = activeTab == TapMindNavTab.NOTES_PDF,
+                        onClick = { activeTab = TapMindNavTab.NOTES_PDF },
+                        icon = { Icon(Icons.Default.Description, contentDescription = "Notes PDF") },
+                        label = { Text("Notes PDF") },
+                        modifier = Modifier.testTag("nav_tab_notes_pdf")
                     )
                     NavigationBarItem(
                         selected = activeTab == TapMindNavTab.BAND_HUB,
@@ -744,19 +726,10 @@ fun TapMindChatScreen(
             }
         }
     ) { innerPadding ->
-        val bodyBottomPad = innerPadding.calculateBottomPadding()
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .then(
-                    if (activeTab == TapMindNavTab.DEEPX) {
-                        Modifier
-                            .padding(bottom = bodyBottomPad)
-                            .consumeWindowInsets(PaddingValues(bottom = bodyBottomPad))
-                    } else {
-                        Modifier.padding(innerPadding)
-                    }
-                )
+                .padding(innerPadding)
         ) {
             if (liveState.isAlarmRinging) {
                 AlarmRingingBanner(
@@ -765,13 +738,11 @@ fun TapMindChatScreen(
                 )
             }
 
-            // Show Band Status Strip only on TapMind's own tabs (never intrude on isolated DeepX root)
-            val showBandStrip = activeTab != TapMindNavTab.DEEPX && (
-                activeTab == TapMindNavTab.BAND_HUB ||
-                    bandState.isAuthorizedBandConnected ||
-                    liveState.activeTimerRemainingSec > 0 ||
-                    liveState.isRecordingLecture
-                )
+            // Show Band Status Strip only when relevant (Band connected, Band Hub tab, or active timer/recording)
+            val showBandStrip = activeTab == TapMindNavTab.BAND_HUB ||
+                bandState.isAuthorizedBandConnected ||
+                liveState.activeTimerRemainingSec > 0 ||
+                liveState.isRecordingLecture
             if (showBandStrip) {
                 SmartBandStatusStrip(
                     bandState = bandState,
@@ -848,100 +819,43 @@ fun TapMindChatScreen(
                         onResetSosSaveStatus = { viewModel.resetSosSaveStatus() },
                         onTriggerSos = { targetPhone, channel -> viewModel.triggerEmergencySos(context, targetPhone, channel) },
                         onClearFeedback = { viewModel.clearBandHubFeedback() },
+                        onToggleTaskModeTestingBypass = { viewModel.setTaskModeTestingBypass(it) },
+                        onToggleNormalModeTestingBypass = { viewModel.setNormalModeTestingBypass(it) }
+                    )
+                }
+
+                TapMindNavTab.NOTES_PDF -> {
+                    NotesPdfScreen(
+                        liveState = liveState,
                         lectureNotes = lectureNotes,
+                        permissionStatus = permissionStatus,
                         onRequestRecordingPermissions = {
-                            pendingStartLectureRecordingAfterMicGrant = false
-                            val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+                            val missing = PermissionUtils.getMissingLectureRecordingPermissions(
+                                context = context,
+                                micSource = liveState.lectureMicSource
+                            )
+                            if (missing.isNotEmpty()) {
+                                pendingStartLectureRecordingAfterMicGrant = false
+                                lectureRecordingPermissionsLauncher.launch(missing.toTypedArray())
                             }
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                perms.add(Manifest.permission.POST_NOTIFICATIONS)
-                            }
-                            lectureRecordingPermissionsLauncher.launch(perms.toTypedArray())
                         },
                         onSelectMicSource = { viewModel.selectLectureMicSource(it) },
                         onStartRecording = {
-                            if (!PermissionUtils.isMicrophonePermissionGranted(context)) {
+                            val missing = PermissionUtils.getMissingLectureRecordingPermissions(
+                                context = context,
+                                micSource = liveState.lectureMicSource
+                            )
+                            if (missing.isNotEmpty()) {
                                 pendingStartLectureRecordingAfterMicGrant = true
-                                val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                    perms.add(Manifest.permission.BLUETOOTH_CONNECT)
-                                }
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                    perms.add(Manifest.permission.POST_NOTIFICATIONS)
-                                }
-                                lectureRecordingPermissionsLauncher.launch(perms.toTypedArray())
+                                lectureRecordingPermissionsLauncher.launch(missing.toTypedArray())
                             } else {
                                 viewModel.startLectureRecording()
                             }
                         },
                         onStopRecording = { viewModel.stopLectureRecordingAndGeneratePdf() },
                         onReadNoteOnBand = { viewModel.readNoteAloudOnBand(it) },
-                        onDeleteNote = { viewModel.deleteLectureNote(it) },
-                        recordingTabSignal = recordingSubTabSignal
+                        onDeleteNote = { viewModel.deleteLectureNote(it) }
                     )
-                }
-
-                TapMindNavTab.DEEPX -> {
-                    val isUnlocked = bandState.isAuthorizedBandConnected && bandState.isAppUnlockedForBand
-                    if (!isUnlocked) {
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .statusBarsPadding(),
-                            color = MaterialTheme.colorScheme.surface
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(24.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Lock,
-                                    contentDescription = "Hardware Locked",
-                                    tint = TapMindErrorRose,
-                                    modifier = Modifier.size(56.dp)
-                                )
-                                Spacer(modifier = Modifier.height(16.dp))
-                                Text(
-                                    text = "DeepX Hardware Locked",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = TapMindErrorRose,
-                                    textAlign = TextAlign.Center
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text(
-                                    text = "DeepX is hardware-locked to ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}). Audio output is strictly restricted to your band speaker.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    textAlign = TextAlign.Center,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Spacer(modifier = Modifier.height(20.dp))
-                                Button(
-                                    onClick = { activeTab = TapMindNavTab.BAND_HUB },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = TapMindCyan,
-                                        contentColor = Color(0xFF080D1A)
-                                    ),
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .testTag("goto_band_hub_lock_btn")
-                                ) {
-                                    Text(
-                                        text = "Go to Band Hub & Connect",
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        DeepXEmbeddedAppRoot(modifier = Modifier.fillMaxSize())
-                    }
                 }
 
                 TapMindNavTab.TASK_AGENT, TapMindNavTab.NORMAL_AI -> {
@@ -950,7 +864,7 @@ fun TapMindChatScreen(
                         TapMindQuickControlDock(
                             isNormalTab = true,
                             liveState = liveState,
-                            isLockedByBand = !bandState.isAppUnlockedForBand,
+                            isLockedByBand = !bandState.isAppUnlockedForBand && !liveState.isNormalModeTestingBypassEnabled,
                             missingPermissionsCount = permissionStatus.missingRequiredPermissionsCount,
                             isPermissionsExpanded = showPermissionsPanelExpanded,
                             onTogglePermissionsExpanded = { showPermissionsPanelExpanded = !showPermissionsPanelExpanded },
@@ -1044,18 +958,31 @@ fun TapMindChatScreen(
                         LiveGoogleSearchStatusBanner(statusText = liveState.liveGoogleSearchStatus)
                     }
 
-                    // 1e. Strict Hardware Lock Banner when Mini boost 4 is disconnected
+                    // 1e. Normal Mode Hardware Lock + 1-Tap Testing Bypass Banner
                     AnimatedVisibility(
-                        visible = !bandState.isAppUnlockedForBand
+                        visible = activeTab == TapMindNavTab.NORMAL_AI &&
+                            (!bandState.isAppUnlockedForBand || liveState.isNormalModeTestingBypassEnabled)
                     ) {
+                        val bypassOn = liveState.isNormalModeTestingBypassEnabled
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 12.dp, vertical = 4.dp)
-                                .testTag("hardware_lock_banner_card"),
+                                .testTag("normal_mode_testing_bypass_card"),
                             shape = RoundedCornerShape(14.dp),
-                            color = TapMindErrorRose.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, TapMindErrorRose.copy(alpha = 0.5f))
+                            color = if (bypassOn) {
+                                TapMindCyan.copy(alpha = 0.12f)
+                            } else {
+                                TapMindErrorRose.copy(alpha = 0.14f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (bypassOn) {
+                                    TapMindCyan.copy(alpha = 0.6f)
+                                } else {
+                                    TapMindErrorRose.copy(alpha = 0.5f)
+                                }
+                            )
                         ) {
                             Row(
                                 modifier = Modifier
@@ -1065,49 +992,81 @@ fun TapMindChatScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Lock,
-                                    contentDescription = "Hardware Locked",
-                                    tint = TapMindErrorRose
+                                    imageVector = if (bypassOn) Icons.Default.Bolt else Icons.Default.Lock,
+                                    contentDescription = null,
+                                    tint = if (bypassOn) TapMindCyan else TapMindErrorRose
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Hardware Lock • ${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME}",
+                                        text = if (bypassOn) {
+                                            stringResource(R.string.normal_testing_bypass_active_banner)
+                                        } else {
+                                            "Hardware Lock • ${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME}"
+                                        },
                                         style = MaterialTheme.typography.labelLarge,
-                                        color = TapMindErrorRose,
+                                        color = if (bypassOn) TapMindCyan else TapMindErrorRose,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "Connect ${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${com.example.band.TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) — band speaker only",
+                                        text = stringResource(R.string.normal_testing_bypass_desc),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                if (!bypassOn && !bandState.isAppUnlockedForBand) {
+                                    OutlinedButton(
+                                        onClick = { activeTab = TapMindNavTab.BAND_HUB },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("unlock_band_hub_cta"),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("Band", maxLines = 1)
+                                    }
+                                }
                                 Button(
-                                    onClick = {
-                                        activeTab = TapMindNavTab.BAND_HUB
-                                        viewModel.refreshBandState()
-                                    },
+                                    onClick = { viewModel.setNormalModeTestingBypass(!bypassOn) },
                                     colors = ButtonDefaults.buttonColors(
-                                        containerColor = TapMindCyan,
-                                        contentColor = Color(0xFF080D1A)
+                                        containerColor = if (bypassOn) TapMindErrorRose else TapMindCyan,
+                                        contentColor = Color.White
                                     ),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
-                                        .testTag("unlock_band_hub_cta")
+                                        .testTag("normal_mode_testing_bypass_button")
                                 ) {
                                     Text(
-                                        text = "Connect Band",
+                                        text = if (bypassOn) {
+                                            stringResource(R.string.bypass_disable_cta)
+                                        } else {
+                                            stringResource(R.string.bypass_enable_cta)
+                                        },
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1
                                     )
                                 }
                             }
                         }
+                    }
+
+                    // 1f. Task Mode Hardware Lock + 1-Tap Testing Bypass Banner (pinned above chat for fast testing)
+                    AnimatedVisibility(
+                        visible = activeTab == TapMindNavTab.TASK_AGENT &&
+                            (!bandState.isAppUnlockedForBand || liveState.isTaskModeTestingBypassEnabled)
+                    ) {
+                        TaskModeTestingBypassCard(
+                            enabled = liveState.isTaskModeTestingBypassEnabled,
+                            isBandConnected = bandState.isAppUnlockedForBand,
+                            onToggle = { viewModel.setTaskModeTestingBypass(it) },
+                            onOpenBandHub = {
+                                activeTab = TapMindNavTab.BAND_HUB
+                                viewModel.refreshBandState()
+                            }
+                        )
                     }
 
                     // 3. Strictly Isolated Chat Area (Task Agent History vs Normal AI History)
@@ -1142,7 +1101,7 @@ fun TapMindChatScreen(
                                         TapMindQuickControlDock(
                                             isNormalTab = false,
                                             liveState = liveState,
-                                            isLockedByBand = !bandState.isAppUnlockedForBand,
+                                            isLockedByBand = !bandState.isAppUnlockedForBand && !liveState.isTaskModeTestingBypassEnabled,
                                             missingPermissionsCount = permissionStatus.missingRequiredPermissionsCount,
                                             isPermissionsExpanded = showPermissionsPanelExpanded,
                                             onTogglePermissionsExpanded = { showPermissionsPanelExpanded = !showPermissionsPanelExpanded },
@@ -1929,6 +1888,94 @@ private fun TapMindQuickControlDock(
                         fontWeight = FontWeight.Bold
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskModeTestingBypassCard(
+    enabled: Boolean,
+    isBandConnected: Boolean = false,
+    onToggle: (Boolean) -> Unit,
+    onOpenBandHub: () -> Unit = {}
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .testTag("task_mode_testing_bypass_card"),
+        shape = RoundedCornerShape(14.dp),
+        color = if (enabled) TapMindCyan.copy(alpha = 0.12f) else TapMindErrorRose.copy(alpha = 0.14f),
+        border = BorderStroke(
+            1.dp,
+            if (enabled) TapMindCyan.copy(alpha = 0.6f) else TapMindErrorRose.copy(alpha = 0.5f)
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = if (enabled) Icons.Default.Bolt else Icons.Default.Lock,
+                contentDescription = null,
+                tint = if (enabled) TapMindCyan else TapMindErrorRose
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (enabled) {
+                        stringResource(R.string.task_testing_bypass_active_banner)
+                    } else {
+                        stringResource(R.string.task_testing_bypass_title)
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = if (enabled) TapMindCyan else TapMindErrorRose,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = stringResource(R.string.task_testing_bypass_desc),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (!enabled && !isBandConnected) {
+                OutlinedButton(
+                    onClick = onOpenBandHub,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("task_unlock_band_hub_cta"),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text("Band", maxLines = 1)
+                }
+            }
+            Button(
+                onClick = { onToggle(!enabled) },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (enabled) TapMindErrorRose else TapMindCyan,
+                    contentColor = Color.White
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("task_mode_testing_bypass_button")
+            ) {
+                Text(
+                    text = if (enabled) {
+                        stringResource(R.string.bypass_disable_cta)
+                    } else {
+                        stringResource(R.string.bypass_enable_cta)
+                    },
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
             }
         }
     }

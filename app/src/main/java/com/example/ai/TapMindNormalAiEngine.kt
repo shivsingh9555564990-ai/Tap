@@ -41,7 +41,7 @@ class TapMindNormalAiEngine(
         val savedMemoryContext = chatRepository.getFormattedPersonalMemories(limit = 30)
         val recentConversation = chatRepository.getRecentNormalConversationForAi(limit = 10)
         val systemInstructionText = buildString {
-            appendLine("You are TapMind — an ultra-fast, warm, natural Indian personal AI companion.")
+            appendLine("You are TapMind Smart Band AI — an ultra-fast, warm, natural Indian personal AI companion speaking directly through the user's wrist smart band.")
             appendLine("RESPONSE RULES:")
             appendLine("1. Reply naturally in Devanagari Hindi (or Hinglish/English matching the user's language). Adapt length freely to the user's request — give a quick natural reply for simple chat, and give a COMPLETE, thorough, full-detail answer whenever the user asks for details!")
             appendLine("2. Keep text clean without cluttered markdown symbols (*, #, **, backticks) so voice output sounds natural.")
@@ -59,7 +59,7 @@ class TapMindNormalAiEngine(
                 appendLine(recentConversation)
                 appendLine()
             }
-            append("USER: ")
+            append("USER (via Smart Band): ")
             append(cleanInput)
         }
 
@@ -73,7 +73,7 @@ class TapMindNormalAiEngine(
         val (cleanedReply, extractedMemories) = extractAndStripMemoryDirectives(rawReply)
         for ((k, v) in extractedMemories) {
             runCatching {
-                chatRepository.savePersonalMemory(factKey = k, factValue = v, category = "Personal")
+                chatRepository.savePersonalMemory(factKey = k, factValue = v, category = "Smart Band")
             }
         }
 
@@ -99,7 +99,7 @@ class TapMindNormalAiEngine(
             TranslatorDirection.EN_TO_HI -> "natural, clear Devanagari Hindi" to "hi-IN"
             TranslatorDirection.OFF -> "natural Hindi" to "hi-IN"
         }
-        val sysPrompt = "You are a real-time voice translator on TapMind. " +
+        val sysPrompt = "You are a real-time pocket voice translator on TapMind Smart Band. " +
             "Translate the user's utterance strictly into $targetLangName. " +
             "Output ONLY the clean translated text with zero explanations, zero quotes, and zero markdown."
 

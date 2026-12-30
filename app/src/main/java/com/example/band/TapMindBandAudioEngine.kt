@@ -633,21 +633,14 @@ class TapMindBandAudioEngine(
             val endOffset = (wavInfo.dataOffset + wavInfo.dataLength).coerceAtMost(wavBytes.size)
             var cursor = wavInfo.dataOffset
             val chunkSize = 3200 // ~60–100ms chunks for rapid disconnect checking
-            var consecutiveBtMisses = 0
 
             while (cursor < endOffset) {
-                if (cancelEpoch.get() != startEpoch || AgentRuntimeState.state.value.isVoiceMuted) {
-                    Log.w(TAG, "Mid-speech abort (muted/cancelled)")
+                if (cancelEpoch.get() != startEpoch ||
+                    AgentRuntimeState.state.value.isVoiceMuted ||
+                    bandManager.findAuthorizedBluetoothOutputDevice() == null
+                ) {
+                    Log.w(TAG, "Mid-speech abort (muted/cancelled/Band disconnected)")
                     return false
-                }
-                if (bandManager.findAuthorizedBluetoothOutputDevice() == null) {
-                    consecutiveBtMisses++
-                    if (consecutiveBtMisses >= 4) {
-                        Log.w(TAG, "Mid-speech abort (Band disconnected)")
-                        return false
-                    }
-                } else {
-                    consecutiveBtMisses = 0
                 }
                 val toWrite = minOf(chunkSize, endOffset - cursor)
                 val written = track.write(wavBytes, cursor, toWrite)
@@ -663,16 +656,9 @@ class TapMindBandAudioEngine(
             var abortedMidDrain = false
             while (cancelEpoch.get() == startEpoch &&
                 !AgentRuntimeState.state.value.isVoiceMuted &&
+                bandManager.findAuthorizedBluetoothOutputDevice() != null &&
                 (android.os.SystemClock.uptimeMillis() - drainStartMs) < maxDrainMs
             ) {
-                if (bandManager.findAuthorizedBluetoothOutputDevice() == null) {
-                    consecutiveBtMisses++
-                    if (consecutiveBtMisses >= 10) {
-                        break
-                    }
-                } else {
-                    consecutiveBtMisses = 0
-                }
                 val playedFrames = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(totalFramesWritten.toLong())
                 if (playedFrames >= totalFramesWritten.toLong()) {
                     break
@@ -681,7 +667,7 @@ class TapMindBandAudioEngine(
             }
             if (cancelEpoch.get() != startEpoch ||
                 AgentRuntimeState.state.value.isVoiceMuted ||
-                consecutiveBtMisses >= 10
+                bandManager.findAuthorizedBluetoothOutputDevice() == null
             ) {
                 abortedMidDrain = true
             } else {
