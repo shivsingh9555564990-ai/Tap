@@ -536,27 +536,6 @@ class NormalLiveWebSocketEngine(
                                         if (outcome.trimStart().startsWith("{")) outcome else JSONObject().put("status", "ok").put("result", outcome).toString()
                                     }
 
-                                    callName == "music_control" ||
-                                        callName in setOf(
-                                            "play_music", "search_music", "download_music",
-                                            "pause_music", "resume_music", "stop_music",
-                                            "next_track", "previous_track", "list_offline_music",
-                                            "delete_offline_music", "music_status"
-                                        ) -> {
-                                        val actionName = if (callName == "music_control") {
-                                            argsObj.optString("action").trim().ifBlank { "play_music" }
-                                        } else {
-                                            callName
-                                        }
-                                        val outcome = runCatching {
-                                            onAppControlCall?.invoke("music", actionName, argsObj)
-                                                ?: JSONObject().put("status", "error").put("message", "Music handler unavailable").toString()
-                                        }.getOrElse { err ->
-                                            JSONObject().put("status", "error").put("message", "Error: ${err.message ?: "Unknown"}").toString()
-                                        }
-                                        if (outcome.trimStart().startsWith("{")) outcome else JSONObject().put("status", "ok").put("result", outcome).toString()
-                                    }
-
                                     else -> JSONObject().put("status", "unsupported_tool").toString()
                                 }
 
@@ -725,37 +704,6 @@ class NormalLiveWebSocketEngine(
                     .put("key", memKey)
                     .put("value", memVal)
                     .toString()
-                formatted to null
-            }
-
-            callName == "music_control" ||
-                callName in setOf(
-                    "play_music", "search_music", "download_music",
-                    "pause_music", "resume_music", "stop_music",
-                    "next_track", "previous_track", "list_offline_music",
-                    "delete_offline_music", "music_status"
-                ) -> {
-                val actionName = if (callName == "music_control") {
-                    argsObj.optString("action").trim().ifBlank { "play_music" }
-                } else {
-                    callName
-                }
-                val outcome = runCatching {
-                    onAppControlCall?.invoke("music", actionName, argsObj)
-                        ?: JSONObject().put("status", "error").put("message", "Music handler unavailable").toString()
-                }.getOrElse { err ->
-                    JSONObject().put("status", "error").put("message", "Error: ${err.message ?: "Unknown"}").toString()
-                }
-                val formatted = if (outcome.trimStart().startsWith("{")) {
-                    outcome
-                } else {
-                    JSONObject()
-                        .put("status", "ok")
-                        .put("category", "music")
-                        .put("action", actionName)
-                        .put("result", outcome)
-                        .toString()
-                }
                 formatted to null
             }
 

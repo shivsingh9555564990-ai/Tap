@@ -156,12 +156,6 @@ class GeminiTaskLiveWebSocketEngine(
     private var wsServerRejectedTextModality: Boolean = false
 
     @Volatile
-    private var wsServerRejectedThinkingConfig: Boolean = false
-
-    @Volatile
-    private var activeExecuteThinkingLevel: ExecuteThinkingLevel = ExecuteThinkingLevel.DEFAULT
-
-    @Volatile
     var serverAudioBytesReceivedLastTurn: Long = 0L
         private set
 
@@ -185,9 +179,6 @@ class GeminiTaskLiveWebSocketEngine(
     @Volatile
     private var activeTaskSubMode: TaskSubMode = TaskSubMode.EXECUTE_MODE
 
-    @Volatile
-    private var socketConfiguredThinkingWireValue: String = ""
-
     private val turnTextLock = Any()
     private val turnAccumulatedText = StringBuilder()
     private val turnAccumulatedTranscript = StringBuilder()
@@ -195,38 +186,12 @@ class GeminiTaskLiveWebSocketEngine(
     override val needsContextRehydrate: Boolean
         get() = _needsContextRehydrate
 
-    override val currentExecuteThinkingLevel: ExecuteThinkingLevel
-        get() = activeExecuteThinkingLevel
-
     override fun markContextRehydrated() {
         _needsContextRehydrate = false
     }
 
     override fun setTaskSubMode(subMode: TaskSubMode) {
         activeTaskSubMode = subMode
-    }
-
-    override suspend fun prepareExecuteThinkingLevel(targetLevel: ExecuteThinkingLevel) = mutex.withLock {
-        applyExecuteThinkingLevelLocked(targetLevel)
-    }
-
-    internal fun applyExecuteThinkingLevelLocked(targetLevel: ExecuteThinkingLevel) {
-        if (activeExecuteThinkingLevel == targetLevel) return
-        val previous = activeExecuteThinkingLevel
-        activeExecuteThinkingLevel = targetLevel
-        Log.i(TAG, "Execute Mode thinking level switched: ${previous.wireValue} -> ${targetLevel.wireValue}")
-        if (isConnected || webSocket != null || !latestResumableHandle.isNullOrBlank()) {
-            // Live API `thinkingConfig` lives in WebSocket `setup`, so rotate cleanly with fresh setup + context rehydration.
-            closeSocketOnlyLocked()
-            pendingActionFunctionCalls = emptyList()
-            latestResumableHandle = null
-            currentSocketTurns = 0
-            serverGoAwayRequested = false
-            socketConfiguredThinkingWireValue = ""
-            if (totalLiveTurns > 0) {
-                _needsContextRehydrate = true
-            }
-        }
     }
 
     // In Demo Max Vision Streaming mode, continuous annotated JPEG frames stream over WebSocket;
@@ -359,34 +324,6 @@ class GeminiTaskLiveWebSocketEngine(
                         preferTextOnlyModality = false
                         wsServerRejectedTextModality = true
                         Log.w(TAG, "WebSocket endpoint rejected TEXT modality ($msg); Plan Mode will route strictly via pure-TEXT REST (0B audio).")
-                        runCatching {
-                            openAndSetupSingleSocketLocked(wsBase = wsBase, apiKey = apiKey)
-                            val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
-                            connectLatencyMs = latency
-                            socketOpenedAtMs = System.currentTimeMillis()
-                            currentSocketTurns = 0
-                            serverGoAwayRequested = false
-                            lastConnectUsedResumptionHandle = false
-                            _needsContextRehydrate = totalLiveTurns > 0
-                            isConnected = true
-                            if (keyIdx != activeKeyIndex) {
-                                activeKeyIndex = keyIdx
-                                onActiveKeyRotated(keyIdx)
-                            }
-                            return latency
-                        }.onFailure { fallbackErr ->
-                            lastError = fallbackErr
-                            closeSocketOnlyLocked()
-                        }
-                    }
-                    if (!wsServerRejectedThinkingConfig &&
-                        (msg.contains("thinkingConfig", ignoreCase = true) ||
-                            msg.contains("thinkingLevel", ignoreCase = true) ||
-                            msg.contains("thinking_level", ignoreCase = true) ||
-                            msg.contains("thinkingBudget", ignoreCase = true))
-                    ) {
-                        wsServerRejectedThinkingConfig = true
-                        Log.w(TAG, "WebSocket endpoint rejected thinkingConfig ($msg); retrying setup cleanly without thinkingConfig.")
                         runCatching {
                             openAndSetupSingleSocketLocked(wsBase = wsBase, apiKey = apiKey)
                             val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
@@ -694,13 +631,6 @@ class GeminiTaskLiveWebSocketEngine(
         screenshotBitmap: Bitmap?
     ): LiveTurnDecision = mutex.withLock {
         activeTaskSubMode = TaskSubMode.EXECUTE_MODE
-        val alwaysMaxEnabled = com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled
-        applyExecuteThinkingLevelLocked(
-            evaluateExecuteThinkingLevel(
-                isInitialGoal = true,
-                alwaysMaxEnabled = alwaysMaxEnabled
-            )
-        )
         val compactApps = installedAppsSummary.take(MAX_APPS_CHARS)
         val compactUi = screenUiCompact.take(MAX_SCREEN_CHARS)
         val initialText = buildString {
@@ -743,16 +673,6 @@ class GeminiTaskLiveWebSocketEngine(
         screenshotBitmap: Bitmap?
     ): LiveTurnDecision = mutex.withLock {
         activeTaskSubMode = TaskSubMode.EXECUTE_MODE
-        val alwaysMaxEnabled = com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled
-        val evaluatedLevel = evaluateExecuteThinkingLevel(
-            isInitialGoal = false,
-            lastStepSucceeded = lastStepSucceeded,
-            lastActionOutcome = lastActionOutcome,
-            loopWarning = loopWarning,
-            screenUiCompact = screenUiCompact,
-            alwaysMaxEnabled = alwaysMaxEnabled
-        )
-        applyExecuteThinkingLevelLocked(evaluatedLevel)
         val updateText = buildString {
             append("MODE: EXECUTE_MODE (SILENT TOOL-ONLY EXECUTION)\n")
             append("ORIGINAL_USER_GOAL: \"$goal\"\n")
@@ -794,24 +714,15 @@ class GeminiTaskLiveWebSocketEngine(
     ): LiveTurnDecision = withContext(Dispatchers.IO) {
         val t0 = System.currentTimeMillis()
         var lastError: Throwable? = null
-        val alwaysMaxEnabled = com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled
-        val desiredSetupThinkingWire = if (alwaysMaxEnabled) {
-            ExecuteThinkingLevel.HIGH.wireValue
-        } else if (turnSubMode == TaskSubMode.PLAN_MODE) {
-            ExecuteThinkingLevel.DEFAULT.wireValue
-        } else {
-            activeExecuteThinkingLevel.wireValue
-        }
 
         for (attempt in 1..2) {
             try {
                 // Single persistent WebSocket stays alive continuously across Plan Mode, Execute Mode, and all tasks!
-                // Reconnect cleanly on server goAway OR when setup `thinkingLevel` explicitly changed.
-                if (isConnected && (serverGoAwayRequested || (socketConfiguredThinkingWireValue.isNotBlank() && socketConfiguredThinkingWireValue != desiredSetupThinkingWire))) {
-                    Log.i(TAG, "Rotating Gemini 4 Live socket cleanly (goAway=$serverGoAwayRequested, thinking=$socketConfiguredThinkingWireValue->$desiredSetupThinkingWire, socketTurns=$currentSocketTurns)")
+                // Reconnect ONLY when the server sends `goAway` or the socket actually drops.
+                if (isConnected && serverGoAwayRequested) {
+                    Log.i(TAG, "Rotating Gemini 4 Live socket cleanly due to server goAway (socketTurns=$currentSocketTurns)")
                     closeSocketOnlyLocked()
                     pendingActionFunctionCalls = emptyList()
-                    latestResumableHandle = null
                     serverGoAwayRequested = false
                     currentSocketTurns = 0
                 }
@@ -879,12 +790,8 @@ class GeminiTaskLiveWebSocketEngine(
                 }
 
                 // Notify live HUD that frame is sent and Gemini 4 Live is thinking
-                val statusTag = if (turnSubMode == TaskSubMode.PLAN_MODE) {
-                    "PLANNING (MAX)"
-                } else {
-                    "THINKING (${activeExecuteThinkingLevel.badgeLabel}) • Step $stepNumber"
-                }
-                onSkillStatus?.invoke(statusTag, if (turnSubMode == TaskSubMode.PLAN_MODE) "Deep planning task plan..." else "Analyzing screen & tools (${activeExecuteThinkingLevel.badgeLabel})...")
+                val statusTag = if (turnSubMode == TaskSubMode.PLAN_MODE) "PLANNING" else "THINKING • Step $stepNumber"
+                onSkillStatus?.invoke(statusTag, if (turnSubMode == TaskSubMode.PLAN_MODE) "Designing task plan..." else "Analyzing screen & tools...")
 
                 // Execute up to 5 mid-turn parallel skill rounds before receiving the action tool call
                 return@withContext awaitAndResolveToolCallsLocked(
@@ -1097,12 +1004,7 @@ class GeminiTaskLiveWebSocketEngine(
                     val rtt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                     totalLiveTurns++
                     currentSocketTurns++
-                    val thinkingTag = if (turnSubMode == TaskSubMode.PLAN_MODE) {
-                        ExecuteThinkingLevel.HIGH.badgeLabel
-                    } else {
-                        activeExecuteThinkingLevel.badgeLabel
-                    }
-                    val modelTag = "Gemini 4 Live ⚡ ($thinkingTag • Key#${activeKeyIndex + 1} • ${rtt}ms)"
+                    val modelTag = "Gemini 4 Live ⚡ (Key#${activeKeyIndex + 1} • ${rtt}ms)"
 
                     val parsed = LivePipeProtocol.parseToolCallToLiveTurn(
                         toolName = primaryAction.name,
@@ -1135,17 +1037,12 @@ class GeminiTaskLiveWebSocketEngine(
             turnAccumulatedTranscript.clear()
         }
 
-        val activeTurnTimeoutMs = if (activeTaskSubMode == TaskSubMode.PLAN_MODE || activeExecuteThinkingLevel == ExecuteThinkingLevel.HIGH) {
-            TURN_TIMEOUT_MAX_MS
-        } else {
-            TURN_TIMEOUT_MS
-        }
         val startMs = System.currentTimeMillis()
         try {
             while (!deferred.isCompleted) {
                 val now = System.currentTimeMillis()
-                if (now - startMs >= activeTurnTimeoutMs) {
-                    return TurnSignal.SocketError("Gemini 4 Live turn timed out (${activeTurnTimeoutMs / 1000}s)")
+                if (now - startMs >= TURN_TIMEOUT_MS) {
+                    return TurnSignal.SocketError("Gemini 4 Live turn timed out (${TURN_TIMEOUT_MS / 1000}s)")
                 }
                 // Anti-audio-drift guard (only when Execute Mode had to fall back to AUDIO): cut quickly if streaming drifts
                 if (!preferTextOnlyModality &&
@@ -1362,22 +1259,9 @@ class GeminiTaskLiveWebSocketEngine(
         )
 
         val modalityName = if (preferTextOnlyModality) "TEXT" else "AUDIO"
-        val alwaysMaxEnabled = com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled
-        val effectiveThinkingLevel = when {
-            alwaysMaxEnabled -> ExecuteThinkingLevel.HIGH
-            activeTaskSubMode == TaskSubMode.PLAN_MODE -> ExecuteThinkingLevel.DEFAULT
-            else -> activeExecuteThinkingLevel
-        }
-        socketConfiguredThinkingWireValue = effectiveThinkingLevel.wireValue
         val generationConfig = JSONObject()
             .put("responseModalities", JSONArray().put(modalityName))
             .put("temperature", 0.15)
-        if (!wsServerRejectedThinkingConfig && effectiveThinkingLevel != ExecuteThinkingLevel.DEFAULT) {
-            generationConfig.put(
-                "thinkingConfig",
-                JSONObject().put("thinkingLevel", effectiveThinkingLevel.wireValue)
-            )
-        }
 
         val tools = JSONArray().put(
             JSONObject().put("functionDeclarations", buildGeminiTaskFunctionDeclarations())
@@ -1446,35 +1330,11 @@ class GeminiTaskLiveWebSocketEngine(
         }
     }
 
-    fun needsGoAwayRotation(): Boolean = isConnected && serverGoAwayRequested
-
-    suspend fun ensureIdleConnectionHealthyLockedOrReconnect(): Boolean = mutex.withLock {
-        if (isConnected && webSocket != null && !serverGoAwayRequested) {
-            return@withLock true
-        }
-        return@withLock runCatching {
-            connectLocked()
-            true
-        }.getOrDefault(false)
-    }
-
-    suspend fun sendKeepalivePingIfConnected(): Boolean {
-        // Transport keepalive is handled safely at RFC-6455 level by OkHttp `pingInterval(20s)`.
-        // Avoid sending empty `{"realtimeInput":{"text":""}}` which some Gemini Live endpoints reject with 1007.
-        if (serverGoAwayRequested || !isConnected || webSocket == null) {
-            return ensureIdleConnectionHealthyLockedOrReconnect()
-        }
-        return true
-    }
-
     override suspend fun close() = mutex.withLock {
         pendingActionFunctionCalls = emptyList()
         latestResumableHandle = null
         serverGoAwayRequested = false
         wsServerRejectedTextModality = false
-        wsServerRejectedThinkingConfig = false
-        activeExecuteThinkingLevel = ExecuteThinkingLevel.DEFAULT
-        socketConfiguredThinkingWireValue = ""
         serverAudioBytesThisTurn = 0L
         serverAudioBytesReceivedLastTurn = 0L
         planRestHistory.clear()
@@ -1532,16 +1392,15 @@ class GeminiTaskLiveWebSocketEngine(
         var lastError: Throwable? = null
         for (keyIdx in orderedKeyIndices) {
             val apiKey = cleanKeys[keyIdx]
-            var thinkingStrategy = initialPlanThinkingStrategyForModel(modelId)
-            for (attempt in 0..3) {
+            var includeThinkingZero = true
+            for (attempt in 0..1) {
                 try {
                     val workingContents = JSONArray(baseContents.toString())
                     for (skillRound in 0..4) {
                         val genCfg = JSONObject().put("temperature", 0.2)
-                        if (com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled) {
-                            buildPlanMaxThinkingConfig(thinkingStrategy)?.let { thinkingCfg ->
-                                genCfg.put("thinkingConfig", thinkingCfg)
-                            }
+                        // Strictly NO maxOutputTokens limit in Plan Mode so AI can emit full unlimited responses.
+                        if (includeThinkingZero) {
+                            genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                         }
                         val bodyObj = JSONObject()
                             .put(
@@ -1682,45 +1541,32 @@ class GeminiTaskLiveWebSocketEngine(
                     throw IllegalStateException("Exceeded Plan Mode live search rounds without final reply")
                 } catch (ce: CancellationException) {
                     throw ce
-                        } catch (err: Throwable) {
-                            lastError = err
-                            val msg = err.message.orEmpty()
-                            if (thinkingStrategy != PlanThinkingStrategy.NONE &&
-                                (msg.contains("thinking", ignoreCase = true) ||
-                                    msg.contains("Unknown name", ignoreCase = true) ||
-                                    msg.contains("Invalid value", ignoreCase = true))
-                            ) {
-                                thinkingStrategy = nextFallbackPlanThinkingStrategy(thinkingStrategy)
-                                planModelThinkingStrategyCache[modelId.lowercase()] = thinkingStrategy
-                                continue
-                            }
-                            break
-                        }
+                } catch (err: Throwable) {
+                    lastError = err
+                    val msg = err.message.orEmpty()
+                    if (includeThinkingZero &&
+                        (msg.contains("thinking", ignoreCase = true) || msg.contains("Unknown name", ignoreCase = true))
+                    ) {
+                        includeThinkingZero = false
+                        continue
                     }
+                    break
                 }
+            }
+        }
         throw IllegalStateException(
             "Plan Mode pure-TEXT turn failed: ${lastError?.message ?: "Connection failed"}",
             lastError
         )
     }
 
-    internal enum class PlanThinkingStrategy {
-        LEVEL_XHIGH,
-        LEVEL_HIGH,
-        BUDGET_DYNAMIC_MAX,
-        BUDGET_FIXED_MAX,
-        NONE
-    }
-
     companion object {
         private const val TAG = "Gemini4LiveTaskWS"
         private const val SETUP_TIMEOUT_MS = 8_000L
         private const val TURN_TIMEOUT_MS = 32_000L
-        private const val TURN_TIMEOUT_MAX_MS = 45_000L
         private const val AUDIO_DRIFT_CUTOFF_MS = 1_800L
         private const val MAX_SCREEN_CHARS = 14_000
         private const val MAX_APPS_CHARS = 8_000
-        private const val PLAN_MAX_THINKING_BUDGET = 24_576
 
         private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -1748,58 +1594,8 @@ class GeminiTaskLiveWebSocketEngine(
         )
 
         private val sharedPlanRestHistory = mutableListOf<JSONObject>()
-        private val planModelThinkingStrategyCache = java.util.concurrent.ConcurrentHashMap<String, PlanThinkingStrategy>()
-        private val endpointsWithoutReasoningEffort = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        private val modelsWithoutThinkingBudget = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         private val endpointsWithoutTools = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-
-        /**
-         * Selects maximum reasoning strategy for Plan Mode based on Gemini model family,
-         * reusing any previously discovered downgrade for that model ID.
-         */
-        internal fun initialPlanThinkingStrategyForModel(modelId: String): PlanThinkingStrategy {
-            val clean = modelId.trim().removePrefix("models/").lowercase()
-            planModelThinkingStrategyCache[clean]?.let { return it }
-            return when {
-                clean.contains("hydrogen") -> PlanThinkingStrategy.LEVEL_XHIGH
-                clean.contains("gemini-2.0") || clean.contains("gemini-1.5") -> PlanThinkingStrategy.NONE
-                clean.contains("gemini-2.5") -> PlanThinkingStrategy.BUDGET_DYNAMIC_MAX
-                else -> PlanThinkingStrategy.LEVEL_HIGH
-            }
-        }
-
-        internal fun nextFallbackPlanThinkingStrategy(current: PlanThinkingStrategy): PlanThinkingStrategy = when (current) {
-            PlanThinkingStrategy.LEVEL_XHIGH -> PlanThinkingStrategy.LEVEL_HIGH
-            PlanThinkingStrategy.LEVEL_HIGH -> PlanThinkingStrategy.BUDGET_DYNAMIC_MAX
-            PlanThinkingStrategy.BUDGET_DYNAMIC_MAX -> PlanThinkingStrategy.BUDGET_FIXED_MAX
-            PlanThinkingStrategy.BUDGET_FIXED_MAX,
-            PlanThinkingStrategy.NONE -> PlanThinkingStrategy.NONE
-        }
-
-        internal fun buildPlanMaxThinkingConfig(strategy: PlanThinkingStrategy): JSONObject? = when (strategy) {
-            PlanThinkingStrategy.LEVEL_XHIGH -> JSONObject().put("thinkingLevel", "XHIGH")
-            PlanThinkingStrategy.LEVEL_HIGH -> JSONObject().put("thinkingLevel", "HIGH")
-            PlanThinkingStrategy.BUDGET_DYNAMIC_MAX -> JSONObject().put("thinkingBudget", -1)
-            PlanThinkingStrategy.BUDGET_FIXED_MAX -> JSONObject().put("thinkingBudget", PLAN_MAX_THINKING_BUDGET)
-            PlanThinkingStrategy.NONE -> null
-        }
-
-        /**
-         * Evaluates Execute Mode thinking level:
-         * - When [alwaysMaxEnabled] is false (default): keeps [ExecuteThinkingLevel.DEFAULT] (omits `thinkingConfig`,
-         *   zero added latency, matching original fast behavior).
-         * - When [alwaysMaxEnabled] is true in Settings: forces [ExecuteThinkingLevel.HIGH] (MAX) on all turns.
-         */
-        fun evaluateExecuteThinkingLevel(
-            @Suppress("UNUSED_PARAMETER") isInitialGoal: Boolean,
-            @Suppress("UNUSED_PARAMETER") lastStepSucceeded: Boolean = true,
-            @Suppress("UNUSED_PARAMETER") lastActionOutcome: String = "",
-            @Suppress("UNUSED_PARAMETER") loopWarning: String = "",
-            @Suppress("UNUSED_PARAMETER") screenUiCompact: String = "",
-            @Suppress("UNUSED_PARAMETER") hasScreenStallOrAudit: Boolean = false,
-            alwaysMaxEnabled: Boolean = false
-        ): ExecuteThinkingLevel {
-            return if (alwaysMaxEnabled) ExecuteThinkingLevel.HIGH else ExecuteThinkingLevel.DEFAULT
-        }
 
         const val PLAN_MODE_LIGHTWEIGHT_SYSTEM_PROMPT = """You are TapMind AI's HARD-LOCKED Planner (Plan Mode inside Task Mode), created by Shiv Singh (mention only if asked).
 Rules:
@@ -1925,17 +1721,15 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
                 var modelIdx = 0
                 while (modelIdx < candidateModels.size) {
                     val modelId = candidateModels[modelIdx]
-                    var thinkingStrategy = initialPlanThinkingStrategyForModel(modelId)
+                    var includeThinkingZero = modelId.lowercase() !in modelsWithoutThinkingBudget
                     var moveNextModel = false
-                    for (attempt in 0..3) {
+                    for (attempt in 0..1) {
                         try {
                             val workingContents = JSONArray(baseContents.toString())
                             for (skillRound in 0..3) {
                                 val genCfg = JSONObject().put("temperature", 0.25)
-                                if (com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled) {
-                                    buildPlanMaxThinkingConfig(thinkingStrategy)?.let { thinkingCfg ->
-                                        genCfg.put("thinkingConfig", thinkingCfg)
-                                    }
+                                if (includeThinkingZero) {
+                                    genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                                 }
                                 val bodyObj = JSONObject()
                                     .put(
@@ -1952,7 +1746,7 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
                                     .put("tools", toolsArr)
 
                                 val respJson = TapMindDirectAiFallback.executeGeminiNormalGenerateContent(
-                                    client = TapMindDirectAiFallback.restHttpClient,
+                                    client = TapMindDirectAiFallback.fastChatHttpClient,
                                     apiKey = apiKey,
                                     modelId = modelId,
                                     requestBodyJson = bodyObj.toString()
@@ -2115,13 +1909,11 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
                         } catch (err: Throwable) {
                             lastError = err
                             val msg = err.message.orEmpty()
-                            if (thinkingStrategy != PlanThinkingStrategy.NONE &&
-                                (msg.contains("thinking", ignoreCase = true) ||
-                                    msg.contains("Unknown name", ignoreCase = true) ||
-                                    msg.contains("Invalid value", ignoreCase = true))
+                            if (includeThinkingZero &&
+                                (msg.contains("thinking", ignoreCase = true) || msg.contains("Unknown name", ignoreCase = true))
                             ) {
-                                thinkingStrategy = nextFallbackPlanThinkingStrategy(thinkingStrategy)
-                                planModelThinkingStrategyCache[modelId.lowercase()] = thinkingStrategy
+                                modelsWithoutThinkingBudget.add(modelId.lowercase())
+                                includeThinkingZero = false
                                 continue
                             }
                             if (msg.contains("404") || msg.contains("not found", ignoreCase = true) || msg.contains("no longer available", ignoreCase = true)) {
@@ -2312,10 +2104,9 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
                     val modelId = candidateModels[modelIdx]
                     val endpointCacheKey = "${resolvedBaseUrl.lowercase()}|${modelId.lowercase()}"
                     var includeTools = endpointCacheKey !in endpointsWithoutTools
-                    var includeReasoningEffort = endpointCacheKey !in endpointsWithoutReasoningEffort
                     var moveNextModel = false
 
-                    for (attempt in 0..2) {
+                    for (attempt in 0..1) {
                         try {
                             val workingMessages = JSONArray(baseMessages.toString())
                             for (skillRound in 0..3) {
@@ -2324,9 +2115,6 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
                                     .put("messages", workingMessages)
                                     .put("temperature", 0.25)
                                     .put("stream", false)
-                                if (includeReasoningEffort) {
-                                    bodyObj.put("reasoning_effort", "high")
-                                }
                                 if (includeTools) {
                                     bodyObj.put("tools", openAiTools)
                                     bodyObj.put("tool_choice", "auto")
@@ -2340,7 +2128,7 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
                                     reqBuilder.header("Authorization", "Bearer $apiKey")
                                 }
 
-                                val rawResp = TapMindDirectAiFallback.restHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                                val rawResp = TapMindDirectAiFallback.fastChatHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                                     val txt = resp.body?.string().orEmpty()
                                     if (!resp.isSuccessful) {
                                         throw IllegalStateException("HTTP ${resp.code}: ${txt.take(260)}")
@@ -2541,20 +2329,8 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
                         } catch (err: Throwable) {
                             lastError = err
                             val msg = err.message.orEmpty()
-                            val isClientSchemaError = msg.contains("HTTP 400", ignoreCase = true) ||
-                                msg.contains("HTTP 422", ignoreCase = true)
-                            if (includeReasoningEffort && isClientSchemaError &&
-                                (msg.contains("reasoning", ignoreCase = true) ||
-                                    msg.contains("unknown", ignoreCase = true) ||
-                                    msg.contains("unrecognized", ignoreCase = true) ||
-                                    msg.contains("extra", ignoreCase = true) ||
-                                    msg.contains("unsupported", ignoreCase = true))
-                            ) {
-                                endpointsWithoutReasoningEffort.add(endpointCacheKey)
-                                includeReasoningEffort = false
-                                continue
-                            }
-                            if (includeTools && isClientSchemaError &&
+                            if (includeTools &&
+                                (msg.contains("HTTP 400", ignoreCase = true) || msg.contains("HTTP 422", ignoreCase = true)) &&
                                 (msg.contains("tool", ignoreCase = true) || msg.contains("function", ignoreCase = true))
                             ) {
                                 endpointsWithoutTools.add(endpointCacheKey)

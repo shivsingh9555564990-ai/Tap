@@ -90,8 +90,6 @@ fun AiProviderSettingsSheet(
     onToggleFloatingTtsMode: (Boolean) -> Unit = {},
     isDemoMaxStreamingEnabled: Boolean = false,
     onToggleDemoMaxStreaming: (Boolean) -> Unit = {},
-    isAlwaysMaxExecuteThinkingEnabled: Boolean = false,
-    onToggleAlwaysMaxExecuteThinking: (Boolean) -> Unit = {},
     isScreenHighlighterEnabled: Boolean = true,
     onToggleScreenHighlighter: (Boolean) -> Unit = {},
     onFetchModels: (AiProviderConfig, AiProviderMode) -> Unit,
@@ -939,62 +937,6 @@ fun AiProviderSettingsSheet(
                             checkedTrackColor = TapMindWarningAmber
                         ),
                         modifier = Modifier.testTag("demo_max_streaming_switch")
-                    )
-                }
-            }
-
-            // Always Max Thinking (Execute Mode) Toggle Card
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = if (isAlwaysMaxExecuteThinkingEnabled) TapMindSuccessGreen.copy(alpha = 0.14f)
-                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                border = BorderStroke(
-                    width = 1.2.dp,
-                    color = if (isAlwaysMaxExecuteThinkingEnabled) TapMindSuccessGreen.copy(alpha = 0.78f)
-                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onToggleAlwaysMaxExecuteThinking(!isAlwaysMaxExecuteThinkingEnabled) }
-                    .testTag("always_max_execute_thinking_card")
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Bolt,
-                        contentDescription = stringResource(R.string.always_max_execute_thinking_title),
-                        tint = if (isAlwaysMaxExecuteThinkingEnabled) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(24.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = stringResource(R.string.always_max_execute_thinking_title),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = stringResource(
-                                if (isAlwaysMaxExecuteThinkingEnabled) R.string.always_max_execute_thinking_on_desc
-                                else R.string.always_max_execute_thinking_off_desc
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = isAlwaysMaxExecuteThinkingEnabled,
-                        onCheckedChange = onToggleAlwaysMaxExecuteThinking,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-                            checkedTrackColor = TapMindSuccessGreen
-                        ),
-                        modifier = Modifier.testTag("always_max_execute_thinking_switch")
                     )
                 }
             }

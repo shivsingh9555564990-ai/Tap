@@ -306,28 +306,18 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `normal mode and task mode testing bypass toggle independently while band lock default stays false`() {
+    fun `strict hardware lock stays false by default and task submode updates cleanly without bypass`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         assertFalse(com.example.band.BluetoothBandState().isAppUnlockedForBand)
+        assertFalse(com.example.band.BluetoothBandState().isAudioOutputPermitted)
 
-        com.example.agent.AgentRuntimeState.setTaskModeTestingBypass(context, true)
-        com.example.agent.AgentRuntimeState.setNormalModeTestingBypass(context, true)
         com.example.agent.AgentRuntimeState.setTaskSubMode(context, com.example.agent.TaskSubMode.EXECUTE_MODE)
-        assertTrue(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
-        assertTrue(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
         assertEquals(
             com.example.agent.TaskSubMode.EXECUTE_MODE,
             com.example.agent.AgentRuntimeState.state.value.taskSubMode
         )
 
-        com.example.agent.AgentRuntimeState.setNormalModeTestingBypass(context, false)
-        assertTrue(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
-        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
-
-        com.example.agent.AgentRuntimeState.setTaskModeTestingBypass(context, false)
         com.example.agent.AgentRuntimeState.setTaskSubMode(context, com.example.agent.TaskSubMode.PLAN_MODE)
-        assertFalse(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
-        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
         assertEquals(
             com.example.agent.TaskSubMode.PLAN_MODE,
             com.example.agent.AgentRuntimeState.state.value.taskSubMode
@@ -1046,222 +1036,155 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `fast default execute thinking omits thinkingConfig unless always-max is enabled`() {
+    fun `deepx integration isolates host intents, keeps recording section in band hub, and locks speaker audio`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        com.example.agent.AgentRuntimeState.ensureVaultLoaded(context)
-        com.example.agent.AgentRuntimeState.setAlwaysMaxExecuteThinkingEnabled(context, false)
 
-        // 1. Plan Mode max thinking strategies across model families stay strong when requested
+        // 1. Recording / NotesPdf is shifted inside SmartBandHubScreen sections
         assertEquals(
-            com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.LEVEL_XHIGH,
-            com.example.ai.GeminiTaskLiveWebSocketEngine.initialPlanThinkingStrategyForModel("gemini-4-hydrogen")
-        )
-        assertEquals(
-            "XHIGH",
-            com.example.ai.GeminiTaskLiveWebSocketEngine.buildPlanMaxThinkingConfig(
-                com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.LEVEL_XHIGH
-            )?.optString("thinkingLevel")
-        )
-        assertEquals(
-            com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.LEVEL_HIGH,
-            com.example.ai.GeminiTaskLiveWebSocketEngine.initialPlanThinkingStrategyForModel("gemini-3.5-flash")
-        )
-        assertEquals(
-            "HIGH",
-            com.example.ai.GeminiTaskLiveWebSocketEngine.buildPlanMaxThinkingConfig(
-                com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.LEVEL_HIGH
-            )?.optString("thinkingLevel")
-        )
-        assertEquals(
-            com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.BUDGET_DYNAMIC_MAX,
-            com.example.ai.GeminiTaskLiveWebSocketEngine.initialPlanThinkingStrategyForModel("gemini-2.5-flash")
-        )
-        assertEquals(
-            -1,
-            com.example.ai.GeminiTaskLiveWebSocketEngine.buildPlanMaxThinkingConfig(
-                com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.BUDGET_DYNAMIC_MAX
-            )?.optInt("thinkingBudget")
-        )
-        assertEquals(
-            com.example.ai.GeminiTaskLiveWebSocketEngine.PlanThinkingStrategy.NONE,
-            com.example.ai.GeminiTaskLiveWebSocketEngine.initialPlanThinkingStrategyForModel("gemini-2.0-flash")
+            setOf(
+                com.example.ui.SmartBandHubSection.BAND_HUB,
+                com.example.ui.SmartBandHubSection.CLASS_RECORDING
+            ),
+            com.example.ui.SmartBandHubSection.entries.toSet()
         )
 
-        // 2. Execute Mode stays DEFAULT (fast, no forced thinkingConfig) when Always Max is OFF
-        assertEquals(
-            com.example.ai.ExecuteThinkingLevel.DEFAULT,
-            com.example.ai.GeminiTaskLiveWebSocketEngine.evaluateExecuteThinkingLevel(
-                isInitialGoal = true,
-                alwaysMaxEnabled = false
-            )
-        )
-        assertEquals(
-            com.example.ai.ExecuteThinkingLevel.DEFAULT,
-            com.example.ai.GeminiTaskLiveWebSocketEngine.evaluateExecuteThinkingLevel(
-                isInitialGoal = false,
-                lastStepSucceeded = false,
-                loopWarning = "APP_LOOP_ALERT",
-                hasScreenStallOrAudit = true,
-                alwaysMaxEnabled = false
-            )
+        // 2. DeepX audio gate strictly refuses output when authorized Mini boost 4 band is disconnected (zero bypass)
+        assertFalse(ai.skydive.agent.voice.DeepXBandSpeakerGate.isAuthorizedBandConnected(context))
+        org.junit.Assert.assertNull(
+            ai.skydive.agent.voice.DeepXBandSpeakerGate.findAuthorizedOutputDevice(context)
         )
 
-        // 3. WebSocket setup JSON omits thinkingConfig in default Execute Mode, attaches HIGH when Always Max / HIGH is applied
-        val wsEngine = com.example.ai.GeminiTaskLiveWebSocketEngine(apiKeys = listOf("AIzaTestWsKey123456"))
-        val defaultGenCfg = org.json.JSONObject(wsEngine.buildSetupPayloadJson())
-            .getJSONObject("setup")
-            .getJSONObject("generationConfig")
-        assertFalse(defaultGenCfg.has("thinkingConfig"))
-
-        wsEngine.applyExecuteThinkingLevelLocked(com.example.ai.ExecuteThinkingLevel.HIGH)
-        val highSetup = org.json.JSONObject(wsEngine.buildSetupPayloadJson())
-            .getJSONObject("setup")
-            .getJSONObject("generationConfig")
-            .getJSONObject("thinkingConfig")
-            .getString("thinkingLevel")
-        assertEquals("HIGH", highSetup)
-
-        // 4. Settings Always Max Execute Mode toggle persists & overrides to HIGH across all steps
-        com.example.agent.AgentRuntimeState.setAlwaysMaxExecuteThinkingEnabled(context, true)
-        assertTrue(com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled)
-        assertEquals(
-            com.example.ai.ExecuteThinkingLevel.HIGH,
-            com.example.ai.GeminiTaskLiveWebSocketEngine.evaluateExecuteThinkingLevel(
-                isInitialGoal = true,
-                alwaysMaxEnabled = com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled
-            )
-        )
-        assertEquals(
-            com.example.ai.ExecuteThinkingLevel.HIGH,
-            com.example.ai.GeminiTaskLiveWebSocketEngine.evaluateExecuteThinkingLevel(
-                isInitialGoal = false,
-                lastStepSucceeded = true,
-                lastActionOutcome = "Clicked clean button",
-                alwaysMaxEnabled = com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled
-            )
-        )
-
-        // Reset toggle cleanly to false
-        com.example.agent.AgentRuntimeState.setAlwaysMaxExecuteThinkingEnabled(context, false)
-        assertFalse(com.example.agent.AgentRuntimeState.state.value.isAlwaysMaxExecuteThinkingEnabled)
-    }
-
-    @Test
-    fun `uv command router and runtime state handle wake barge in instant local actions and complex task fallthrough`() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        com.example.agent.AgentRuntimeState.ensureVaultLoaded(context)
-
-        // 1. Voice stop command
-        assertTrue(
-            com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("uv band karo")
-                is com.example.agent.UvRouteAction.StopUvMode
-        )
-
-        // 2. Hey Mind barge-in (bare & inline)
-        val bareWake = com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("Hey Mind")
-        assertTrue(bareWake is com.example.agent.UvRouteAction.HeyMindBargeIn)
-        assertEquals("", (bareWake as com.example.agent.UvRouteAction.HeyMindBargeIn).inlineCommand)
-
-        val inlineWake = com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("Hey Mind youtube open karo")
-        assertTrue(inlineWake is com.example.agent.UvRouteAction.HeyMindBargeIn)
-        assertEquals("youtube open karo", (inlineWake as com.example.agent.UvRouteAction.HeyMindBargeIn).inlineCommand)
-
-        // 3. Instant local gestures & global navigation
-        val scrollDown = com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("neeche karo")
-        assertEquals(com.example.agent.UvRouteAction.InstantLocalScroll("DOWN"), scrollDown)
-
-        val goBack = com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("back jao")
-        assertEquals(com.example.agent.UvRouteAction.InstantLocalGlobalNav("BACK"), goBack)
-
-        val clickSend = com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("send button click karo")
-        assertEquals(com.example.agent.UvRouteAction.InstantLocalClickTarget("send"), clickSend)
-
-        // 4. Multi-step / complex tasks stay on full gemini-4-live AI engine
-        val researchCmd = com.example.agent.TapMindUvCommandRouter.classifyUvUtterance("amazon par shoes search karo")
-        assertTrue(researchCmd is com.example.agent.UvRouteAction.ExecuteOrSteerWithAi)
-
-        // 5. Unique vs ambiguous element matching
-        val fakeNode1 = android.view.accessibility.AccessibilityNodeInfo.obtain()
-        val fakeNode2 = android.view.accessibility.AccessibilityNodeInfo.obtain()
-        val fakeNode3 = android.view.accessibility.AccessibilityNodeInfo.obtain()
-        val sendNode = com.example.agent.UiElementNode(
-            id = 7,
-            label = "Send",
-            className = "android.widget.Button",
-            viewIdName = "com.example:id/send_btn",
-            bounds = android.graphics.Rect(0, 0, 100, 100),
-            isClickable = true,
-            isLongClickable = false,
-            isEditable = false,
-            isScrollable = false,
-            isFocused = false,
-            nodeRef = fakeNode1
-        )
-        val duplicateSendNode = sendNode.copy(id = 8, nodeRef = fakeNode2)
-        val cancelNode = sendNode.copy(id = 9, label = "Cancel", viewIdName = "com.example:id/cancel_btn", nodeRef = fakeNode3)
-
-        assertEquals(
-            7,
-            com.example.agent.TapMindUvCommandRouter.matchUniqueClickableElementNode(
-                listOf(sendNode, cancelNode),
-                "send"
-            )?.id
-        )
-        assertEquals(
-            null,
-            com.example.agent.TapMindUvCommandRouter.matchUniqueClickableElementNode(
-                listOf(sendNode, duplicateSendNode, cancelNode),
-                "send"
-            )
-        )
-        assertEquals(
-            null,
-            com.example.agent.TapMindUvCommandRouter.matchUniqueClickableElementNode(
-                listOf(cancelNode),
-                "send"
-            )
-        )
-
-        // 6. TTS echo filter skips self-speech while preserving Hey Mind wake triggers
-        assertTrue(
-            com.example.agent.TapMindUvCommandRouter.isLikelyTtsEcho(
-                transcript = "यूवी ऑन हो गया है",
-                recentSpokenText = "यूवी ऑन हो गया है।"
+        // 2b. Bluetooth A2DP loudspeakers must NEVER be treated as sealed headsets so echo suppression stays active
+        assertFalse(
+            ai.skydive.agent.voice.DeepXBandSpeakerGate.isSealedHeadsetDeviceType(
+                android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
             )
         )
         assertFalse(
-            com.example.agent.TapMindUvCommandRouter.isLikelyTtsEcho(
-                transcript = "Hey Mind",
-                recentSpokenText = "यूवी ऑन हो गया है।"
+            ai.skydive.agent.voice.DeepXBandSpeakerGate.isSealedHeadsetDeviceType(
+                android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER
+            )
+        )
+        assertTrue(
+            ai.skydive.agent.voice.DeepXBandSpeakerGate.isSealedHeadsetDeviceType(
+                android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET
+            )
+        )
+        // Residual loudspeaker echo (RMS 1400 during loud 5000 speaker playback) must NOT false-trigger barge-in
+        assertFalse(
+            ai.skydive.agent.voice.JarvisLoudAudioEngine.detectAdaptiveBargeIn(
+                micRms = 1400.0,
+                micZcr = 0.12f,
+                speakerRms = 5000.0,
+                echoCouplingRatio = 0.24,
+                externalHeadsetActive = false
             )
         )
 
-        // 7. WAV header encoding check (44-byte RIFF/WAVE header + PCM payload)
-        val pcm = ByteArray(320)
-        val wav = com.example.agent.TapMindUvCommandRouter.buildWavPcm16Mono16k(pcm)
-        assertEquals(44 + pcm.size, wav.size)
-        assertEquals('R'.code.toByte(), wav[0])
-        assertEquals('I'.code.toByte(), wav[1])
-        assertEquals('W'.code.toByte(), wav[8])
-        assertEquals('E'.code.toByte(), wav[11])
-
-        // 8. UV Always-Live state survives task reset unless clearFloatingMode = true
-        com.example.agent.AgentRuntimeState.setUvAlwaysLiveState(true, true, "जी बोलिए")
-        assertTrue(com.example.agent.AgentRuntimeState.state.value.isUvAlwaysLiveActive)
-        com.example.agent.AgentRuntimeState.resetToIdle(clearFloatingMode = false)
-        assertTrue(com.example.agent.AgentRuntimeState.state.value.isUvAlwaysLiveActive)
-        com.example.agent.AgentRuntimeState.resetToIdle(clearFloatingMode = true)
-        assertFalse(com.example.agent.AgentRuntimeState.state.value.isUvAlwaysLiveActive)
-        assertFalse(com.example.agent.AgentRuntimeState.state.value.isUvBargeInWindowOpen)
-
-        // 9. Whisper hallucination filter strips silence noise while preserving real Hindi/English commands
-        assertEquals("", com.example.ai.TapMindDirectAiFallback.sanitizeUvWhisperTranscript("Thank you."))
-        assertEquals("", com.example.ai.TapMindDirectAiFallback.sanitizeUvWhisperTranscript("you"))
-        assertEquals(
-            "Hey Mind youtube open karo",
-            com.example.ai.TapMindDirectAiFallback.sanitizeUvWhisperTranscript("  Hey   Mind youtube open karo ")
+        // 3. DeepXHostBridge launch intents target com.example.MainActivity and emit DeepX tab signal
+        val launchIntent = ai.skydive.agent.core.DeepXHostBridge.createLaunchDeepXIntent(
+            context = context,
+            authorizeVoice = true
         )
-        val idleEngine = com.example.ai.GeminiTaskLiveWebSocketEngine(apiKeys = listOf("AIzaTestWsKey123456"))
-        assertFalse(idleEngine.needsGoAwayRotation())
+        assertEquals("com.example.MainActivity", launchIntent.component?.className)
+        assertTrue(launchIntent.getBooleanExtra(ai.skydive.agent.core.DeepXHostBridge.EXTRA_OPEN_DEEPX_TAB, false))
+
+        val beforeTabSig = ai.skydive.agent.core.DeepXHostBridge.openDeepXTabSignal.value
+        val beforeVoiceSig = ai.skydive.agent.core.DeepXHostBridge.autoListenSignal.value
+        ai.skydive.agent.core.DeepXHostBridge.onHostIntent(launchIntent, isFreshCreate = true)
+        assertEquals(beforeTabSig + 1, ai.skydive.agent.core.DeepXHostBridge.openDeepXTabSignal.value)
+        assertEquals(beforeVoiceSig + 1, ai.skydive.agent.core.DeepXHostBridge.autoListenSignal.value)
+    }
+
+    @Test
+    fun `deepx defaults to Gemini Live while keeping Cartesia, Standard, Local, and Offline switchable`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Fresh AgentPrefs defaults active voice provider to Gemini Live ("gemini")
+        assertEquals("gemini", ai.skydive.agent.core.AgentPrefs.getActiveVoiceProvider(context))
+
+        // 2. Call-mode router prioritizes Gemini Live by default even if Cartesia is also configured
+        assertEquals(
+            "gemini_live",
+            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
+                voicePref = "gemini",
+                hasGeminiKey = true,
+                hasCartesiaConfigured = true,
+                hasLocalNeuralConfigured = true
+            )
+        )
+        assertEquals(
+            "gemini_live",
+            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
+                voicePref = "auto",
+                hasGeminiKey = true,
+                hasCartesiaConfigured = true,
+                hasLocalNeuralConfigured = true
+            )
+        )
+
+        // 3. Explicit user switches honor Cartesia, Standard, Local, and Offline immediately
+        assertEquals(
+            "cartesia",
+            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
+                voicePref = "cartesia",
+                hasGeminiKey = true,
+                hasCartesiaConfigured = true,
+                hasLocalNeuralConfigured = false
+            )
+        )
+        assertEquals(
+            "standard",
+            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
+                voicePref = "standard",
+                hasGeminiKey = true,
+                hasCartesiaConfigured = false,
+                hasLocalNeuralConfigured = false
+            )
+        )
+        assertEquals(
+            "local_tts",
+            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
+                voicePref = "local_tts",
+                hasGeminiKey = true,
+                hasCartesiaConfigured = false,
+                hasLocalNeuralConfigured = true
+            )
+        )
+        assertEquals(
+            "offline",
+            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
+                voicePref = "offline",
+                hasGeminiKey = true,
+                hasCartesiaConfigured = true,
+                hasLocalNeuralConfigured = true
+            )
+        )
+
+        // 4. NaturalVoicePipeline route resolver prefers Gemini for default/auto & honors user switches
+        assertEquals(
+            "gemini",
+            ai.skydive.agent.voice.NaturalVoicePipeline.resolveVoiceRoute(
+                activePref = "auto",
+                hasCartesiaKey = true,
+                hasCartesiaVoice = true,
+                cartesiaEnabled = true,
+                hasGeminiKey = true,
+                geminiTtsEnabled = true,
+                hasLocalNeuralServer = false
+            )
+        )
+        assertEquals(
+            "cartesia",
+            ai.skydive.agent.voice.NaturalVoicePipeline.resolveVoiceRoute(
+                activePref = "cartesia",
+                hasCartesiaKey = true,
+                hasCartesiaVoice = true,
+                cartesiaEnabled = true,
+                hasGeminiKey = true,
+                geminiTtsEnabled = true,
+                hasLocalNeuralServer = false
+            )
+        )
     }
 }

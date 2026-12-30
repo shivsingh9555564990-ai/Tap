@@ -42,18 +42,6 @@ data class LiveTurnDecision(
 )
 
 /**
- * Allowed Execute Mode thinking levels for Task Mode:
- * - [DEFAULT]: Original fast default behavior (omits `thinkingConfig` — zero added latency).
- * - [MEDIUM]: Balanced thinking level when explicitly requested.
- * - [HIGH]: Maximum deep reasoning when "Always Max Thinking" is enabled in Settings.
- */
-enum class ExecuteThinkingLevel(val wireValue: String, val badgeLabel: String) {
-    DEFAULT("DEFAULT", "FAST"),
-    MEDIUM("MEDIUM", "MED"),
-    HIGH("HIGH", "MAX")
-}
-
-/**
  * Common interface for TapMind's Task Mode AI execution pipe (100% Groq API with user-selected model).
  */
 interface LiveAgentPipe {
@@ -97,14 +85,9 @@ interface LiveAgentPipe {
     val needsContextRehydrate: Boolean
         get() = false
 
-    val currentExecuteThinkingLevel: ExecuteThinkingLevel
-        get() = ExecuteThinkingLevel.DEFAULT
-
     fun markContextRehydrated() {}
 
     fun setTaskSubMode(subMode: TaskSubMode) {}
-
-    suspend fun prepareExecuteThinkingLevel(targetLevel: ExecuteThinkingLevel) {}
 
     suspend fun sendPlanTurnAndAwaitReply(
         userMessage: String,

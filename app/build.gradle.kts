@@ -20,6 +20,8 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    buildConfigField("boolean", "ENABLE_SCREEN_CONTROL", "true")
+    buildConfigField("boolean", "ALLOW_DYNAMIC_SO_DOWNLOAD", "false")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -127,6 +129,11 @@ dependencies {
   implementation(libs.okhttp)
   implementation(libs.play.services.location)
   implementation(libs.retrofit)
+  // DeepX LiteRT & ML Kit dependencies
+  implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.0")
+  implementation("com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1")
+  implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.2")
+  implementation("com.google.android.gms:play-services-mlkit-text-recognition-devanagari:16.0.2")
   // implementation(libs.vosk.android)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
