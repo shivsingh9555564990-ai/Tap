@@ -100,6 +100,20 @@ object JarvisCommandRouter {
         }
         val trimmed = ScreenCommands.clean(ai.skydive.agent.voice.JarvisPlan.command(rawText))
         if (trimmed.isEmpty()) return
+        if (com.example.agent.AgentRuntimeState.state.value.activeAppMode == com.example.agent.TapMindAppMode.TASK_MODE &&
+            com.example.band.TapMindUtilityEngine.isSwitchToNormalModeCommand(trimmed)
+        ) {
+            callbacks.onBargeIn()
+            com.example.agent.AgentRuntimeState.setActiveAppMode(context, com.example.agent.TapMindAppMode.NORMAL_MODE)
+            com.example.agent.AgentRuntimeState.requestUiNavigation(com.example.agent.AppNavigationTarget.NORMAL_AI)
+            (context.applicationContext as? ai.skydive.agent.SkydiveApplication)
+                ?.getSharedVoiceOrNull()
+                ?.second
+                ?.endLiveCall(speakGoodbye = false)
+            com.example.agent.TapMindAgentService.syncActivationMode(context)
+            emitReply(trimmed, "नॉर्मल मोड में स्विच हो गया है।", source, true, callbacks)
+            return
+        }
         if (ai.skydive.agent.core.JarvisPolicy.sleeping) return
         ai.skydive.agent.automation.MistakeRuleEngine.detectAndLearnCorrection(
             trimmed,

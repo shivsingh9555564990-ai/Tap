@@ -61,7 +61,21 @@ internal object ScreenVoice {
         if (ScreenMarker.question(input)) return Mark
         PromptHandoff.parse(input,pkg)?.let { return Prompt(it) }
         val s = ScreenCommands.clean(input).lowercase().trimEnd('?', '.', '!', '।').trim().replace(Regex("""\s+""")," ")
-        if (s in setOf("what's on my screen","what is on my screen","read my screen","what do you see on my screen","स्क्रीन पर क्या है","स्क्रीन पे क्या है")) return Inspect
+        if (s in setOf(
+                "what's on my screen", "what is on my screen", "read my screen", "what do you see on my screen",
+                "read screen", "read this screen", "read this", "read it",
+                "स्क्रीन पर क्या है", "स्क्रीन पे क्या है", "यह पढ़ो", "ये पढ़ो", "स्क्रीन पढ़ो",
+                "इस स्क्रीन को पढ़ो", "इसे पढ़ो", "इस पेज को पढ़ो",
+                "ye padho", "ye screen padho", "screen padho", "padho", "is screen ko padho", "is page ko padho"
+            )
+        ) return Inspect
+        if (s in setOf(
+                "ye click karo", "ye click kar do", "ye tap karo", "ispe click karo", "is pe click karo",
+                "ispar click karo", "is par click karo", "yahan click karo", "yahan tap karo",
+                "click this", "tap this", "click here", "tap here", "click it", "tap it",
+                "ये क्लिक करो", "ये क्लिक कर दो", "इस पर क्लिक करो", "इसपे क्लिक करो", "यहाँ क्लिक करो", "यहां क्लिक करो"
+            )
+        ) return MarkedPoint
         if (s in setOf("whatsapp pe click karo","whatsapp par click karo","click whatsapp","व्हाट्सएप पर क्लिक करो","व्हाट्सऐप पे क्लिक करो")) return OpenWhatsApp
         VoiceNumbers.parse(s)?.let { return it }
         WhatsAppSuffix.parse(s,pkg)?.let { return PhoneEnding(it) }

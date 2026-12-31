@@ -283,7 +283,9 @@ object PermissionUtils {
 
     fun isAccessibilityServiceEnabled(context: Context): Boolean {
         val appCtx = context.applicationContext ?: context
-        if (TapMindAccessibilityService.instance.value != null) {
+        if (TapMindAccessibilityService.instance.value != null ||
+            ai.skydive.agent.accessibility.SkydiveAccessibilityService.instance != null
+        ) {
             return true
         }
         val expectedComponent = ComponentName(appCtx, TapMindAccessibilityService::class.java)

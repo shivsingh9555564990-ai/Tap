@@ -17,12 +17,12 @@
     <string name="status_running">Executing in Background &amp; Notification</string>
     <string name="status_paused">Paused</string>
     <string name="clear_chat">Clear History</string>
-    <string name="ai_provider_settings_desc">Gemini 4 Live, Gemini AI &amp; Groq Settings</string>
+    <string name="ai_provider_settings_desc">My Base URL &amp; Gemini 4 Live Settings</string>
     <string name="ai_provider_sheet_title">AI Routing ⚡ Task + Normal AI</string>
-    <string name="ai_provider_sheet_subtitle">Plan Mode: Gemini Flash (Text) • Execute Mode: Gemini 4 Live (WS) • Normal AI: Groq, Gemini AI &amp; SuperAvon</string>
+    <string name="ai_provider_sheet_subtitle">Plan Mode: My Base URL • Execute Mode: Gemini 4 Live (WS) • Normal AI: My Base URL</string>
     <string name="plan_mode_vault_title">Plan Mode: Gemini Flash Vault (Pure TEXT • %1$d)</string>
     <string name="plan_mode_vault_desc">Dedicated Flash REST routing for Plan Mode ONLY (0B audio, synced memory with Execute Mode). Auto-falls back across live Flash models if any model returns 404.</string>
-    <string name="plan_mode_base_url_title">Plan Mode: My Base URL (Pure TEXT)</string>
+    <string name="plan_mode_base_url_title">Plan Mode: My Base URL (Only Provider)</string>
     <string name="plan_mode_base_url_desc">Calls your OpenAI-compatible Base URL (preloaded with SuperAvon URL, keyless or Bearer key). Shared memory stays synced with Execute Mode.</string>
     <string name="preload_url_action">Preload URL</string>
     <string name="fetch_models_action">Fetch Live Models</string>

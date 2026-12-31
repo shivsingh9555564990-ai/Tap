@@ -55,8 +55,8 @@ class JarvisLoudAudioEngine(
         const val ADAPTIVE_BARGE_IN_FLOOR_RMS = 1200.0
         const val ADAPTIVE_ECHO_MARGIN = 2.05
         const val ADAPTIVE_LOUDSPEAKER_MAX_RMS = 5600.0
-        const val PLAYBACK_REVERB_TAIL_MS = 260L
-        internal const val LOUDSPEAKER_TAIL_GUARD_MS = 380L
+        const val PLAYBACK_REVERB_TAIL_MS = 380L
+        internal const val LOUDSPEAKER_TAIL_GUARD_MS = 850L
         private const val BAND_GATE_MISS_TOLERANCE = 4 // 4 * 150ms = 600ms transient blip guard
         private const val PREBUFFER_BYTES = 1_920
         private const val PREBUFFER_MAX_WAIT_MS = 35L
@@ -736,11 +736,6 @@ class JarvisLoudAudioEngine(
                         gateOpenFramesLeft = 0
                     }
                     consecutiveVoiceFrames = 0
-                    // Keep the 200ms pre-roll ring buffer live during playback so the opening syllable
-                    // of a mid-speech interruption ("No, no, explain about Leopard") is NEVER clipped!
-                    System.arraycopy(buf, 0, preRoll[preRollWrite], 0, minOf(read, frameBytes))
-                    preRollWrite = (preRollWrite + 1) % preRollSize
-                    if (preRollCount < preRollSize) preRollCount++
 
                     val spkRms = currentSpeakerRms
                     val isBargeFrame = detectAdaptiveBargeIn(
@@ -751,11 +746,19 @@ class JarvisLoudAudioEngine(
                         externalHeadsetActive = externalHeadsetActive,
                         headsetFloorRms = minOf(bargeInRmsThreshold, 1200.0)
                     )
+                    // Keep sealed-headset preRoll ready, OR buffer preRoll ONLY on actual loud barge frames over open speaker so AI's own voice never leaks into mic preRoll!
+                    if (externalHeadsetActive || isBargeFrame) {
+                        System.arraycopy(buf, 0, preRoll[preRollWrite], 0, minOf(read, frameBytes))
+                        preRollWrite = (preRollWrite + 1) % preRollSize
+                        if (preRollCount < preRollSize) preRollCount++
+                    } else {
+                        preRollCount = 0
+                    }
                     if (evidence.accept(isBargeFrame, LaunchAudioProtection.suppressInterruption())) {
                             LaunchAudioProtection.confirmSpeech()
                             flushSpeakerImmediately()
                             onLocalBargeInDetected()
-                            // Immediately flush the full 200ms pre-roll into Gemini Live so zero words are lost
+                            // Immediately flush ONLY real user-speech pre-roll into Gemini Live
                             val start = preRollStart(preRollWrite, preRollCount, preRollSize)
                             for (i in 0 until preRollCount) {
                                 enqueueSpeechFrame(preRoll[(start + i) % preRollSize], frameBytes)

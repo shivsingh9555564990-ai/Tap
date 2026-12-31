@@ -1049,8 +1049,9 @@ class TapMindAgentService : Service() {
         }
 
         pushToTalkJob = serviceScope.launch {
-            // Speak pre-cached BT-only cue BEFORE opening Phone Mic in BOTH Normal & Task Mode
-            voiceController.playToneAndSpeakAndWait(
+            // Play BT-only cue concurrently so continuous phone mic opens at 0ms without blocking;
+            // self-echo acoustic gate ensures the cue never leaks into the user's transcript.
+            voiceController.playToneAndSpeakNonBlocking(
                 tone = BandCueTone.MIC_START_CHIME,
                 devanagariText = "हाँ, मैं सुन रहा हूँ, बोलिए।",
                 flushQueue = true
@@ -1256,7 +1257,40 @@ class TapMindAgentService : Service() {
         }
     }
 
+    private fun isDeepXTaskMicOwningSession(): Boolean {
+        return AgentRuntimeState.state.value.activeAppMode == TapMindAppMode.TASK_MODE &&
+            ai.skydive.agent.service.McpState.isInLiveCall.value
+    }
+
+    private fun pauseLegacyMicLoopsForDeepXTaskMode() {
+        taskLiveVoiceLoopJob?.cancel()
+        taskLiveVoiceLoopJob = null
+        alwaysOnLiveJob?.cancel()
+        alwaysOnLiveJob = null
+        pushToTalkJob?.cancel()
+        pushToTalkJob = null
+        voiceController.stopHeyMindWakeWordListening()
+        serviceScope.launch {
+            voiceController.stopHeyMindWakeWordAndReleaseMic(
+                hardwareSettleDelayMs = 120L,
+                temporaryPauseOnly = true
+            )
+        }
+        AgentRuntimeState.update {
+            it.copy(
+                isTaskLiveVoiceLoopActive = false,
+                isListeningVoice = false,
+                isWakeWordListening = false
+            )
+        }
+    }
+
     private fun syncActivationModeEngine() {
+        if (isDeepXTaskMicOwningSession()) {
+            stopAlwaysOnLiveLoop()
+            voiceController.stopHeyMindWakeWordListening()
+            return
+        }
         val state = AgentRuntimeState.state.value
         when (state.activationMode) {
             BandActivationMode.WAKE_WORD -> {
@@ -1292,6 +1326,7 @@ class TapMindAgentService : Service() {
     }
 
     private fun startHeyMindHotwordEngine() {
+        if (isDeepXTaskMicOwningSession()) return
         if (!PermissionUtils.isMicrophonePermissionGranted(applicationContext)) {
             // Do NOT overwrite user's saved Wake Word toggle when mic permission is simply not granted yet!
             AgentRuntimeState.update { it.copy(isWakeWordListening = false) }
@@ -1688,20 +1723,25 @@ class TapMindAgentService : Service() {
                 disconnectTaskLiveWsSession()
             }
             ACTION_NORMAL_VOICE_TURN -> {
-                promoteToForeground(
-                    title = "TapMind Live AI 🎙️",
-                    body = "सुन रहा हूँ... बोलिए",
-                    badge = "LIVE VOICE 🎙️",
-                    isPaused = false,
-                    isRunning = true,
-                    showHud = false,
-                    includeMicrophone = true
-                )
+                if (!voiceController.isPushToTalkActive && pushToTalkJob?.isActive != true) {
+                    promoteToForeground(
+                        title = "TapMind • 🎙️ Live Mic Ready",
+                        body = "सुन रहा हूँ... दोबारा बटन दबाकर भेजें",
+                        badge = "MIC ON 🎙️",
+                        isPaused = false,
+                        isRunning = true,
+                        showHud = false,
+                        includeMicrophone = true
+                    )
+                }
                 triggerNormalModeVoiceTurn()
             }
             ACTION_SYNC_ACTIVATION_MODE -> {
                 AgentRuntimeState.ensureVaultLoaded(applicationContext)
                 syncActivationModeEngine()
+            }
+            ACTION_PAUSE_MIC_FOR_DEEPX_TASK -> {
+                pauseLegacyMicLoopsForDeepXTaskMode()
             }
             ACTION_START_LECTURE_REC -> {
                 val micName = intent.getStringExtra(EXTRA_MIC_SOURCE)
@@ -1871,16 +1911,8 @@ class TapMindAgentService : Service() {
 
         val canUseMic = startVoiceLoop && PermissionUtils.isMicrophonePermissionGranted(applicationContext)
         val endpointNow = AiProviderConfigStore.resolveEndpoint()
-        val providerTag = when (endpointNow.mode) {
-            com.example.ai.AiProviderMode.GEMINI_API -> "Gemini AI"
-            com.example.ai.AiProviderMode.CUSTOM_BASE_URL -> "SuperAvon"
-            else -> "Groq"
-        }
-        val badgeTag = when (endpointNow.mode) {
-            com.example.ai.AiProviderMode.GEMINI_API -> "GEMINI AI ⚡"
-            com.example.ai.AiProviderMode.CUSTOM_BASE_URL -> "SUPERAVON ⚡"
-            else -> "GROQ ⚡"
-        }
+        val providerTag = "SuperAvon"
+        val badgeTag = "SUPERAVON ⚡"
         val chosenModelShort = com.example.ai.AiProviderConfig.shortModelDisplayName(endpointNow.selectedModel)
         promoteToForeground(
             title = "TapMind Normal AI ⚡",
@@ -1901,17 +1933,6 @@ class TapMindAgentService : Service() {
                 )
             }
             val info = normalLiveWsEngine.connect(forceReconnect = false, forceLiveWebSocket = false)
-            val resolvedNow = AiProviderConfigStore.resolveEndpoint()
-            val finalProviderTag = when (resolvedNow.mode) {
-                com.example.ai.AiProviderMode.GEMINI_API -> "Gemini AI"
-                com.example.ai.AiProviderMode.CUSTOM_BASE_URL -> "SuperAvon"
-                else -> "Groq"
-            }
-            val finalBadgeTag = when (resolvedNow.mode) {
-                com.example.ai.AiProviderMode.GEMINI_API -> "GEMINI AI ⚡"
-                com.example.ai.AiProviderMode.CUSTOM_BASE_URL -> "SUPERAVON ⚡"
-                else -> "GROQ ⚡"
-            }
             val modelShort = com.example.ai.AiProviderConfig.shortModelDisplayName(info.modelName)
             val searchTag = if (info.googleSearchEnabled) " • Live Search" else ""
             AgentRuntimeState.update {
@@ -1920,27 +1941,23 @@ class TapMindAgentService : Service() {
                     isNormalLiveWsConnected = info.connected,
                     normalLiveWsModel = info.modelName,
                     normalLiveWsLatencyMs = info.latencyMs,
-                    activeModel = "$finalProviderTag ⚡ $modelShort$searchTag",
+                    activeModel = "$providerTag ⚡ $modelShort$searchTag",
                     liveStatusLine = if (canUseMic) {
-                        "🎙️ Voice Ready ($finalProviderTag $modelShort) • सीधे बोलिए"
+                        "🎙️ Voice Ready ($providerTag $modelShort) • सीधे बोलिए"
                     } else {
-                        "⚡ Ready ($finalProviderTag $modelShort) • एक बार में पूरा जवाब"
+                        "⚡ Ready ($providerTag $modelShort) • Live Streaming"
                     },
-                    activeActionBadge = finalBadgeTag
+                    activeActionBadge = badgeTag
                 )
             }
-            val defaultMissingGuidance = if (resolvedNow.mode == com.example.ai.AiProviderMode.GEMINI_API) {
-                com.example.ai.TapMindDirectAiFallback.missingGeminiNormalSetupGuidanceHindi()
-            } else {
-                com.example.ai.TapMindDirectAiFallback.missingSetupGuidanceHindi()
-            }
+            val defaultMissingGuidance = com.example.ai.TapMindDirectAiFallback.missingSetupGuidanceHindi()
             chatRepository.addNormalSystemMessage(
                 text = if (info.connected) {
-                    "⚡ Normal AI तैयार ($finalProviderTag • $modelShort)$searchTag। एक बार में पूरा जवाब मिलेगा!"
+                    "⚡ Normal AI तैयार ($providerTag • $modelShort)$searchTag। Live Streaming जवाब मिलेगा!"
                 } else {
                     info.fallbackNote.ifBlank { defaultMissingGuidance }
                 },
-                badge = if (info.connected) finalBadgeTag else "KEY NEEDED 🔑"
+                badge = if (info.connected) badgeTag else "URL NEEDED 🌐"
             )
             if (info.connected && canUseMic) {
                 startNormalLiveVoiceLoop()
@@ -2103,6 +2120,7 @@ class TapMindAgentService : Service() {
     }
 
     private fun startTaskLiveVoiceLoop() {
+        if (isDeepXTaskMicOwningSession()) return
         if (taskLiveVoiceLoopJob?.isActive == true) return
         if (!PermissionUtils.isMicrophonePermissionGranted(applicationContext)) return
         AgentRuntimeState.update { it.copy(isTaskLiveVoiceLoopActive = true) }
@@ -2396,6 +2414,26 @@ class TapMindAgentService : Service() {
             }
             try {
                 val translatorDir = AgentRuntimeState.state.value.translatorMode
+                val hasAuthorizedBandOut = bandManager.findAuthorizedBluetoothOutputDevice() != null
+                val canStreamVoiceOut = (fromVoice || hasAuthorizedBandOut) && translatorDir == TranslatorDirection.OFF
+                var streamedSpokenOffset = 0
+                var streamedAnySentence = false
+
+                fun findSentenceBoundaryEnd(text: String, fromIndex: Int): Int {
+                    for (i in fromIndex until text.length) {
+                        val ch = text[i]
+                        if (ch == '\n' || ch == '।' || ch == '?' || ch == '!' ||
+                            (ch == '.' && (i + 1 >= text.length || text[i + 1].isWhitespace()))
+                        ) {
+                            val candidateLen = (i + 1) - fromIndex
+                            if (candidateLen >= 28 || ch == '\n') {
+                                return i + 1
+                            }
+                        }
+                    }
+                    return -1
+                }
+
                 val result = normalLiveWsEngine.sendTurnAndAwaitReply(
                     userMessage = userText,
                     translatorDirection = translatorDir,
@@ -2407,6 +2445,23 @@ class TapMindAgentService : Service() {
                                 normalLiveWsModel = normalLiveWsEngine.connectedModel
                             )
                         }
+                        if (canStreamVoiceOut && !partial.startsWith("🌐 Google Search")) {
+                            while (true) {
+                                val boundary = findSentenceBoundaryEnd(partial, streamedSpokenOffset)
+                                if (boundary <= streamedSpokenOffset) break
+                                val chunk = partial.substring(streamedSpokenOffset, boundary).trim()
+                                streamedSpokenOffset = boundary
+                                if (chunk.length >= 4 && !chunk.contains("[[") && !chunk.contains("<tool_call")) {
+                                    streamedAnySentence = true
+                                    val chunkLang = if (chunk.any { it in '\u0900'..'\u097F' }) "hi-IN" else "en-IN"
+                                    voiceController.speakSmartBandTextNonBlocking(
+                                        text = chunk,
+                                        languageTag = chunkLang,
+                                        flushQueue = false
+                                    )
+                                }
+                            }
+                        }
                     }
                 )
                 val memoryTag = if (result.savedMemories.isNotEmpty()) {
@@ -2417,7 +2472,7 @@ class TapMindAgentService : Service() {
                     badge = when {
                         translatorDir != TranslatorDirection.OFF -> "TRANSLATOR 🌐"
                         result.usedLiveSearch -> "LIVE SEARCH 🌐"
-                        else -> "LIVE AI ⚡"
+                        else -> "SUPERAVON ⚡"
                     }
                 )
                 AgentRuntimeState.update {
@@ -2429,19 +2484,32 @@ class TapMindAgentService : Service() {
                         normalLivePartialTranscript = "",
                         activeModel = result.modelUsed,
                         liveStatusLine = result.displayText.take(120),
-                        activeActionBadge = "3.5 FLASH ⚡"
+                        activeActionBadge = "SUPERAVON ⚡"
                     )
                 }
                 updateLiveNotificationAndHud(
                     title = "TapMind AI ⚡",
                     body = result.displayText.take(140),
-                    badge = "3.5 FLASH ⚡",
+                    badge = "SUPERAVON ⚡",
                     isPaused = false,
                     isRunning = AgentRuntimeState.state.value.isNormalLiveVoiceLoopActive,
                     showHud = showHudOverlay
                 )
-                val hasAuthorizedBandOut = bandManager.findAuthorizedBluetoothOutputDevice() != null
-                if (fromVoice && AgentRuntimeState.state.value.isNormalLiveVoiceLoopActive) {
+                if (streamedAnySentence) {
+                    val remainingTail = result.spokenText
+                        .drop(streamedSpokenOffset.coerceAtMost(result.spokenText.length))
+                        .trim()
+                    if (remainingTail.isNotBlank()) {
+                        voiceController.speakSmartBandTextNonBlocking(
+                            text = remainingTail,
+                            languageTag = result.spokenLanguageTag,
+                            flushQueue = false
+                        )
+                    }
+                    if (fromVoice && AgentRuntimeState.state.value.isNormalLiveVoiceLoopActive) {
+                        voiceController.awaitSpeakingComplete()
+                    }
+                } else if (fromVoice && AgentRuntimeState.state.value.isNormalLiveVoiceLoopActive) {
                     voiceController.speakDevanagariAndWait(
                         devanagariText = result.spokenText,
                         flushQueue = true,
@@ -2855,8 +2923,8 @@ class TapMindAgentService : Service() {
         return queuePosition
     }
 
-    private fun triggerNormalModeVoiceTurn(showHudWhenUnlocked: Boolean = false) {
-        val bandState = bandManager.refreshState()
+    private fun triggerNormalModeVoiceTurn(@Suppress("UNUSED_PARAMETER") showHudWhenUnlocked: Boolean = false) {
+        bandManager.refreshState()
         if (!isNormalModeUnlocked()) {
             serviceScope.launch {
                 chatRepository.addNormalSystemMessage(
@@ -2866,54 +2934,13 @@ class TapMindAgentService : Service() {
             }
             return
         }
-        normalAiJob?.cancel()
-        normalAiJob = serviceScope.launch {
-            val langTag = if (AgentRuntimeState.state.value.translatorMode == TranslatorDirection.EN_TO_HI) "en-IN" else "hi-IN"
-            val listenPrompt = "हाँ, मैं सुन रहा हूँ, बोलिए।"
-            AgentRuntimeState.update {
-                it.copy(
-                    liveStatusLine = "🎙️ $listenPrompt",
-                    activeActionBadge = "LISTENING 🎙️"
-                )
-            }
-            if (showHudWhenUnlocked) {
-                updateLiveNotificationAndHud(
-                    title = "TapMind • 🎙️ सुन रहा हूँ",
-                    body = listenPrompt,
-                    badge = "LISTENING 🎙️",
-                    isPaused = false,
-                    isRunning = true,
-                    isListeningMic = true,
-                    showHud = true
-                )
-            }
-            // Wait until BT chime + prompt FINISH completely before opening phone mic (prevents self-capture!)
-            voiceController.playToneAndSpeakAndWait(
-                tone = BandCueTone.MIC_START_CHIME,
-                devanagariText = listenPrompt,
-                flushQueue = true
-            )
-            val spoken = voiceController.listenForUserVoiceReply(
-                timeoutMs = 10_500L,
-                languageTag = langTag,
-                updateAgentStatusToAsking = false
-            )
-            if (!spoken.isNullOrBlank()) {
-                chatRepository.addNormalUserMessage("🎙️ $spoken")
-                handleNormalModeMessage(spoken, fromVoice = true, showHudOverlay = showHudWhenUnlocked)
-            } else {
-                AgentRuntimeState.update {
-                    it.copy(
-                        liveStatusLine = "आवाज़ सुनाई नहीं दी — Live Voice शुरू करें या दोबारा बोलें",
-                        activeActionBadge = "LIVE READY ⚡"
-                    )
-                }
-                restoreWakeWordStandbyIfEnabled(delayMs = 600L)
-            }
-        }
+        // Unify UI Normal Mic button with the exact same 0ms 2-click continuous streaming toggle
+        // as the Bluetooth speaker button (1st press opens continuously, 2nd press stops & sends immediately).
+        handleBandSingleTap()
     }
 
     private fun startAlwaysOnLiveLoop() {
+        if (isDeepXTaskMicOwningSession()) return
         if (alwaysOnLiveJob?.isActive == true) return
         if (!PermissionUtils.isMicrophonePermissionGranted(applicationContext)) return
         promoteToForeground(
@@ -3494,8 +3521,17 @@ class TapMindAgentService : Service() {
         announceAloud: Boolean = true,
         updateFloatingReply: Boolean = false
     ) {
+        (applicationContext as? ai.skydive.agent.SkydiveApplication)
+            ?.getSharedVoiceOrNull()
+            ?.second
+            ?.let { engine ->
+                if (ai.skydive.agent.service.McpState.isInLiveCall.value || engine.isContinuousSessionActive()) {
+                    engine.endLiveCall(speakGoodbye = false)
+                }
+            }
         AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.NORMAL_MODE)
         AgentRuntimeState.requestUiNavigation(AppNavigationTarget.NORMAL_AI)
+        syncActivationModeEngine()
         val confirmHindi = "नॉर्मल मोड में स्विच हो गया है।"
         AgentRuntimeState.update {
             it.copy(
@@ -3740,22 +3776,9 @@ class TapMindAgentService : Service() {
             AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.TASK_MODE)
             AgentRuntimeState.setTaskSubMode(applicationContext, TaskSubMode.PLAN_MODE)
             val currentCfg = AiProviderConfigStore.current()
-            val useCustomBaseUrl = currentCfg.planModeProviderType == com.example.ai.PlanModeProviderType.CUSTOM_BASE_URL
-            val planEndpoint = if (useCustomBaseUrl) {
-                AiProviderConfigStore.resolvePlanCustomBaseUrlEndpoint(currentCfg)
-            } else {
-                AiProviderConfigStore.resolvePlanGeminiEndpoint()
-            }
-            val planCachedModels = if (useCustomBaseUrl) {
-                currentCfg.planCustomBaseUrlProfile.cachedFetchedModels
-            } else {
-                currentCfg.geminiPlanProfile.cachedFetchedModels
-            }
-            val modelDisplay = if (useCustomBaseUrl) {
-                planEndpoint.selectedModel.ifBlank { "My Base URL" }
-            } else {
-                planEndpoint.selectedModel.ifBlank { "Auto Flash" }
-            }
+            val planEndpoint = AiProviderConfigStore.resolvePlanCustomBaseUrlEndpoint(currentCfg)
+            val planCachedModels = currentCfg.planCustomBaseUrlProfile.cachedFetchedModels
+            val modelDisplay = planEndpoint.selectedModel.ifBlank { "My Base URL" }
             AgentRuntimeState.update {
                 it.copy(
                     liveStatusLine = "🧠 Plan Mode ($modelDisplay • Pure TEXT): सोच रहा है...",
@@ -3805,61 +3828,33 @@ class TapMindAgentService : Service() {
                     }
                 }
 
-                var turn = if (useCustomBaseUrl) {
-                    com.example.ai.GeminiTaskLiveWebSocketEngine.executePlanCustomBaseUrlTurnViaRest(
-                        baseUrl = planEndpoint.baseUrl,
-                        apiKeys = planEndpoint.apiKeys,
-                        selectedKeyIndex = planEndpoint.selectedKeyIndex,
-                        preferredModel = planEndpoint.selectedModel,
-                        cachedModels = planCachedModels,
-                        userMessage = clean,
-                        planPrompt = planPrompt,
-                        onActiveKeyRotated = { rotatedIdx ->
-                            AiProviderConfigStore.updatePlanCustomModelsCacheSafely(
-                                context = applicationContext,
-                                fetchedModels = planCachedModels,
-                                baseUrl = planEndpoint.baseUrl,
-                                activeKeyIndex = rotatedIdx
-                            )
-                        },
-                        onModelAutoSelected = { chosen, liveList ->
-                            AiProviderConfigStore.updatePlanCustomModelsCacheSafely(
-                                context = applicationContext,
-                                fetchedModels = liveList,
-                                baseUrl = planEndpoint.baseUrl,
-                                preferredSelectedModelIfBlank = chosen
-                            )
-                        },
-                        onSkillStatus = planSkillStatus,
-                        skillExecutor = planSkillExecutor
-                    )
-                } else {
-                    com.example.ai.GeminiTaskLiveWebSocketEngine.executePlanFlashTurnViaRest(
-                        apiKeys = planEndpoint.apiKeys,
-                        selectedKeyIndex = planEndpoint.selectedKeyIndex,
-                        preferredModel = planEndpoint.selectedModel,
-                        cachedModels = planCachedModels,
-                        userMessage = clean,
-                        planPrompt = planPrompt,
-                        onActiveKeyRotated = { rotatedIdx ->
-                            AiProviderConfigStore.updateProfileCacheAndSave(
-                                context = applicationContext,
-                                targetMode = com.example.ai.AiProviderMode.GEMINI_PLAN_MODE,
-                                selectedKeyIndex = rotatedIdx
-                            )
-                        },
-                        onModelAutoSelected = { chosen, rankedList ->
-                            AiProviderConfigStore.updateFetchedModelsCacheSafely(
-                                context = applicationContext,
-                                targetMode = com.example.ai.AiProviderMode.GEMINI_PLAN_MODE,
-                                fetchedModels = rankedList,
-                                preferredSelectedModelIfBlank = chosen
-                            )
-                        },
-                        onSkillStatus = planSkillStatus,
-                        skillExecutor = planSkillExecutor
-                    )
-                }
+                var turn = com.example.ai.GeminiTaskLiveWebSocketEngine.executePlanCustomBaseUrlTurnViaRest(
+                    baseUrl = planEndpoint.baseUrl,
+                    apiKeys = planEndpoint.apiKeys,
+                    selectedKeyIndex = planEndpoint.selectedKeyIndex,
+                    preferredModel = planEndpoint.selectedModel,
+                    cachedModels = planCachedModels,
+                    userMessage = clean,
+                    planPrompt = planPrompt,
+                    onActiveKeyRotated = { rotatedIdx ->
+                        AiProviderConfigStore.updatePlanCustomModelsCacheSafely(
+                            context = applicationContext,
+                            fetchedModels = planCachedModels,
+                            baseUrl = planEndpoint.baseUrl,
+                            activeKeyIndex = rotatedIdx
+                        )
+                    },
+                    onModelAutoSelected = { chosen, liveList ->
+                        AiProviderConfigStore.updatePlanCustomModelsCacheSafely(
+                            context = applicationContext,
+                            fetchedModels = liveList,
+                            baseUrl = planEndpoint.baseUrl,
+                            preferredSelectedModelIfBlank = chosen
+                        )
+                    },
+                    onSkillStatus = planSkillStatus,
+                    skillExecutor = planSkillExecutor
+                )
 
                 // Hard-lock anti-refusal guard: if Planner still emitted a refusal phrase instead of calling save_task_plan, retry once firmly!
                 val lowerReplyCheck = turn.chatReplyHindi.lowercase()
@@ -3877,30 +3872,17 @@ class TapMindAgentService : Service() {
                 if (looksLikePlanRefusal) {
                     val retryPrompt = "$planPrompt\n\n[HARD_LOCK_CORRECTION]: Do NOT refuse or say you cannot do this task in Plan Mode! Your ONLY job is to plan this request immediately via `save_task_plan(planOperation='replace', overviewHindi, tasks, replyHindi, readyToExecuteNow=false)` and ask 1 short add/edit/execute question."
                     turn = runCatching {
-                        if (useCustomBaseUrl) {
-                            com.example.ai.GeminiTaskLiveWebSocketEngine.executePlanCustomBaseUrlTurnViaRest(
-                                baseUrl = planEndpoint.baseUrl,
-                                apiKeys = planEndpoint.apiKeys,
-                                selectedKeyIndex = planEndpoint.selectedKeyIndex,
-                                preferredModel = planEndpoint.selectedModel,
-                                cachedModels = planCachedModels,
-                                userMessage = clean,
-                                planPrompt = retryPrompt,
-                                onSkillStatus = planSkillStatus,
-                                skillExecutor = planSkillExecutor
-                            )
-                        } else {
-                            com.example.ai.GeminiTaskLiveWebSocketEngine.executePlanFlashTurnViaRest(
-                                apiKeys = planEndpoint.apiKeys,
-                                selectedKeyIndex = planEndpoint.selectedKeyIndex,
-                                preferredModel = planEndpoint.selectedModel,
-                                cachedModels = planCachedModels,
-                                userMessage = clean,
-                                planPrompt = retryPrompt,
-                                onSkillStatus = planSkillStatus,
-                                skillExecutor = planSkillExecutor
-                            )
-                        }
+                        com.example.ai.GeminiTaskLiveWebSocketEngine.executePlanCustomBaseUrlTurnViaRest(
+                            baseUrl = planEndpoint.baseUrl,
+                            apiKeys = planEndpoint.apiKeys,
+                            selectedKeyIndex = planEndpoint.selectedKeyIndex,
+                            preferredModel = planEndpoint.selectedModel,
+                            cachedModels = planCachedModels,
+                            userMessage = clean,
+                            planPrompt = retryPrompt,
+                            onSkillStatus = planSkillStatus,
+                            skillExecutor = planSkillExecutor
+                        )
                     }.getOrDefault(turn)
                 }
 
@@ -10350,6 +10332,7 @@ class TapMindAgentService : Service() {
         const val ACTION_DISCONNECT_TASK_LIVE_WS = "com.example.tapmind.ACTION_DISCONNECT_TASK_LIVE_WS"
         const val ACTION_NORMAL_VOICE_TURN = "com.example.tapmind.ACTION_NORMAL_VOICE_TURN"
         const val ACTION_SYNC_ACTIVATION_MODE = "com.example.tapmind.ACTION_SYNC_ACTIVATION_MODE"
+        const val ACTION_PAUSE_MIC_FOR_DEEPX_TASK = "com.example.tapmind.ACTION_PAUSE_MIC_FOR_DEEPX_TASK"
         const val ACTION_START_LECTURE_REC = "com.example.tapmind.ACTION_START_LECTURE_REC"
         const val ACTION_STOP_LECTURE_REC = "com.example.tapmind.ACTION_STOP_LECTURE_REC"
         const val ACTION_SPEAK_BAND_ONLY = "com.example.tapmind.ACTION_SPEAK_BAND_ONLY"
@@ -10562,6 +10545,20 @@ class TapMindAgentService : Service() {
 
         fun syncActivationMode(context: Context) {
             sendControlAction(context, ACTION_SYNC_ACTIVATION_MODE)
+        }
+
+        fun pauseLegacyMicForDeepXTaskMode(context: Context) {
+            val live = activeInstance
+            if (live != null) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    live.pauseLegacyMicLoopsForDeepXTaskMode()
+                }
+                return
+            }
+            val intent = Intent(context, TapMindAgentService::class.java).apply {
+                action = ACTION_PAUSE_MIC_FOR_DEEPX_TASK
+            }
+            runCatching { context.startService(intent) }
         }
 
         fun notifyProviderConfigUpdated(context: Context) {

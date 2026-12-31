@@ -143,7 +143,7 @@ data class ProviderProfileConfig(
 }
 
 data class AiProviderConfig(
-    val mode: AiProviderMode = AiProviderMode.GROQ_API,
+    val mode: AiProviderMode = AiProviderMode.CUSTOM_BASE_URL,
     val groqProfile: ProviderProfileConfig = ProviderProfileConfig(baseUrl = GROQ_BASE_URL),
     val geminiNormalProfile: ProviderProfileConfig = ProviderProfileConfig(baseUrl = GEMINI_REST_BASE_URL),
     val customBaseUrlProfile: ProviderProfileConfig = ProviderProfileConfig(baseUrl = CUSTOM_BASE_URL),
@@ -154,16 +154,16 @@ data class AiProviderConfig(
     val geminiPlanProfile: ProviderProfileConfig = ProviderProfileConfig(
         baseUrl = GEMINI_REST_BASE_URL
     ),
-    val planModeProviderType: PlanModeProviderType = PlanModeProviderType.GEMINI_FLASH,
+    val planModeProviderType: PlanModeProviderType = PlanModeProviderType.CUSTOM_BASE_URL,
     val planCustomBaseUrlProfile: ProviderProfileConfig = ProviderProfileConfig(
         baseUrl = CUSTOM_BASE_URL
     )
 ) {
     val universalApiKey: String
-        get() = activeProfile().primaryApiKey()
+        get() = customBaseUrlProfile.primaryApiKey()
 
     val selectedModel: String
-        get() = activeProfile().selectedModel.trim()
+        get() = customBaseUrlProfile.selectedModel.trim()
 
     val taskGeminiApiKey: String
         get() = geminiTaskProfile.primaryApiKey()
@@ -171,50 +171,32 @@ data class AiProviderConfig(
     val planGeminiApiKey: String
         get() = geminiPlanProfile.primaryApiKey()
 
-    fun activeProfile(): ProviderProfileConfig = when (mode) {
-        AiProviderMode.GEMINI_API -> geminiNormalProfile
-        AiProviderMode.CUSTOM_BASE_URL -> customBaseUrlProfile
-        AiProviderMode.GROQ_API,
-        AiProviderMode.GEMINI_TASK_LIVE,
-        AiProviderMode.GEMINI_PLAN_MODE -> groqProfile
-    }
+    fun activeProfile(): ProviderProfileConfig = customBaseUrlProfile
 
     fun profileFor(targetMode: AiProviderMode): ProviderProfileConfig = when (targetMode) {
         AiProviderMode.GEMINI_TASK_LIVE -> geminiTaskProfile
-        AiProviderMode.GEMINI_PLAN_MODE -> geminiPlanProfile
-        AiProviderMode.GEMINI_API -> geminiNormalProfile
-        AiProviderMode.CUSTOM_BASE_URL -> customBaseUrlProfile
-        AiProviderMode.GROQ_API -> groqProfile
+        AiProviderMode.GEMINI_PLAN_MODE -> planCustomBaseUrlProfile
+        AiProviderMode.GEMINI_API,
+        AiProviderMode.CUSTOM_BASE_URL,
+        AiProviderMode.GROQ_API -> customBaseUrlProfile
     }
 
     fun withProfile(targetMode: AiProviderMode, profile: ProviderProfileConfig): AiProviderConfig = when (targetMode) {
         AiProviderMode.GEMINI_TASK_LIVE -> copy(geminiTaskProfile = profile)
-        AiProviderMode.GEMINI_PLAN_MODE -> copy(geminiPlanProfile = profile)
-        AiProviderMode.GEMINI_API -> copy(mode = AiProviderMode.GEMINI_API, geminiNormalProfile = profile)
-        AiProviderMode.CUSTOM_BASE_URL -> copy(mode = AiProviderMode.CUSTOM_BASE_URL, customBaseUrlProfile = profile)
-        AiProviderMode.GROQ_API -> copy(mode = AiProviderMode.GROQ_API, groqProfile = profile)
+        AiProviderMode.GEMINI_PLAN_MODE -> copy(planCustomBaseUrlProfile = profile)
+        AiProviderMode.GEMINI_API,
+        AiProviderMode.CUSTOM_BASE_URL,
+        AiProviderMode.GROQ_API -> copy(mode = AiProviderMode.CUSTOM_BASE_URL, customBaseUrlProfile = profile)
     }
 
-    fun shortBadgeLabel(): String = when (mode) {
-        AiProviderMode.GEMINI_API -> "Gemini ⚡ ${shortModelDisplayName(selectedModel)}"
-        AiProviderMode.CUSTOM_BASE_URL -> "SuperAvon ⚡ ${shortModelDisplayName(selectedModel)}"
-        AiProviderMode.GROQ_API,
-        AiProviderMode.GEMINI_TASK_LIVE,
-        AiProviderMode.GEMINI_PLAN_MODE -> "Groq ⚡ ${shortModelDisplayName(selectedModel)}"
-    }
+    fun shortBadgeLabel(): String = "Base URL ⚡ ${shortModelDisplayName(selectedModel)}"
 
     fun taskBadgeLabel(): String = "Gemini 4 Live ⚡"
 
     fun planBadgeLabel(): String {
-        return if (planModeProviderType == PlanModeProviderType.CUSTOM_BASE_URL) {
-            val chosen = planCustomBaseUrlProfile.selectedModel.trim()
-                .ifBlank { planCustomBaseUrlProfile.cachedFetchedModels.firstOrNull().orEmpty().trim() }
-            if (chosen.isNotBlank()) "URL ⚡ ${shortModelDisplayName(chosen)}" else "Base URL ⚡"
-        } else {
-            val chosen = geminiPlanProfile.selectedModel.trim()
-                .ifBlank { geminiPlanProfile.cachedFetchedModels.firstOrNull().orEmpty().trim() }
-            if (chosen.isNotBlank()) shortModelDisplayName(chosen) else "Auto Flash"
-        }
+        val chosen = planCustomBaseUrlProfile.selectedModel.trim()
+            .ifBlank { planCustomBaseUrlProfile.cachedFetchedModels.firstOrNull().orEmpty().trim() }
+        return if (chosen.isNotBlank()) "URL ⚡ ${shortModelDisplayName(chosen)}" else "Base URL ⚡"
     }
 
     companion object {
@@ -271,10 +253,10 @@ data class AiProviderConfig(
 }
 
 data class ResolvedProviderEndpoint(
-    val mode: AiProviderMode = AiProviderMode.GROQ_API,
-    val useGroqApi: Boolean = true,
-    val providerLabel: String = "Groq API ⚡",
-    val baseUrl: String = AiProviderConfig.GROQ_BASE_URL,
+    val mode: AiProviderMode = AiProviderMode.CUSTOM_BASE_URL,
+    val useGroqApi: Boolean = false,
+    val providerLabel: String = "Base URL ⚡",
+    val baseUrl: String = AiProviderConfig.CUSTOM_BASE_URL,
     val apiKey: String,
     val apiKeys: List<String> = emptyList(),
     val selectedKeyIndex: Int = 0,
@@ -323,7 +305,7 @@ object AiProviderConfigStore {
         val buildGroq = configuredBuildGroqApiKey()
         val buildGemini = configuredBuildGeminiApiKey()
         return AiProviderConfig(
-            mode = AiProviderMode.GROQ_API,
+            mode = AiProviderMode.CUSTOM_BASE_URL,
             groqProfile = ProviderProfileConfig(
                 apiKeys = listOfNotNull(buildGroq.takeIf { it.isNotBlank() }),
                 selectedKeyIndex = 0,
@@ -358,7 +340,7 @@ object AiProviderConfigStore {
                 cachedFetchedModels = emptyList(),
                 baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL
             ),
-            planModeProviderType = PlanModeProviderType.GEMINI_FLASH,
+            planModeProviderType = PlanModeProviderType.CUSTOM_BASE_URL,
             planCustomBaseUrlProfile = ProviderProfileConfig(
                 apiKeys = emptyList(),
                 selectedKeyIndex = 0,
@@ -406,7 +388,7 @@ object AiProviderConfigStore {
                 }.distinct()
 
                 AiProviderConfig(
-                    mode = AiProviderMode.GROQ_API,
+                    mode = AiProviderMode.CUSTOM_BASE_URL,
                     groqProfile = ProviderProfileConfig(
                         apiKeys = initialGroqKeys,
                         selectedKeyIndex = 0,
@@ -440,27 +422,8 @@ object AiProviderConfigStore {
                         selectedModel = "",
                         cachedFetchedModels = emptyList(),
                         baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL
-                    )
-                )
-            }
-
-            val lastSeededGroq = prefs.getString(KEY_LAST_SEEDED_BUILD_GROQ, "").orEmpty()
-            if (buildGroqKey.isNotBlank() &&
-                (loadedConfig.groqProfile.apiKeys.isEmpty() || buildGroqKey != lastSeededGroq || parsed == null)
-            ) {
-                val isKeyUpgrade = lastSeededGroq.isNotBlank() && buildGroqKey != lastSeededGroq
-                val updatedGroqKeys = (
-                    listOf(buildGroqKey) +
-                        loadedConfig.groqProfile.apiKeys.filter {
-                            it != buildGroqKey && (!isKeyUpgrade || it != lastSeededGroq)
-                        }
-                ).distinct()
-                loadedConfig = loadedConfig.copy(
-                    mode = if (parsed == null) AiProviderMode.GROQ_API else loadedConfig.mode,
-                    groqProfile = loadedConfig.groqProfile.copy(
-                        apiKeys = updatedGroqKeys,
-                        selectedKeyIndex = 0
-                    )
+                    ),
+                    planModeProviderType = PlanModeProviderType.CUSTOM_BASE_URL
                 )
             }
 
@@ -588,11 +551,17 @@ object AiProviderConfigStore {
                 selectedKeyIndex = activeKeyIndex ?: existingProfile.selectedKeyIndex
             )
             val nextCfg = when (targetMode) {
-                AiProviderMode.GEMINI_API -> currentCfg.copy(geminiNormalProfile = updatedProfile)
-                AiProviderMode.GEMINI_PLAN_MODE -> currentCfg.copy(geminiPlanProfile = updatedProfile)
-                AiProviderMode.CUSTOM_BASE_URL -> currentCfg.copy(customBaseUrlProfile = updatedProfile)
-                AiProviderMode.GROQ_API -> currentCfg.copy(groqProfile = updatedProfile)
                 AiProviderMode.GEMINI_TASK_LIVE -> currentCfg.copy(geminiTaskProfile = updatedProfile)
+                AiProviderMode.GEMINI_PLAN_MODE -> currentCfg.copy(
+                    planModeProviderType = PlanModeProviderType.CUSTOM_BASE_URL,
+                    planCustomBaseUrlProfile = updatedProfile
+                )
+                AiProviderMode.GEMINI_API,
+                AiProviderMode.CUSTOM_BASE_URL,
+                AiProviderMode.GROQ_API -> currentCfg.copy(
+                    mode = AiProviderMode.CUSTOM_BASE_URL,
+                    customBaseUrlProfile = updatedProfile
+                )
             }
             updateAndSave(context, nextCfg, synchronousCommit = true)
         }
@@ -605,9 +574,9 @@ object AiProviderConfigStore {
         targetMode: AiProviderMode? = null
     ) {
         val currentCfg = _config.value
-        val activeTarget = when (val m = targetMode ?: currentCfg.mode) {
-            AiProviderMode.GEMINI_TASK_LIVE -> AiProviderMode.GROQ_API
-            else -> m
+        val activeTarget = when (targetMode ?: AiProviderMode.CUSTOM_BASE_URL) {
+            AiProviderMode.GEMINI_PLAN_MODE -> AiProviderMode.GEMINI_PLAN_MODE
+            else -> AiProviderMode.CUSTOM_BASE_URL
         }
         val existingProfile = currentCfg.profileFor(activeTarget)
         val mergedModels = fetchedModels ?: existingProfile.cachedFetchedModels
@@ -615,10 +584,9 @@ object AiProviderConfigStore {
             ?: existingProfile.selectedModel.trim().takeIf { it.isNotBlank() }
             ?: ""
         val nextModel = when {
-            activeTarget == AiProviderMode.CUSTOM_BASE_URL && candidateModel.isNotBlank() -> candidateModel
-            candidateModel.isNotBlank() && (mergedModels.isEmpty() || mergedModels.contains(candidateModel)) -> candidateModel
+            candidateModel.isNotBlank() -> candidateModel
             mergedModels.isNotEmpty() -> mergedModels.first()
-            else -> candidateModel
+            else -> ""
         }
         val updatedProfile = existingProfile.copy(
             cachedFetchedModels = mergedModels,
@@ -626,11 +594,14 @@ object AiProviderConfigStore {
             selectedKeyIndex = selectedKeyIndex ?: existingProfile.selectedKeyIndex
         )
         val updated = when (activeTarget) {
-            AiProviderMode.GEMINI_API -> currentCfg.copy(geminiNormalProfile = updatedProfile)
-            AiProviderMode.GEMINI_PLAN_MODE -> currentCfg.copy(geminiPlanProfile = updatedProfile)
-            AiProviderMode.CUSTOM_BASE_URL -> currentCfg.copy(customBaseUrlProfile = updatedProfile)
-            AiProviderMode.GROQ_API,
-            AiProviderMode.GEMINI_TASK_LIVE -> currentCfg.copy(groqProfile = updatedProfile)
+            AiProviderMode.GEMINI_PLAN_MODE -> currentCfg.copy(
+                planModeProviderType = PlanModeProviderType.CUSTOM_BASE_URL,
+                planCustomBaseUrlProfile = updatedProfile
+            )
+            else -> currentCfg.copy(
+                mode = AiProviderMode.CUSTOM_BASE_URL,
+                customBaseUrlProfile = updatedProfile
+            )
         }
         val sanitized = sanitizeConfig(updated)
         _config.value = sanitized
@@ -645,7 +616,7 @@ object AiProviderConfigStore {
 
     fun updateProfileCacheAndSave(
         context: Context,
-        targetMode: AiProviderMode = AiProviderMode.GROQ_API,
+        targetMode: AiProviderMode = AiProviderMode.CUSTOM_BASE_URL,
         fetchedModels: List<String>? = null,
         selectedModel: String? = null,
         selectedKeyIndex: Int? = null
@@ -669,10 +640,9 @@ object AiProviderConfigStore {
             ?: existingProfile.selectedModel.trim().takeIf { it.isNotBlank() }
             ?: ""
         val nextModel = when {
-            targetMode == AiProviderMode.CUSTOM_BASE_URL && candidateModel.isNotBlank() -> candidateModel
-            candidateModel.isNotBlank() && (mergedModels.isEmpty() || mergedModels.contains(candidateModel)) -> candidateModel
+            candidateModel.isNotBlank() -> candidateModel
             mergedModels.isNotEmpty() -> mergedModels.first()
-            else -> candidateModel
+            else -> ""
         }
 
         val updatedProfile = existingProfile.copy(
@@ -681,11 +651,15 @@ object AiProviderConfigStore {
             selectedModel = nextModel
         )
         val preservedCfg = when (targetMode) {
-            AiProviderMode.GEMINI_API -> currentCfg.copy(geminiNormalProfile = updatedProfile)
-            AiProviderMode.GEMINI_PLAN_MODE -> currentCfg.copy(geminiPlanProfile = updatedProfile)
-            AiProviderMode.CUSTOM_BASE_URL -> currentCfg.copy(customBaseUrlProfile = updatedProfile)
-            AiProviderMode.GROQ_API -> currentCfg.copy(groqProfile = updatedProfile)
+            AiProviderMode.GEMINI_PLAN_MODE -> currentCfg.copy(
+                planModeProviderType = PlanModeProviderType.CUSTOM_BASE_URL,
+                planCustomBaseUrlProfile = updatedProfile
+            )
             AiProviderMode.GEMINI_TASK_LIVE -> currentCfg.copy(geminiTaskProfile = updatedProfile)
+            else -> currentCfg.copy(
+                mode = AiProviderMode.CUSTOM_BASE_URL,
+                customBaseUrlProfile = updatedProfile
+            )
         }
         updateAndSave(context, preservedCfg)
     }
@@ -820,13 +794,7 @@ object AiProviderConfigStore {
     fun current(): AiProviderConfig = _config.value
 
     internal fun sanitizeConfig(cfg: AiProviderConfig): AiProviderConfig {
-        val safeMode = when (cfg.mode) {
-            AiProviderMode.GEMINI_API -> AiProviderMode.GEMINI_API
-            AiProviderMode.CUSTOM_BASE_URL -> AiProviderMode.CUSTOM_BASE_URL
-            AiProviderMode.GROQ_API,
-            AiProviderMode.GEMINI_TASK_LIVE,
-            AiProviderMode.GEMINI_PLAN_MODE -> AiProviderMode.GROQ_API
-        }
+        val safeMode = AiProviderMode.CUSTOM_BASE_URL
         val cleanCustom = cfg.customBaseUrlProfile
             .sanitizedForPersistence(forGeminiTask = false, allowGeminiModels = true)
             .let { prof ->
@@ -863,7 +831,7 @@ object AiProviderConfigStore {
             customBaseUrlProfile = cleanCustom,
             geminiTaskProfile = cfg.geminiTaskProfile.sanitizedForPersistence(forGeminiTask = true),
             geminiPlanProfile = cleanGeminiPlan,
-            planModeProviderType = cfg.planModeProviderType,
+            planModeProviderType = PlanModeProviderType.CUSTOM_BASE_URL,
             planCustomBaseUrlProfile = cleanPlanCustom
         )
     }
@@ -1039,12 +1007,7 @@ object AiProviderConfigStore {
             val geminiSelIdx = (geminiObj?.get("selectedKeyIndex") as? JsonPrimitive)?.intOrNull ?: 0
             val clampedGeminiIdx = if (geminiKeys.isEmpty()) 0 else geminiSelIdx.coerceIn(0, geminiKeys.lastIndex)
 
-            val savedModeStr = (root["mode"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-            val resolvedMode = when (savedModeStr) {
-                AiProviderMode.GEMINI_API.name -> AiProviderMode.GEMINI_API
-                AiProviderMode.CUSTOM_BASE_URL.name -> AiProviderMode.CUSTOM_BASE_URL
-                else -> AiProviderMode.GROQ_API
-            }
+            val resolvedMode = AiProviderMode.CUSTOM_BASE_URL
 
             val planCustomObj = root["planCustomBaseUrlProfile"] as? JsonObject
             val planCustomBaseUrl = (planCustomObj?.get("baseUrl") as? JsonPrimitive)?.contentOrNull?.trim()
@@ -1067,12 +1030,7 @@ object AiProviderConfigStore {
                 ?: planCustomCachedModels.firstOrNull()
                 ?: ""
 
-            val savedPlanProviderStr = (root["planModeProviderType"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-            val resolvedPlanProviderType = if (savedPlanProviderStr == PlanModeProviderType.CUSTOM_BASE_URL.name) {
-                PlanModeProviderType.CUSTOM_BASE_URL
-            } else {
-                PlanModeProviderType.GEMINI_FLASH
-            }
+            val resolvedPlanProviderType = PlanModeProviderType.CUSTOM_BASE_URL
 
             AiProviderConfig(
                 mode = resolvedMode,
@@ -1130,61 +1088,25 @@ object AiProviderConfigStore {
     fun detectProviderLabel(cfg: AiProviderConfig): String = resolveEndpoint(cfg).providerLabel
 
     /**
-     * Resolves the active endpoint for Normal AI Mode & Floating Orb (Groq API, Gemini REST API, or Custom Base URL).
+     * Resolves the active endpoint for Normal AI Mode & Floating Orb strictly to the User's Custom Base URL.
      */
     fun resolveEndpoint(cfg: AiProviderConfig = _config.value): ResolvedProviderEndpoint {
-        if (cfg.mode == AiProviderMode.GEMINI_API) {
-            val profile = cfg.geminiNormalProfile.sanitizedForPersistence(
-                forGeminiTask = false,
-                allowGeminiModels = true,
-                forGeminiNormal = true
-            )
-            val orderedKeys = profile.orderedKeysForFailover()
-            val primaryKey = orderedKeys.firstOrNull().orEmpty()
-            val chosenModel = profile.selectedModel.trim()
-            return ResolvedProviderEndpoint(
-                mode = AiProviderMode.GEMINI_API,
-                useGroqApi = false,
-                providerLabel = "Gemini ⚡ ${AiProviderConfig.shortModelDisplayName(chosenModel)}",
-                baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL,
-                apiKey = primaryKey,
-                apiKeys = profile.apiKeys,
-                selectedKeyIndex = profile.selectedKeyIndex,
-                selectedModel = chosenModel
-            )
-        }
-        if (cfg.mode == AiProviderMode.CUSTOM_BASE_URL) {
-            val profile = cfg.customBaseUrlProfile.sanitizedForPersistence(
-                forGeminiTask = false,
-                allowGeminiModels = true
-            )
-            val orderedKeys = profile.orderedKeysForFailover()
-            val primaryKey = orderedKeys.firstOrNull().orEmpty()
-            val chosenModel = profile.selectedModel.trim()
-            val baseUrl = normalizeBaseUrl(
-                profile.baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL },
-                fallback = AiProviderConfig.CUSTOM_BASE_URL
-            )
-            return ResolvedProviderEndpoint(
-                mode = AiProviderMode.CUSTOM_BASE_URL,
-                useGroqApi = false,
-                providerLabel = "SuperAvon ⚡ ${AiProviderConfig.shortModelDisplayName(chosenModel)}",
-                baseUrl = baseUrl,
-                apiKey = primaryKey,
-                apiKeys = profile.apiKeys,
-                selectedKeyIndex = profile.selectedKeyIndex,
-                selectedModel = chosenModel
-            )
-        }
-        val profile = cfg.groqProfile.sanitizedForPersistence(forGeminiTask = false)
+        val profile = cfg.customBaseUrlProfile.sanitizedForPersistence(
+            forGeminiTask = false,
+            allowGeminiModels = true
+        )
         val orderedKeys = profile.orderedKeysForFailover()
         val primaryKey = orderedKeys.firstOrNull().orEmpty()
         val chosenModel = profile.selectedModel.trim()
+        val baseUrl = normalizeBaseUrl(
+            profile.baseUrl.ifBlank { AiProviderConfig.CUSTOM_BASE_URL },
+            fallback = AiProviderConfig.CUSTOM_BASE_URL
+        )
         return ResolvedProviderEndpoint(
-            mode = AiProviderMode.GROQ_API,
-            useGroqApi = true,
-            providerLabel = "Groq ⚡ ${AiProviderConfig.shortModelDisplayName(chosenModel)}",
-            baseUrl = AiProviderConfig.GROQ_BASE_URL,
+            mode = AiProviderMode.CUSTOM_BASE_URL,
+            useGroqApi = false,
+            providerLabel = "Base URL ⚡ ${AiProviderConfig.shortModelDisplayName(chosenModel)}",
+            baseUrl = baseUrl,
             apiKey = primaryKey,
             apiKeys = profile.apiKeys,
             selectedKeyIndex = profile.selectedKeyIndex,

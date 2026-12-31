@@ -269,20 +269,7 @@
             </intent-filter>
         </receiver>
 
-        <!-- DeepX Isolated Engine Services & Receivers -->
-        <service
-            android:name="ai.skydive.agent.accessibility.SkydiveAccessibilityService"
-            android:enabled="true"
-            android:exported="true"
-            android:label="@string/skydive_accessibility_service_label"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/skydive_accessibility_config" />
-        </service>
+        <!-- Unified Accessibility: TapMindAccessibilityService now extends SkydiveAccessibilityService (1 permission for both TapMind & DeepX) -->
 
         <service
             android:name="ai.skydive.agent.service.SkydiveNotificationService"

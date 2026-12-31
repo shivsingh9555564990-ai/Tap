@@ -72,6 +72,12 @@ class SkydiveApplication : Application() {
         }
     }
 
+    fun getSharedVoiceOrNull(): Pair<PhoneAgentBackend, VoiceAssistantEngine>? {
+        val existingB = backendInstance
+        val existingE = engineInstance
+        return if (existingB != null && existingE != null) existingB to existingE else null
+    }
+
     fun getOrCreateSharedVoice(): Pair<PhoneAgentBackend, VoiceAssistantEngine> {
         val existingB = backendInstance
         val existingE = engineInstance

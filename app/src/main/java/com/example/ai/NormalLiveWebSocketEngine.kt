@@ -23,13 +23,15 @@ data class NormalLiveConnectInfo(
 )
 
 /**
- * Dedicated Non-Streaming Groq REST Engine for **Normal AI Mode**.
+ * Dedicated Custom Base URL Engine for **Normal AI Mode & Floating Orb**.
  *
- * Strictly optimized for instant real-mobile speed:
- * - Uses STRICTLY the user's dynamically selected Groq model (`AiProviderConfigStore.resolveEndpoint().selectedModel`).
- * - ZERO Gemini, ZERO WebSocket, ZERO streaming, ZERO audio modality downloads, ZERO hidden 2nd rescue call!
- * - Function calling (`web_search_live`, `app_control`, `save_memory`, `phone_utility`) with real in-app execution.
- * - Full complete response delivered in one shot.
+ * - Strictly routes 100% of Normal Mode & Floating Orb requests through the user's
+ *   configured Custom Base URL (`AiProviderConfigStore.resolveEndpoint().baseUrl`)
+ *   and selected model (`selectedModel`).
+ * - Streams replies in real time over SSE (`stream: true`) with seamless fallback to
+ *   non-streaming JSON if an upstream proxy rejects `stream: true`.
+ * - Function calling (`web_search_live`, `app_control`, `save_memory`, `phone_utility`)
+ *   with real in-app execution and embedded `<tool_call>` fallback.
  */
 class NormalLiveWebSocketEngine(
     @Suppress("UNUSED_PARAMETER") private val context: Context,
@@ -118,7 +120,7 @@ class NormalLiveWebSocketEngine(
     private fun buildOpenAiToolsArray(): JSONArray = buildNormalAiToolsJsonArray()
 
     /**
-     * Marks Normal Mode (Groq Non-Streaming REST with user's selected model) ready immediately.
+     * Marks Normal Mode (User Custom Base URL with user's selected model) ready immediately.
      */
     suspend fun connect(
         @Suppress("UNUSED_PARAMETER") forceReconnect: Boolean = false,
@@ -128,27 +130,6 @@ class NormalLiveWebSocketEngine(
             val endpoint = AiProviderConfigStore.resolveEndpoint()
             activeModelName = endpoint.selectedModel
             activeGoogleSearchEnabled = true
-
-            if (endpoint.mode == AiProviderMode.GROQ_API && endpoint.apiKeys.isEmpty()) {
-                isConnectedFlag = false
-                return@withLock NormalLiveConnectInfo(
-                    connected = false,
-                    modelName = activeModelName,
-                    latencyMs = 0L,
-                    googleSearchEnabled = true,
-                    fallbackNote = TapMindDirectAiFallback.missingSetupGuidanceHindi()
-                )
-            }
-            if (endpoint.mode == AiProviderMode.GEMINI_API && endpoint.apiKeys.isEmpty()) {
-                isConnectedFlag = false
-                return@withLock NormalLiveConnectInfo(
-                    connected = false,
-                    modelName = activeModelName,
-                    latencyMs = 0L,
-                    googleSearchEnabled = true,
-                    fallbackNote = TapMindDirectAiFallback.missingGeminiNormalSetupGuidanceHindi()
-                )
-            }
 
             val resolvedLiveModel = runCatching {
                 TapMindDirectAiFallback.resolveActiveNormalEndpointModelOrFetchLive()
@@ -165,17 +146,11 @@ class NormalLiveWebSocketEngine(
         }
     }
 
-    private fun providerDisplayName(mode: AiProviderMode): String = when (mode) {
-        AiProviderMode.GEMINI_API -> "Gemini AI"
-        AiProviderMode.CUSTOM_BASE_URL -> "SuperAvon"
-        AiProviderMode.GROQ_API,
-        AiProviderMode.GEMINI_TASK_LIVE,
-        AiProviderMode.GEMINI_PLAN_MODE -> "Groq"
-    }
+    private fun providerDisplayName(@Suppress("UNUSED_PARAMETER") mode: AiProviderMode): String = "SuperAvon"
 
     /**
-     * Sends a single non-streaming request using the user's selected live model
-     * (Groq API, Gemini REST API, or Custom Base URL) and returns the complete response.
+     * Sends a request strictly to the user's Custom Base URL & selected live model
+     * with real-time SSE streaming and full multi-round tool execution.
      */
     suspend fun sendTurnAndAwaitReply(
         userMessage: String,
@@ -198,13 +173,6 @@ class NormalLiveWebSocketEngine(
         turnMutex.withLock {
             val endpoint = AiProviderConfigStore.resolveEndpoint()
             val activeProviderName = providerDisplayName(endpoint.mode)
-            if (endpoint.mode == AiProviderMode.GROQ_API && endpoint.apiKeys.isEmpty()) {
-                throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
-            }
-            if (endpoint.mode == AiProviderMode.GEMINI_API && endpoint.apiKeys.isEmpty()) {
-                throw IllegalStateException(TapMindDirectAiFallback.missingGeminiNormalSetupGuidanceHindi())
-            }
-
             val orderedKeys: List<String> = if (endpoint.apiKeys.isEmpty()) {
                 listOf("")
             } else {
@@ -215,8 +183,7 @@ class NormalLiveWebSocketEngine(
                 }
             }
 
-            var modelId = TapMindDirectAiFallback.resolveActiveNormalEndpointModelOrFetchLive()
-            var recoveredUnavailableModel = false
+            val modelId = TapMindDirectAiFallback.resolveActiveNormalEndpointModelOrFetchLive()
             activeModelName = modelId
             activeTurnUsedGoogleSearch = false
             activeTurnSearchSucceeded = false
@@ -238,27 +205,12 @@ class NormalLiveWebSocketEngine(
                     recentHistory = recentHistory,
                     isFloatingOverlayTurn = isFloatingOverlayTurn,
                     activeRunningTaskContext = activeRunningTaskContext,
-                    isCustomBaseUrl = endpoint.mode == AiProviderMode.CUSTOM_BASE_URL
+                    isCustomBaseUrl = true
                 )
             }
 
             val toolsArray = if (isTranslator) null else buildOpenAiToolsArray()
             val temperature = if (isTranslator) 0.2 else 0.45
-
-            if (endpoint.mode == AiProviderMode.GEMINI_API) {
-                return@withLock executeGeminiNormalTurn(
-                    cleanInput = cleanInput,
-                    orderedKeys = orderedKeys,
-                    initialModelId = modelId,
-                    systemPrompt = systemPrompt,
-                    openAiToolsArray = toolsArray,
-                    temperature = temperature,
-                    isTranslator = isTranslator,
-                    translatorDirection = translatorDirection,
-                    activeProviderName = activeProviderName,
-                    onPartialText = onPartialText
-                )
-            }
 
             var lastErr: Throwable? = null
             for (apiKey in orderedKeys) {
@@ -275,6 +227,7 @@ class NormalLiveWebSocketEngine(
                     val endpointToolsKey = "${endpoint.baseUrl.lowercase()}|${modelId.lowercase()}"
                     var allowTools = toolsArray != null && endpointToolsKey !in normalEndpointsWithoutTools
                     var includeTemperature = true
+                    var allowStream = true
                     var lastSearchRes: LiveGoogleSearchResult? = null
                     var compactSearchRetried = false
                     val searchToolMessageIndices = mutableListOf<Int>()
@@ -286,7 +239,7 @@ class NormalLiveWebSocketEngine(
                             if (includeTemperature) {
                                 put("temperature", temperature)
                             }
-                            put("stream", false)
+                            put("stream", allowStream)
                             if (allowTools && toolsArray != null) {
                                 put("tools", toolsArray)
                                 put("tool_choice", "auto")
@@ -294,55 +247,38 @@ class NormalLiveWebSocketEngine(
                         }
 
                         val respJson = try {
-                            TapMindDirectAiFallback.executeGroqChatCompletion(
-                                client = TapMindDirectAiFallback.fastChatHttpClient,
-                                apiKey = apiKey,
-                                requestBodyJson = reqBody.toString(),
-                                baseUrl = endpoint.baseUrl
-                            )
-                        } catch (httpErr: TapMindDirectAiFallback.GroqHttpException) {
-                            // On Groq API, auto-recover stale/decommissioned models; on Custom Base URL, keep user's exact selected model intact.
-                            if (endpoint.mode == AiProviderMode.GROQ_API &&
-                                TapMindDirectAiFallback.isModelUnavailableError(httpErr) &&
-                                !recoveredUnavailableModel
-                            ) {
-                                val replacement = TapMindDirectAiFallback.recoverLiveModelAfterModelNotFound(
+                            if (allowStream) {
+                                TapMindDirectAiFallback.executeGroqChatCompletionSseStream(
+                                    client = TapMindDirectAiFallback.fastChatHttpClient,
                                     apiKey = apiKey,
-                                    failedModelId = modelId,
+                                    requestBodyJson = reqBody.toString(),
+                                    baseUrl = endpoint.baseUrl,
+                                    onPartialText = onPartialText
+                                )
+                            } else {
+                                TapMindDirectAiFallback.executeGroqChatCompletion(
+                                    client = TapMindDirectAiFallback.fastChatHttpClient,
+                                    apiKey = apiKey,
+                                    requestBodyJson = reqBody.toString(),
                                     baseUrl = endpoint.baseUrl
                                 )
-                                if (!replacement.isNullOrBlank()) {
-                                    modelId = replacement
-                                    activeModelName = replacement
-                                    recoveredUnavailableModel = true
-                                    com.example.agent.AgentRuntimeState.update {
-                                        it.copy(activeModel = AiProviderConfigStore.current().shortBadgeLabel())
-                                    }
-                                    continue
-                                }
                             }
-                            // If a model rejects tool_use_failed / tool_choice / OpenAI tools schema, retry cleanly without tools
-                            if (allowTools &&
-                                (httpErr.statusCode == 422 ||
-                                    (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL &&
-                                        httpErr.statusCode in setOf(400, 422, 500, 502, 503)) ||
-                                    (httpErr.statusCode == 400 &&
-                                        (httpErr.rawBody.contains("tool", ignoreCase = true) ||
-                                            httpErr.rawBody.contains("function", ignoreCase = true))))
+                        } catch (httpErr: TapMindDirectAiFallback.GroqHttpException) {
+                            if (allowStream &&
+                                httpErr.statusCode == 400 &&
+                                httpErr.rawBody.contains("stream", ignoreCase = true)
                             ) {
+                                allowStream = false
+                                continue
+                            }
+                            // If endpoint/model rejects tool_use_failed / tool_choice / OpenAI tools schema, retry cleanly without tools
+                            if (allowTools && httpErr.statusCode in setOf(400, 422, 500, 502, 503)) {
                                 Log.w(TAG, "$activeProviderName model $modelId rejected tool call (HTTP ${httpErr.statusCode}); retrying cleanly without tools")
-                                if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL) {
-                                    normalEndpointsWithoutTools.add(endpointToolsKey)
-                                }
+                                normalEndpointsWithoutTools.add(endpointToolsKey)
                                 allowTools = false
                                 continue
                             }
-                            // Some reasoning models/proxies on Custom Base URL reject custom temperature values
-                            if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL &&
-                                !allowTools &&
-                                includeTemperature &&
-                                httpErr.statusCode == 400
-                            ) {
+                            if (!allowTools && includeTemperature && httpErr.statusCode == 400) {
                                 Log.w(TAG, "$activeProviderName model $modelId rejected temperature (HTTP 400); retrying cleanly without temperature")
                                 includeTemperature = false
                                 continue

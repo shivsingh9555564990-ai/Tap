@@ -378,7 +378,18 @@ object AgentPrefs {
         ) {
             return brainKey
         }
-        return ""
+        val tapMindKey = runCatching {
+            com.example.ai.AiProviderConfigStore.init(context.applicationContext)
+            val cfg = com.example.ai.AiProviderConfigStore.current()
+            listOf(
+                cfg.taskGeminiApiKey,
+                cfg.planGeminiApiKey,
+                cfg.geminiNormalProfile.primaryApiKey()
+            ).map { it.trim() }
+                .firstOrNull { it.isNotBlank() && !it.startsWith("gsk_") }
+                .orEmpty()
+        }.getOrDefault("")
+        return tapMindKey
     }
 
     fun getSpeakStartupGreeting(context: Context): Boolean =

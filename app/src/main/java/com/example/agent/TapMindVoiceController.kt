@@ -11,6 +11,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
+import ai.skydive.agent.voice.LiveFeedbackAcoustics
 import com.example.band.BandCueTone
 import com.example.band.TapMindBandAudioEngine
 import com.example.band.TapMindBluetoothBandManager
@@ -151,6 +152,16 @@ class TapMindVoiceController(private val context: Context) {
         }
         val standard = runCatching { SpeechRecognizer.createSpeechRecognizer(appCtx) }.getOrNull()
         return standard to false
+    }
+
+    private fun isSelfEchoCandidate(text: String?): Boolean {
+        val clean = text?.trim().orEmpty()
+        if (clean.isBlank()) return true
+        if (bandAudioEngine.isLikelyEchoOfRecentTts(clean)) return true
+        return LiveFeedbackAcoustics.isLikelySelfEcho(
+            candidate = clean,
+            btOrSpeakerActive = bandAudioEngine.isSpeakingOrInEchoTail()
+        )
     }
 
     /**
@@ -380,7 +391,12 @@ class TapMindVoiceController(private val context: Context) {
             return
         }
         val live = AgentRuntimeState.state.value
-        if (live.isSpeaking || live.isListeningVoice || live.isRecordingLecture || bandAudioEngine.isSpeakingNow()) {
+        if (live.isSpeaking ||
+            live.isListeningVoice ||
+            live.isRecordingLecture ||
+            bandAudioEngine.isSpeakingOrInEchoTail() ||
+            LiveFeedbackAcoustics.audible()
+        ) {
             scheduleWakeWordRestartOnMain(700L)
             return
         }
@@ -420,10 +436,16 @@ class TapMindVoiceController(private val context: Context) {
         fun inspectCandidatesForHeyMind(candidates: List<String>?, isFinalResult: Boolean): Boolean {
             if (triggeredInThisSession || candidates.isNullOrEmpty()) return false
             val liveState = AgentRuntimeState.state.value
-            if (liveState.isSpeaking || liveState.isListeningVoice || liveState.isRecordingLecture || bandAudioEngine.isSpeakingNow()) {
+            if (liveState.isSpeaking ||
+                liveState.isListeningVoice ||
+                liveState.isRecordingLecture ||
+                bandAudioEngine.isSpeakingOrInEchoTail() ||
+                LiveFeedbackAcoustics.audible()
+            ) {
                 return false
             }
             for (candidate in candidates) {
+                if (isSelfEchoCandidate(candidate)) continue
                 val match = detectHeyMindWakeWord(candidate)
                 if (match.detected) {
                     if (isFinalResult) {
@@ -575,10 +597,16 @@ class TapMindVoiceController(private val context: Context) {
                     )
                 }
             } else if (isPushToTalkMode) {
-                // Keep Push-to-Talk SpeechRecognizer fallback open during natural user pauses until 2nd click
+                // Keep Push-to-Talk continuous streaming open across pauses until 2nd button click
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15000L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 15000L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 15000L)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    putExtra(
+                        RecognizerIntent.EXTRA_SEGMENTED_SESSION,
+                        RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS
+                    )
+                }
             } else {
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
@@ -655,8 +683,8 @@ class TapMindVoiceController(private val context: Context) {
                     override fun onResults(results: Bundle?) {
                         AgentRuntimeState.update { it.copy(isListeningVoice = false) }
                         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        val bestMatch = matches?.firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
-                            .ifBlank { latestPartialText.orEmpty() }
+                        val bestMatch = matches?.firstOrNull { !isSelfEchoCandidate(it) }?.trim().orEmpty()
+                            .ifBlank { latestPartialText?.takeUnless { isSelfEchoCandidate(it) }.orEmpty() }
                         if (!deferred.isCompleted) {
                             deferred.complete(bestMatch.takeIf { it.isNotBlank() } to 0)
                         }
@@ -664,7 +692,7 @@ class TapMindVoiceController(private val context: Context) {
 
                     override fun onPartialResults(partialResults: Bundle?) {
                         val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        val partial = partials?.firstOrNull { !it.isNullOrBlank() }?.trim()
+                        val partial = partials?.firstOrNull { !isSelfEchoCandidate(it) }?.trim()
                         if (!partial.isNullOrBlank()) {
                             latestPartialText = partial
                         }
@@ -915,7 +943,7 @@ class TapMindVoiceController(private val context: Context) {
             activeSpeechRecognizer?.destroy()
             activeSpeechRecognizer = null
         }
-        mainHandler.postDelayed(pttRestartRunnable, delayMs.coerceAtLeast(240L))
+        mainHandler.postDelayed(pttRestartRunnable, delayMs.coerceAtLeast(60L))
     }
 
     private fun startPushToTalkChunkOnMain() {
@@ -959,7 +987,7 @@ class TapMindVoiceController(private val context: Context) {
 
             override fun onPartialResults(partialResults: Bundle?) {
                 val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
+                    ?.firstOrNull { !isSelfEchoCandidate(it) }?.trim().orEmpty()
                 if (partial.isNotBlank()) {
                     val combined = synchronized(pttLock) {
                         pttCurrentPartial = partial
@@ -969,33 +997,59 @@ class TapMindVoiceController(private val context: Context) {
                 }
             }
 
-            override fun onResults(results: Bundle?) {
-                val best = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
-                val combined = synchronized(pttLock) {
-                    val chosen = best.ifBlank { pttCurrentPartial.trim() }
-                    if (chosen.isNotBlank()) {
-                        pttSegments.add(chosen)
+            override fun onSegmentResults(segmentResults: Bundle) {
+                val seg = segmentResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull { !isSelfEchoCandidate(it) }?.trim().orEmpty()
+                if (seg.isNotBlank()) {
+                    val combined = synchronized(pttLock) {
+                        pttSegments.add(seg)
+                        pttCurrentPartial = ""
+                        buildCombinedPttTranscriptLocked()
                     }
-                    pttCurrentPartial = ""
-                    buildCombinedPttTranscriptLocked()
+                    pttPartialCallback?.invoke(combined)
                 }
-                pttPartialCallback?.invoke(combined)
+            }
+
+            override fun onEndOfSegmentedSession() {
                 val flushDef = pttFlushDeferred
                 if (pttStopping && flushDef != null && !flushDef.isCompleted) {
                     flushDef.complete(Unit)
                 } else if (isPushToTalkActive && !pttStopping) {
-                    schedulePttRestartOnMain(260L)
+                    schedulePttRestartOnMain(60L)
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                val best = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull { !isSelfEchoCandidate(it) }?.trim().orEmpty()
+                val combined = synchronized(pttLock) {
+                    val candidate = best.ifBlank {
+                        pttCurrentPartial.trim().takeUnless { isSelfEchoCandidate(it) }.orEmpty()
+                    }
+                    if (candidate.isNotBlank()) {
+                        pttSegments.add(candidate)
+                    }
+                    pttCurrentPartial = ""
+                    buildCombinedPttTranscriptLocked()
+                }
+                if (combined.isNotBlank()) {
+                    pttPartialCallback?.invoke(combined)
+                }
+                val flushDef = pttFlushDeferred
+                if (pttStopping && flushDef != null && !flushDef.isCompleted) {
+                    flushDef.complete(Unit)
+                } else if (isPushToTalkActive && !pttStopping) {
+                    schedulePttRestartOnMain(60L)
                 }
             }
 
             override fun onError(error: Int) {
                 val combined = synchronized(pttLock) {
                     val partial = pttCurrentPartial.trim()
-                    if (partial.isNotBlank()) {
+                    if (partial.isNotBlank() && !isSelfEchoCandidate(partial)) {
                         pttSegments.add(partial)
-                        pttCurrentPartial = ""
                     }
+                    pttCurrentPartial = ""
                     buildCombinedPttTranscriptLocked()
                 }
                 if (combined.isNotBlank()) {
@@ -1014,10 +1068,10 @@ class TapMindVoiceController(private val context: Context) {
                 }
                 val delayMs = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 260L
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 60L
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
-                    SpeechRecognizer.ERROR_AUDIO -> 450L
-                    else -> 340L
+                    SpeechRecognizer.ERROR_AUDIO -> 280L
+                    else -> 180L
                 }
                 schedulePttRestartOnMain(delayMs)
             }

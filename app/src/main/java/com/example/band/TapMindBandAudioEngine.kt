@@ -103,6 +103,9 @@ class TapMindBandAudioEngine(
     private val cancelEpoch = AtomicInteger(0)
     private val isCurrentlyPlaying = AtomicBoolean(false)
 
+    @Volatile
+    private var lastPlaybackEndedElapsedMs: Long = 0L
+
     private val disconnectKillSwitch: () -> Unit = {
         stopAllAudioImmediately()
     }
@@ -310,6 +313,18 @@ class TapMindBandAudioEngine(
 
     fun isSpeakingNow(): Boolean = isCurrentlyPlaying.get()
 
+    fun isSpeakingOrInEchoTail(tailMs: Long = BT_ECHO_TAIL_GUARD_MS): Boolean {
+        if (isCurrentlyPlaying.get()) return true
+        val endedAt = lastPlaybackEndedElapsedMs
+        return endedAt > 0L && (android.os.SystemClock.elapsedRealtime() - endedAt) < tailMs
+    }
+
+    fun isLikelyEchoOfRecentTts(candidate: String): Boolean =
+        ai.skydive.agent.voice.LiveFeedbackAcoustics.isLikelySelfEcho(
+            candidate = candidate,
+            btOrSpeakerActive = isSpeakingOrInEchoTail()
+        )
+
     fun enqueueNonBlocking(
         cleanText: String,
         flushQueue: Boolean = false,
@@ -347,6 +362,7 @@ class TapMindBandAudioEngine(
 
         if (cleanText.isNotBlank()) {
             lastQueuedText = cleanText
+            ai.skydive.agent.voice.LiveFeedbackAcoustics.recordSpokenUtterance(cleanText)
             AgentRuntimeState.update {
                 it.copy(
                     lastSpokenDevanagari = cleanText,
@@ -424,6 +440,8 @@ class TapMindBandAudioEngine(
         releaseTrackSafely(activeAudioTrack)
         activeAudioTrack = null
         isCurrentlyPlaying.set(false)
+        lastPlaybackEndedElapsedMs = android.os.SystemClock.elapsedRealtime()
+        ai.skydive.agent.voice.LiveFeedbackAcoustics.stop()
         AgentRuntimeState.update { it.copy(isSpeaking = false) }
         if (!AgentRuntimeState.state.value.isListeningVoice) {
             runCatching {
@@ -473,7 +491,8 @@ class TapMindBandAudioEngine(
                 wavBytes = tonePcm,
                 wavInfo = toneInfo,
                 btDevice = initialBtDevice,
-                startEpoch = startEpoch
+                startEpoch = startEpoch,
+                spokenText = ""
             )
             if (cancelEpoch.get() != startEpoch) return false
         }
@@ -490,7 +509,8 @@ class TapMindBandAudioEngine(
                 wavBytes = cachedCue.first,
                 wavInfo = cachedCue.second,
                 btDevice = liveBtDevice,
-                startEpoch = startEpoch
+                startEpoch = startEpoch,
+                spokenText = request.text
             )
         }
 
@@ -562,7 +582,8 @@ class TapMindBandAudioEngine(
                     wavBytes = wavBytes,
                     wavInfo = wavInfo,
                     btDevice = liveBtDevice,
-                    startEpoch = startEpoch
+                    startEpoch = startEpoch,
+                    spokenText = request.text
                 )
             }
             return false
@@ -575,7 +596,8 @@ class TapMindBandAudioEngine(
         wavBytes: ByteArray,
         wavInfo: ParsedWavPcm,
         btDevice: AudioDeviceInfo,
-        startEpoch: Int
+        startEpoch: Int,
+        spokenText: String = ""
     ): Boolean {
         val channelMask = if (wavInfo.channels >= 2) {
             AudioFormat.CHANNEL_OUT_STEREO
@@ -626,6 +648,7 @@ class TapMindBandAudioEngine(
 
         activeAudioTrack = track
         isCurrentlyPlaying.set(true)
+        ai.skydive.agent.voice.LiveFeedbackAcoustics.start(spokenText)
         AgentRuntimeState.update { it.copy(isSpeaking = true) }
 
         return try {
@@ -705,6 +728,8 @@ class TapMindBandAudioEngine(
                 activeAudioTrack = null
             }
             isCurrentlyPlaying.set(false)
+            lastPlaybackEndedElapsedMs = android.os.SystemClock.elapsedRealtime()
+            ai.skydive.agent.voice.LiveFeedbackAcoustics.stop()
             AgentRuntimeState.update { it.copy(isSpeaking = false) }
         }
     }
@@ -733,6 +758,7 @@ class TapMindBandAudioEngine(
 
     companion object {
         private const val TAG = "TapMindBandAudio"
+        const val BT_ECHO_TAIL_GUARD_MS = 850L
         private val STATIC_PREWARM_CUES = setOf(
             "मैं सुन रहा हूँ।",
             "हाँ, मैं सुन रहा हूँ, बोलिए।",

@@ -1258,6 +1258,7 @@ class JarvisLiveAudioEngine(
                         }
                     },
                     onPlaybackDrained = {
+                        LiveFeedbackAcoustics.stop()
                         if (sessionSeq.get() == mySeq && !userClosed.get()) {
                             McpState.setSpeakAmplitude(0f)
                             if (pendingLiveContinuation && liveContinuousTask.isActive() &&
@@ -1380,19 +1381,35 @@ class JarvisLiveAudioEngine(
                 JarvisSessionManager.transitionTo(JarvisSessionState.LISTENING)
             }
 
+            val speakerEchoActive = loudAudio.isSpeakerPhysicallyPlaying() || LiveFeedbackAcoustics.audible()
             sc["interimInputTranscription"]?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
                 ?.takeIf { it.isNotBlank() }
                 ?.let { interim ->
-                    McpState.setCaption(interim.takeLast(140))
+                    if (!LiveFeedbackAcoustics.isLikelySelfEcho(interim, btOrSpeakerActive = speakerEchoActive)) {
+                        McpState.setCaption(interim.takeLast(140))
+                    }
                 }
 
             sc["inputTranscription"]?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
                 ?.takeIf { it.isNotEmpty() }
                 ?.let { chunk ->
-                    val liveText = synchronized(transcriptLock) {
-                        if (userTranscriptBuf.isEmpty()) { McpState.stopLocalFeedback(); utteranceId.incrementAndGet(); screenHandled.set(false); inputFinished.set(false); ai.skydive.agent.core.SpeechExpression.update(""); videoHandled.set(false); namedTapHandled.set(false); localHandled.set(false); navigationHandled.set(false); lessonHandled.set(false); localLessonId = null; localLessonStep.set(false); liveTurnHasModelOutput = false; liveMarkerFilter.reset(); pendingLiveContinuation = false }
-                        userTranscriptBuf.append(chunk)
-                        userTranscriptBuf.toString().trim()
+                    val (liveText, ignoredEcho) = synchronized(transcriptLock) {
+                        val candidateCombined = (userTranscriptBuf.toString() + chunk).trim()
+                        if (LiveFeedbackAcoustics.isLikelySelfEcho(candidateCombined, btOrSpeakerActive = speakerEchoActive) ||
+                            (userTranscriptBuf.isEmpty() && LiveFeedbackAcoustics.isLikelySelfEcho(chunk, btOrSpeakerActive = speakerEchoActive))
+                        ) {
+                            if (userTranscriptBuf.isNotEmpty() && LiveFeedbackAcoustics.isLikelySelfEcho(candidateCombined, btOrSpeakerActive = true)) {
+                                userTranscriptBuf.clear()
+                            }
+                            "" to true
+                        } else {
+                            if (userTranscriptBuf.isEmpty()) { McpState.stopLocalFeedback(); utteranceId.incrementAndGet(); screenHandled.set(false); inputFinished.set(false); ai.skydive.agent.core.SpeechExpression.update(""); videoHandled.set(false); namedTapHandled.set(false); localHandled.set(false); navigationHandled.set(false); lessonHandled.set(false); localLessonId = null; localLessonStep.set(false); liveTurnHasModelOutput = false; liveMarkerFilter.reset(); pendingLiveContinuation = false }
+                            userTranscriptBuf.append(chunk)
+                            userTranscriptBuf.toString().trim() to false
+                        }
+                    }
+                    if (ignoredEcho || liveText.isEmpty()) {
+                        return@let
                     }
                     lastUserSpeechAtMs = android.os.SystemClock.elapsedRealtime()
                     if (ai.skydive.agent.brain.ContinuousTaskEngine.isStopOrCancelRequest(liveText)) {
@@ -1546,6 +1563,7 @@ class JarvisLiveAudioEngine(
                             modelTranscriptBuf.append(chunk)
                             modelTranscriptBuf.toString()
                         }
+                        LiveFeedbackAcoustics.recordSpokenUtterance(fullTurnSoFar)
                         if (liveContinuousTask.isActive() &&
                             ai.skydive.agent.brain.ContinuousTaskEngine.looksLikeNaturalTaskComplete(fullTurnSoFar.takeLast(280))
                         ) {
@@ -1596,6 +1614,7 @@ class JarvisLiveAudioEngine(
                                 modelTranscriptBuf.append(textDelta)
                                 modelTranscriptBuf.toString()
                             }
+                            LiveFeedbackAcoustics.recordSpokenUtterance(fullSoFar)
                             McpState.setCaption(fullSoFar.trim().takeLast(160))
                             if (activeVoiceMode == LiveVoiceMode.GEMINI_TEXT_WITH_CARTESIA) {
                                 markSpeaking()
@@ -2147,11 +2166,13 @@ class JarvisLiveAudioEngine(
     }
 
     private fun writeSpeakerPcm(rawBytes: ByteArray) {
+        LiveFeedbackAcoustics.start()
         loudAudio.writePcm24k(rawBytes) { amp -> McpState.setSpeakAmplitude(amp) }
     }
 
     private fun flushSpeakerPlayback() {
         loudAudio.flushSpeakerImmediately()
+        LiveFeedbackAcoustics.stop()
     }
 
     private fun stopAudioHardware() {

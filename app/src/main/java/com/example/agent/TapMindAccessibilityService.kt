@@ -345,7 +345,7 @@ data class CapturedPhoneNotification(
     val timestampMs: Long = System.currentTimeMillis()
 )
 
-class TapMindAccessibilityService : AccessibilityService() {
+class TapMindAccessibilityService : ai.skydive.agent.accessibility.SkydiveAccessibilityService() {
 
     @Volatile
     private var latestSnapshotElements: Map<Int, UiElementNode> = emptyMap()
@@ -444,15 +444,17 @@ class TapMindAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        applyServiceFlags(true)
         hudOverlay = OnScreenHudOverlay(this)
         highlightOverlay = TapMindScreenHighlightOverlay(this)
         _instance.value = this
-        Log.i(TAG, "TapMindAccessibilityService connected and ready")
+        Log.i(TAG, "TapMindAccessibilityService connected and ready (unified TapMind + DeepX)")
         maybeEnsureBackgroundWakeWordAlive()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        super.onAccessibilityEvent(event)
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg.isNotBlank() && pkg != packageName) {
             lastKnownPackage = pkg
@@ -742,6 +744,7 @@ class TapMindAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        super.onInterrupt()
         Log.w(TAG, "TapMindAccessibilityService interrupted")
     }
 

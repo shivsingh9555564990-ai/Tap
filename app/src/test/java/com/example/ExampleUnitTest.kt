@@ -59,23 +59,25 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun aiProviderConfigStore_resolvesSeparateGroqAndGemini4LiveTaskRouting() {
+    fun aiProviderConfigStore_resolvesSeparateCustomBaseUrlAndGemini4LiveTaskRouting() {
         val cfg = AiProviderConfig(
             mode = AiProviderMode.GROQ_API,
-            groqProfile = com.example.ai.ProviderProfileConfig(
-                apiKeys = listOf("gsk_test_key_1", "gsk_backup_key_2"),
+            customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
+                baseUrl = AiProviderConfig.CUSTOM_BASE_URL,
+                apiKeys = listOf("sk_custom_1", "sk_custom_2"),
                 selectedModel = "qwen/qwen3-32b"
             ),
             geminiTaskProfile = com.example.ai.ProviderProfileConfig(
                 apiKeys = listOf("AQ.test_gemini_key_1", "AIzaTestBackup2")
             )
         )
-        // Normal AI & PDF route strictly to Groq with user-selected dynamic model
-        val groqResolved = AiProviderConfigStore.resolveEndpoint(cfg)
-        assertTrue(groqResolved.useGroqApi)
-        assertEquals(AiProviderConfig.GROQ_BASE_URL, groqResolved.baseUrl)
-        assertEquals("gsk_test_key_1", groqResolved.apiKey)
-        assertEquals("qwen/qwen3-32b", groqResolved.selectedModel)
+        // Normal AI & PDF route strictly to User's Custom Base URL with user-selected model
+        val customResolved = AiProviderConfigStore.resolveEndpoint(cfg)
+        assertFalse(customResolved.useGroqApi)
+        assertEquals(AiProviderMode.CUSTOM_BASE_URL, customResolved.mode)
+        assertEquals(AiProviderConfig.CUSTOM_BASE_URL, customResolved.baseUrl)
+        assertEquals("sk_custom_1", customResolved.apiKey)
+        assertEquals("qwen/qwen3-32b", customResolved.selectedModel)
 
         // Task Mode routes strictly to hardcoded Gemini 4 Live WebSocket with dedicated Gemini key vault
         val taskResolved = AiProviderConfigStore.resolveTaskGeminiEndpoint(cfg)
@@ -85,10 +87,11 @@ class ExampleUnitTest {
         assertEquals("AQ.test_gemini_key_1", taskResolved.apiKey)
         assertEquals(2, taskResolved.apiKeys.size)
 
-        // Serialization round-trip preserves both vaults cleanly
+        // Serialization round-trip forces Normal & Plan to CUSTOM_BASE_URL and preserves Execute Mode vault
         val json = AiProviderConfigStore.serializeConfig(cfg)
         val restored = AiProviderConfigStore.deserializeConfig(json)
-        assertEquals("gsk_test_key_1", restored?.groqProfile?.primaryApiKey())
+        assertEquals(AiProviderMode.CUSTOM_BASE_URL, restored?.mode)
+        assertEquals("sk_custom_1", restored?.customBaseUrlProfile?.primaryApiKey())
         assertEquals("AQ.test_gemini_key_1", restored?.geminiTaskProfile?.primaryApiKey())
         assertEquals("gemini-4-live", restored?.geminiTaskProfile?.selectedModel)
 
@@ -348,7 +351,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun aiProviderConfigStore_exposesExclusiveGroqApiRootWithNoHardcodedModel() {
+    fun aiProviderConfigStore_locksNormalAndPlanToCustomBaseUrlWithSelectedModel() {
         assertEquals(
             listOf(
                 AiProviderMode.GROQ_API,
@@ -360,24 +363,28 @@ class ExampleUnitTest {
             AiProviderMode.entries
         )
 
-        val groqEp = AiProviderConfigStore.resolveEndpoint(
+        // Legacy GROQ_API or GEMINI_API modes cleanly resolve strictly to CUSTOM_BASE_URL
+        val forcedFromGroq = AiProviderConfigStore.resolveEndpoint(
             AiProviderConfig(
                 mode = AiProviderMode.GROQ_API,
-                groqProfile = com.example.ai.ProviderProfileConfig(
-                    apiKeys = listOf("gsk_primary_key", "gsk_backup_key"),
+                customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
+                    baseUrl = AiProviderConfig.CUSTOM_BASE_URL,
+                    apiKeys = listOf("sk_custom_primary", "sk_custom_backup"),
                     selectedKeyIndex = 0,
                     selectedModel = "openai/gpt-oss-120b"
                 )
             )
         )
-        assertTrue(groqEp.useGroqApi)
-        assertEquals("gsk_primary_key", groqEp.apiKey)
-        assertEquals(AiProviderConfig.GROQ_BASE_URL, groqEp.baseUrl)
-        assertEquals("openai/gpt-oss-120b", groqEp.selectedModel)
+        assertFalse(forcedFromGroq.useGroqApi)
+        assertEquals(AiProviderMode.CUSTOM_BASE_URL, forcedFromGroq.mode)
+        assertEquals("sk_custom_primary", forcedFromGroq.apiKey)
+        assertEquals(AiProviderConfig.CUSTOM_BASE_URL, forcedFromGroq.baseUrl)
+        assertEquals("openai/gpt-oss-120b", forcedFromGroq.selectedModel)
 
         assertEquals("https://superavon-1.onrender.com/v1", AiProviderConfig.CUSTOM_BASE_URL)
         val defaultCfg = AiProviderConfigStore.createDefaultInitialConfig()
-        assertEquals(AiProviderMode.GROQ_API, defaultCfg.mode)
+        assertEquals(AiProviderMode.CUSTOM_BASE_URL, defaultCfg.mode)
+        assertEquals(com.example.ai.PlanModeProviderType.CUSTOM_BASE_URL, defaultCfg.planModeProviderType)
 
         val customEp = AiProviderConfigStore.resolveEndpoint(
             defaultCfg.copy(
@@ -409,31 +416,6 @@ class ExampleUnitTest {
         assertEquals(AiProviderMode.CUSTOM_BASE_URL, roundTripCustom?.mode)
         assertEquals("gemini-2.5-flash", roundTripCustom?.customBaseUrlProfile?.selectedModel)
         assertTrue(roundTripCustom?.customBaseUrlProfile?.cachedFetchedModels?.contains("gemini-2.5-flash") == true)
-
-        // New Normal Mode provider: AiProviderMode.GEMINI_API (zero hardcoded model, isolated from Task Mode)
-        val geminiNormalCfg = defaultCfg.copy(
-            mode = AiProviderMode.GEMINI_API,
-            geminiNormalProfile = com.example.ai.ProviderProfileConfig(
-                apiKeys = listOf("AIzaSyNormalLiveKey1234567890"),
-                selectedKeyIndex = 0,
-                selectedModel = "gemini-2.5-pro",
-                cachedFetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro"),
-                baseUrl = AiProviderConfig.GEMINI_REST_BASE_URL
-            )
-        )
-        val geminiEp = AiProviderConfigStore.resolveEndpoint(geminiNormalCfg)
-        assertEquals(AiProviderMode.GEMINI_API, geminiEp.mode)
-        assertFalse(geminiEp.useGroqApi)
-        assertEquals("AIzaSyNormalLiveKey1234567890", geminiEp.apiKey)
-        assertEquals(AiProviderConfig.GEMINI_REST_BASE_URL, geminiEp.baseUrl)
-        assertEquals("gemini-2.5-pro", geminiEp.selectedModel)
-
-        val roundTripGemini = AiProviderConfigStore.deserializeConfig(
-            AiProviderConfigStore.serializeConfig(geminiNormalCfg)
-        )
-        assertEquals(AiProviderMode.GEMINI_API, roundTripGemini?.mode)
-        assertEquals("gemini-2.5-pro", roundTripGemini?.geminiNormalProfile?.selectedModel)
-        assertEquals(listOf("gemini-2.5-flash", "gemini-2.5-pro"), roundTripGemini?.geminiNormalProfile?.cachedFetchedModels)
 
         assertTrue(
             com.example.ai.TapMindDirectAiFallback.buildGeminiModelsListUrl("AIzaTest")
@@ -608,14 +590,16 @@ class ExampleUnitTest {
     fun groqTaskEngine_resolvesModeAndParsesToolBatches() {
         val liveEp = AiProviderConfigStore.resolveEndpoint(
             AiProviderConfig(
-                mode = AiProviderMode.GROQ_API,
-                groqProfile = com.example.ai.ProviderProfileConfig(
-                    apiKeys = listOf("gsk_test_key"),
+                mode = AiProviderMode.CUSTOM_BASE_URL,
+                customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
+                    baseUrl = AiProviderConfig.CUSTOM_BASE_URL,
+                    apiKeys = listOf("sk_test_key"),
                     selectedModel = "meta-llama/llama-4-scout-17b-16e-instruct"
                 )
             )
         )
-        assertTrue(liveEp.useGroqApi)
+        assertFalse(liveEp.useGroqApi)
+        assertEquals(AiProviderMode.CUSTOM_BASE_URL, liveEp.mode)
         assertEquals("meta-llama/llama-4-scout-17b-16e-instruct", liveEp.selectedModel)
 
         val batchArray = kotlinx.serialization.json.JsonArray(
@@ -881,10 +865,10 @@ class ExampleUnitTest {
             original.groqProfile.orderedKeysForFailover()
         )
 
-        // JSON round-trip preserves keys, cached models & user's chosen model (NO hardcoded lock!)
+        // JSON round-trip preserves keys, cached models & user's chosen model while normalizing mode to CUSTOM_BASE_URL
         val json = AiProviderConfigStore.serializeConfig(original)
         val restored = AiProviderConfigStore.deserializeConfig(json)!!
-        assertEquals(AiProviderMode.GROQ_API, restored.mode)
+        assertEquals(AiProviderMode.CUSTOM_BASE_URL, restored.mode)
         assertEquals("moonshotai/kimi-k2-instruct", restored.groqProfile.selectedModel)
         assertEquals(1, restored.groqProfile.selectedKeyIndex)
         assertEquals(3, restored.groqProfile.cachedFetchedModels.size)
@@ -898,10 +882,10 @@ class ExampleUnitTest {
             assertEquals(groqBuildKey, seededDefaults.groqProfile.primaryApiKey())
         }
 
-        // Groq REST URLs & reasoning tag stripper work cleanly
-        assertEquals("https://api.groq.com/openai/v1/chat/completions", com.example.ai.TapMindDirectAiFallback.buildChatCompletionsUrl())
-        assertEquals("https://api.groq.com/openai/v1/models", com.example.ai.TapMindDirectAiFallback.buildModelsUrl())
-        assertEquals("https://api.groq.com/openai/v1/audio/transcriptions", com.example.ai.TapMindDirectAiFallback.buildAudioTranscriptionsUrl())
+        // OpenAI-compatible Custom Base URL builders & reasoning tag stripper work cleanly
+        assertEquals("${AiProviderConfig.CUSTOM_BASE_URL}/chat/completions", com.example.ai.TapMindDirectAiFallback.buildChatCompletionsUrl())
+        assertEquals("${AiProviderConfig.CUSTOM_BASE_URL}/models", com.example.ai.TapMindDirectAiFallback.buildModelsUrl())
+        assertEquals("${AiProviderConfig.CUSTOM_BASE_URL}/audio/transcriptions", com.example.ai.TapMindDirectAiFallback.buildAudioTranscriptionsUrl())
         assertEquals("Final clean answer", com.example.ai.TapMindDirectAiFallback.stripReasoningThinkTags("<think>internal reasoning</think>\nFinal clean answer"))
     }
 
@@ -2823,7 +2807,7 @@ class ExampleUnitTest {
     @Test
     fun planModeCustomBaseUrl_defaultsPreloadRoundTripAndSchemaConversion() {
         val defaults = AiProviderConfigStore.createDefaultInitialConfig()
-        assertEquals(com.example.ai.PlanModeProviderType.GEMINI_FLASH, defaults.planModeProviderType)
+        assertEquals(com.example.ai.PlanModeProviderType.CUSTOM_BASE_URL, defaults.planModeProviderType)
         assertEquals(
             AiProviderConfig.CUSTOM_BASE_URL,
             defaults.planCustomBaseUrlProfile.baseUrl
@@ -2975,5 +2959,66 @@ class ExampleUnitTest {
         assertTrue(prompt.contains("music_control"))
         assertTrue(prompt.contains("SELECTIVE BACKGROUND VIRTUAL BROWSER"))
         assertTrue(prompt.contains("virtual_browser_open"))
+    }
+
+    @Test
+    fun selfEchoAcousticsAndMidTaskScreenVoice_filterAiTtsAndAllowUserReadClick() {
+        // 1. Acoustic self-echo rejection: blocks AI cues & active TTS playback echo, preserves real user speech
+        ai.skydive.agent.voice.LiveFeedbackAcoustics.stop()
+        assertTrue(
+            ai.skydive.agent.voice.LiveFeedbackAcoustics.isLikelySelfEcho(
+                candidate = "हाँ मैं सुन रहा हूँ बोलिए",
+                btOrSpeakerActive = false
+            )
+        )
+        assertTrue(
+            ai.skydive.agent.voice.LiveFeedbackAcoustics.isLikelySelfEcho(
+                candidate = "मैंने भेज दिया है आपका काम चल रहा है",
+                btOrSpeakerActive = false
+            )
+        )
+
+        ai.skydive.agent.voice.LiveFeedbackAcoustics.start("YouTube खोलकर Arijit Singh का गाना चला रहा हूँ।")
+        assertTrue(
+            ai.skydive.agent.voice.LiveFeedbackAcoustics.isLikelySelfEcho(
+                candidate = "YouTube खोलकर गाना चला रहा",
+                btOrSpeakerActive = true
+            )
+        )
+        assertFalse(
+            ai.skydive.agent.voice.LiveFeedbackAcoustics.isLikelySelfEcho(
+                candidate = "ye padho",
+                btOrSpeakerActive = false
+            )
+        )
+        assertFalse(
+            ai.skydive.agent.voice.LiveFeedbackAcoustics.isLikelySelfEcho(
+                candidate = "ye click karo",
+                btOrSpeakerActive = false
+            )
+        )
+        ai.skydive.agent.voice.LiveFeedbackAcoustics.stop()
+
+        // 2. Mid-task ScreenVoice Hinglish "ye padho" and "ye click karo" / "ispe click karo"
+        assertEquals(
+            ai.skydive.agent.automation.ScreenVoice.Inspect,
+            ai.skydive.agent.automation.ScreenVoice.parse("ye padho", "com.android.chrome")
+        )
+        assertEquals(
+            ai.skydive.agent.automation.ScreenVoice.Inspect,
+            ai.skydive.agent.automation.ScreenVoice.parse("ye screen padho", "com.android.chrome")
+        )
+        assertEquals(
+            ai.skydive.agent.automation.ScreenVoice.MarkedPoint,
+            ai.skydive.agent.automation.ScreenVoice.parse("ye click karo", "com.android.chrome")
+        )
+        assertEquals(
+            ai.skydive.agent.automation.ScreenVoice.MarkedPoint,
+            ai.skydive.agent.automation.ScreenVoice.parse("ispe click karo", "com.android.chrome")
+        )
+        assertEquals(
+            ai.skydive.agent.automation.ScreenVoice.MarkedPoint,
+            ai.skydive.agent.automation.ScreenVoice.parse("is par click karo", "com.android.chrome")
+        )
     }
 }

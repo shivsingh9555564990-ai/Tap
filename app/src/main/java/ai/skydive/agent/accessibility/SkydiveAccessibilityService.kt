@@ -106,7 +106,7 @@ data class ActionOutcome(
     val epochId: Long
 )
 
-class SkydiveAccessibilityService : AccessibilityService() {
+open class SkydiveAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val MAX_TREE_DEPTH = 30
@@ -117,7 +117,10 @@ class SkydiveAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or
             AccessibilityEvent.TYPE_VIEW_CLICKED or
             AccessibilityEvent.TYPE_VIEW_SELECTED or
-            AccessibilityEvent.TYPE_VIEW_FOCUSED
+            AccessibilityEvent.TYPE_VIEW_FOCUSED or
+            AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED or
+            AccessibilityEvent.TYPE_TOUCH_INTERACTION_START or
+            AccessibilityEvent.TYPE_TOUCH_INTERACTION_END
 
         /** Non-degenerate tap path math: ensures zero-length paths become 0.5px strokes OEMs never drop. */
         internal fun normalizeTapEndpoint(cx: Float, cy: Float, measuredLength: Float): Pair<Float, Float> =
@@ -453,7 +456,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun applyServiceFlags(active: Boolean) {
+    protected fun applyServiceFlags(active: Boolean) {
         val current = serviceInfo ?: return
         runCatching {
             current.apply {
@@ -463,7 +466,8 @@ class SkydiveAccessibilityService : AccessibilityService() {
                 flags = flags or
                     AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
                     AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
-                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
+                    AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
             }
             serviceInfo = current
         }
@@ -530,6 +534,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        McpState.setAccessibilityConnected(true)
         ai.skydive.agent.automation.MistakeRuleEngine.init(applicationContext)
         if (ai.skydive.agent.core.JarvisPolicy.asleep(this)) {
             applyServiceFlags(false)
@@ -540,7 +545,6 @@ class SkydiveAccessibilityService : AccessibilityService() {
         watchAccessibleScreen()
         ai.skydive.agent.overlay.OverlayService.ensureStarted(applicationContext)
         autoSkipAdsEnabled = AgentPrefs.isAutoSkipAdsEnabled(applicationContext)
-        McpState.setAccessibilityConnected(true)
         activeWindowRoot()?.let { root ->
             try {
                 runCatching { root.packageName?.toString() }.getOrNull()

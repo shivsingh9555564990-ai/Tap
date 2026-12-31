@@ -378,7 +378,7 @@ class GeminiTaskLiveWebSocketEngine(
                     }
                 }
             }
-            delay(150L)
+            delay(20L)
         }
 
         isConnected = false
@@ -808,7 +808,7 @@ class GeminiTaskLiveWebSocketEngine(
                 closeSocketOnlyLocked()
                 pendingActionFunctionCalls = emptyList()
                 if (attempt < 2) {
-                    delay(250L)
+                    delay(30L)
                 }
             }
         }
@@ -1056,7 +1056,7 @@ class GeminiTaskLiveWebSocketEngine(
                     }
                     return TurnSignal.TurnEndedWithoutTool(partialText)
                 }
-                val res = withTimeoutOrNull(250L) { deferred.await() }
+                val res = withTimeoutOrNull(40L) { deferred.await() }
                 if (res != null) return res
             }
             return deferred.await()

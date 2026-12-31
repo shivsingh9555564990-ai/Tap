@@ -98,48 +98,55 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `geminiNormal selected model updates cleanly from live fetch and preserves user choice`() {
+    fun `normal mode locks exclusively to Custom Base URL while Gemini parsers remain verified`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         com.example.ai.AiProviderConfigStore.init(context)
 
-        val initialGeminiCfg = com.example.ai.AiProviderConfig(
+        val customCfg = com.example.ai.AiProviderConfig(
             mode = com.example.ai.AiProviderMode.GEMINI_API,
+            customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
+                baseUrl = com.example.ai.AiProviderConfig.CUSTOM_BASE_URL,
+                apiKeys = listOf("sk-normal-custom-123"),
+                selectedModel = "",
+                cachedFetchedModels = emptyList()
+            ),
             geminiNormalProfile = com.example.ai.ProviderProfileConfig(
                 apiKeys = listOf("AIzaSyDynamicTestKey1234567890"),
                 baseUrl = com.example.ai.AiProviderConfig.GEMINI_REST_BASE_URL,
-                selectedModel = "",
-                cachedFetchedModels = emptyList()
+                selectedModel = "gemini-2.5-pro",
+                cachedFetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro")
             )
         )
-        com.example.ai.AiProviderConfigStore.updateAndSave(context, initialGeminiCfg, synchronousCommit = true)
+        com.example.ai.AiProviderConfigStore.updateAndSave(context, customCfg, synchronousCommit = true)
 
         com.example.ai.AiProviderConfigStore.updateFetchedModelsCacheSafely(
             context = context,
-            targetMode = com.example.ai.AiProviderMode.GEMINI_API,
-            fetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro"),
-            preferredSelectedModelIfBlank = "gemini-2.5-flash"
+            targetMode = com.example.ai.AiProviderMode.CUSTOM_BASE_URL,
+            fetchedModels = listOf("custom-fast-1", "custom-pro-2"),
+            preferredSelectedModelIfBlank = "custom-fast-1"
         )
         val afterFirstFetch = com.example.ai.AiProviderConfigStore.current()
-        assertEquals(com.example.ai.AiProviderMode.GEMINI_API, afterFirstFetch.mode)
-        assertEquals("gemini-2.5-flash", afterFirstFetch.geminiNormalProfile.selectedModel)
+        assertEquals(com.example.ai.AiProviderMode.CUSTOM_BASE_URL, afterFirstFetch.mode)
+        assertEquals("custom-fast-1", afterFirstFetch.customBaseUrlProfile.selectedModel)
 
-        // User chooses gemini-2.5-pro; subsequent fetch must preserve user choice
+        // User chooses custom-pro-2; subsequent fetch must preserve user choice
         com.example.ai.AiProviderConfigStore.updateAndSave(
             context = context,
             newConfig = afterFirstFetch.copy(
-                geminiNormalProfile = afterFirstFetch.geminiNormalProfile.copy(selectedModel = "gemini-2.5-pro")
+                customBaseUrlProfile = afterFirstFetch.customBaseUrlProfile.copy(selectedModel = "custom-pro-2")
             ),
             synchronousCommit = true
         )
         com.example.ai.AiProviderConfigStore.updateFetchedModelsCacheSafely(
             context = context,
-            targetMode = com.example.ai.AiProviderMode.GEMINI_API,
-            fetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro"),
-            preferredSelectedModelIfBlank = "gemini-2.5-flash"
+            targetMode = com.example.ai.AiProviderMode.CUSTOM_BASE_URL,
+            fetchedModels = listOf("custom-fast-1", "custom-pro-2"),
+            preferredSelectedModelIfBlank = "custom-fast-1"
         )
         val afterSecondFetch = com.example.ai.AiProviderConfigStore.current()
-        assertEquals("gemini-2.5-pro", afterSecondFetch.geminiNormalProfile.selectedModel)
-        assertEquals("gemini-2.5-pro", com.example.ai.AiProviderConfigStore.resolveEndpoint().selectedModel)
+        assertEquals("custom-pro-2", afterSecondFetch.customBaseUrlProfile.selectedModel)
+        assertEquals(com.example.ai.AiProviderMode.CUSTOM_BASE_URL, com.example.ai.AiProviderConfigStore.resolveEndpoint().mode)
+        assertEquals("custom-pro-2", com.example.ai.AiProviderConfigStore.resolveEndpoint().selectedModel)
 
         // Dynamic Gemini models parser filters strictly generateContent chat models & strips "models/" prefix
         val liveGeminiModelsJson = """
@@ -456,14 +463,15 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `planMode Flash vault caches ranked Flash models independently from Execute Mode`() {
+    fun `planMode Custom URL vault caches models independently from Execute Mode`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         com.example.ai.AiProviderConfigStore.init(context)
 
         val seeded = com.example.ai.AiProviderConfig(
             mode = com.example.ai.AiProviderMode.GROQ_API,
-            geminiPlanProfile = com.example.ai.ProviderProfileConfig(
-                apiKeys = listOf("AIzaPlanVaultTestKey123456"),
+            planCustomBaseUrlProfile = com.example.ai.ProviderProfileConfig(
+                baseUrl = com.example.ai.AiProviderConfig.CUSTOM_BASE_URL,
+                apiKeys = listOf("sk-plan-vault-123456"),
                 selectedModel = "",
                 cachedFetchedModels = emptyList()
             ),
@@ -480,10 +488,10 @@ class ExampleRobolectricTest {
             preferredSelectedModelIfBlank = ""
         )
         val after = com.example.ai.AiProviderConfigStore.current()
-        assertEquals("gemini-3.5-flash", after.geminiPlanProfile.selectedModel)
-        assertEquals("gemini-3.5-flash", after.geminiPlanProfile.cachedFetchedModels.first())
+        assertEquals("gemini-3.5-flash", after.planCustomBaseUrlProfile.selectedModel)
+        assertEquals("gemini-3.5-flash", after.planCustomBaseUrlProfile.cachedFetchedModels.first())
         assertEquals("gemini-4-live", com.example.ai.AiProviderConfigStore.resolveTaskGeminiEndpoint().selectedModel)
-        assertEquals("gemini-3.5-flash", com.example.ai.AiProviderConfigStore.resolvePlanGeminiEndpoint().selectedModel)
+        assertEquals("gemini-3.5-flash", com.example.ai.AiProviderConfigStore.resolvePlanCustomBaseUrlEndpoint().selectedModel)
     }
 
     @Test

@@ -49,7 +49,7 @@ class SilentContinuousAudioSession(
         private const val PREROLL_FRAMES = 20 // 400 ms pre-roll ring buffer
         private const val MIN_UTTERANCE_FRAMES = 10 // >= 200 ms real speech
         private const val MAX_UTTERANCE_FRAMES = 750 // 15 s max single utterance
-        private const val POST_TTS_TAIL_GUARD_MS = 320L
+        private const val POST_TTS_TAIL_GUARD_MS = 850L
 
         private val HALLUCINATION_NOISE = setOf(
             ".", "..", "...", "?", "!", "uh", "um", "hmm", "hm", "ah", "oh",
@@ -293,9 +293,9 @@ class SilentContinuousAudioSession(
                     }
 
                     val now = System.currentTimeMillis()
-                    val assistantSpeaking = isAssistantSpeaking()
+                    val assistantSpeaking = isAssistantSpeaking() || LiveFeedbackAcoustics.audible()
                     val withinTailCooldown = !assistantSpeaking && (now - lastSpeechEndedAtMs() < POST_TTS_TAIL_GUARD_MS)
-                    val speakerAmp = if (assistantSpeaking) McpState.speakAmplitude.value else 0f
+                    val speakerAmp = if (assistantSpeaking) maxOf(McpState.speakAmplitude.value, 0.35f) else 0f
 
                     val decision = vad.processPcm16Frame(frameBuf, read, activeSpeakerAmplitude = speakerAmp)
 
@@ -305,18 +305,25 @@ class SilentContinuousAudioSession(
                         McpState.setMicRmsDb(db)
                     }
 
-                    if (withinTailCooldown && !capturingUtterance && !decision.isVoiceFrame) continue
+                    if (withinTailCooldown && !capturingUtterance) {
+                        preRollFilled = 0
+                        continue
+                    }
 
                     if (assistantSpeaking && !capturingUtterance) {
                         // Mirror adaptive echo-coupling barge-in for Cartesia/Chat mode so users can
                         // interrupt mid-explanation naturally ("Tiger" -> "No, explain Leopard").
                         val spkRms = (speakerAmp * 0.45f).coerceIn(0f, 1f)
-                        val bargeThreshold = minOf(0.16f, maxOf(0.038f, spkRms * echoCouplingRatio * 2.05f))
+                        val bargeThreshold = minOf(0.18f, maxOf(0.052f, spkRms * echoCouplingRatio * 2.25f))
                         val isVocalBarge = decision.rms >= bargeThreshold && decision.zcr in 0.015f..0.44f
-                        System.arraycopy(frameBuf, 0, preRollRing[preRollWriteIdx], 0, read)
-                        if (read < FRAME_SAMPLES) preRollRing[preRollWriteIdx].fill(0, read)
-                        preRollWriteIdx = (preRollWriteIdx + 1) % PREROLL_FRAMES
-                        if (preRollFilled < PREROLL_FRAMES) preRollFilled++
+                        if (isVocalBarge) {
+                            System.arraycopy(frameBuf, 0, preRollRing[preRollWriteIdx], 0, read)
+                            if (read < FRAME_SAMPLES) preRollRing[preRollWriteIdx].fill(0, read)
+                            preRollWriteIdx = (preRollWriteIdx + 1) % PREROLL_FRAMES
+                            if (preRollFilled < PREROLL_FRAMES) preRollFilled++
+                        } else {
+                            preRollFilled = 0
+                        }
 
                         if (evidence.accept(isVocalBarge, LaunchAudioProtection.suppressInterruption())) {
                             LaunchAudioProtection.confirmSpeech()

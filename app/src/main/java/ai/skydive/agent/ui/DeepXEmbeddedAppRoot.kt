@@ -276,6 +276,13 @@ fun DeepXEmbeddedAppRoot(
                 mutableStateOf(
                     when {
                         AgentPrefs.isSetupComplete(appContext) -> EmbeddedDeepXStep.HOME.name
+                        PermissionChecker.checkAll(appContext).canContinue -> {
+                            AgentPrefs.setVoiceSetupDoneOnce(appContext, true)
+                            AgentPrefs.setPermissionsCompletedOnce(appContext, true)
+                            AgentPrefs.setAiConsentAccepted(appContext, true)
+                            AgentPrefs.setSetupComplete(appContext, true)
+                            EmbeddedDeepXStep.HOME.name
+                        }
                         !AgentPrefs.isVoiceSetupDoneOnce(appContext) -> EmbeddedDeepXStep.VOICE_SETUP.name
                         !AgentPrefs.isMcpPairedOnce(appContext) &&
                             !AgentPrefs.isAntigemSkippedOnce(appContext) -> EmbeddedDeepXStep.CONNECT.name
@@ -371,7 +378,7 @@ fun DeepXEmbeddedAppRoot(
                     PermissionChecker.pauseOverlayForSystemSettings(appContext)
                     Toast.makeText(
                         context,
-                        "Find DeepX Screen Control → switch ON",
+                        "Find TapMind → switch ON",
                         Toast.LENGTH_SHORT
                     ).show()
                 }

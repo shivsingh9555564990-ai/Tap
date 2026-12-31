@@ -96,8 +96,12 @@ object PermissionChecker {
     }
 
     fun isAccessibilityEnabled(context: Context): Boolean {
-        if (SkydiveAccessibilityService.instance != null) return true
-        val cn = ComponentName(context, SkydiveAccessibilityService::class.java)
+        if (SkydiveAccessibilityService.instance != null ||
+            com.example.agent.TapMindAccessibilityService.instance.value != null
+        ) {
+            return true
+        }
+        val cn = ComponentName(context, com.example.agent.TapMindAccessibilityService::class.java)
         val expectedFull = cn.flattenToString()
         val expectedShort = cn.flattenToShortString()
         val enabled = Settings.Secure.getString(
@@ -109,7 +113,7 @@ object PermissionChecker {
             entry.equals(expectedFull, ignoreCase = true) ||
                 entry.equals(expectedShort, ignoreCase = true) ||
                 (entry.startsWith("${context.packageName}/", ignoreCase = true) &&
-                    entry.endsWith("SkydiveAccessibilityService", ignoreCase = true))
+                    entry.endsWith("TapMindAccessibilityService", ignoreCase = true))
         }
     }
 
@@ -133,7 +137,10 @@ object PermissionChecker {
     }
 
     fun buildAccessibilitySettingsIntent(context: Context): Intent {
-        val componentKey = ComponentName(context, SkydiveAccessibilityService::class.java).flattenToString()
+        val componentKey = ComponentName(
+            context,
+            com.example.agent.TapMindAccessibilityService::class.java
+        ).flattenToString()
         val args = Bundle().apply {
             putString(EXTRA_FRAGMENT_ARG_KEY, componentKey)
         }

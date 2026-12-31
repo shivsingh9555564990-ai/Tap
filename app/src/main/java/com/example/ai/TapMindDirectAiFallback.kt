@@ -38,18 +38,19 @@ data class GroqFetchModelsResult(
 )
 
 /**
- * Unified 100% Groq REST Runner (Zero Gemini, Zero WebSocket!):
- * - **Live Model Discovery**: `GET https://api.groq.com/openai/v1/models`
- * - **Chat / Tools / Intent Routing**: `POST https://api.groq.com/openai/v1/chat/completions`
- *   using STRICTLY the user's selected Groq model (`AiProviderConfigStore.resolveEndpoint().selectedModel`).
+ * Unified User Custom Base URL REST Runner for Normal Mode, Floating Orb & Smart Notes:
+ * - **Live Model Discovery**: `GET <baseUrl>/models`
+ * - **Chat / Tools / SSE Streaming**: `POST <baseUrl>/chat/completions`
+ *   using STRICTLY the user's selected Custom Base URL & model.
  * - **Smart Notes PDF Audio Analysis**:
- *   1) `POST https://api.groq.com/openai/v1/audio/transcriptions` (Groq Whisper `whisper-large-v3-turbo` / `whisper-large-v3`)
- *   2) `POST https://api.groq.com/openai/v1/chat/completions` with the user's selected Groq model to craft structured Notes JSON!
+ *   1) `POST <baseUrl>/audio/transcriptions`
+ *   2) `POST <baseUrl>/chat/completions` with the user's selected Custom Base URL model.
  */
 object TapMindDirectAiFallback {
-    private const val TAG = "TapMindGroqRunner"
+    private const val TAG = "TapMindCustomUrlRunner"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val THINK_TAG_REGEX = Regex("<think>[\\s\\S]*?</think>\\s*", RegexOption.IGNORE_CASE)
+    private val PARTIAL_OPEN_THINK_REGEX = Regex("<think>[\\s\\S]*$", RegexOption.IGNORE_CASE)
     private val ELICITATIONS_GROUP_REGEX = Regex("<ElicitationsGroup\\b[\\s\\S]*?</ElicitationsGroup>\\s*", RegexOption.IGNORE_CASE)
     private val STRAY_ELICITATION_TAG_REGEX = Regex("</?Elicitations?(?:Group)?\\b[^>]*>\\s*", RegexOption.IGNORE_CASE)
     private val TOOL_CALL_BLOCK_REGEX = Regex("<tool_call>\\s*([\\s\\S]*?)\\s*</tool_call>", RegexOption.IGNORE_CASE)
@@ -105,18 +106,16 @@ object TapMindDirectAiFallback {
     fun isFirebaseReady(@Suppress("UNUSED_PARAMETER") context: Context? = null): Boolean = false
 
     fun hasUserDirectApiKey(): Boolean {
-        val current = AiProviderConfigStore.current()
-        return current.mode == AiProviderMode.CUSTOM_BASE_URL ||
-            current.activeProfile().orderedKeysForFailover().isNotEmpty()
+        return AiProviderConfigStore.resolveEndpoint().baseUrl.isNotBlank()
     }
 
     fun shouldPreferDirectUserKey(@Suppress("UNUSED_PARAMETER") context: Context? = null): Boolean = true
 
     fun missingSetupGuidanceHindi(): String =
-        "🔑 Groq API Key सेव नहीं है। Settings (⚙️) में अपनी Groq Key (gsk_...) डालें — TapMind तुरंत चलेगा!"
+        "🌐 Settings (⚙️) में अपना Custom Base URL और Model चुनें — Normal Mode तुरंत चलेगा!"
 
     fun missingGeminiNormalSetupGuidanceHindi(): String =
-        "🔑 Gemini Normal AI Key सेव नहीं है। Settings (⚙️) में Gemini AI चुनकर अपनी Gemini Key (AIza...) डालें — लाइव मॉडल्स तुरंत लोड हो जाएंगे!"
+        "🌐 Settings (⚙️) में अपना Custom Base URL और Model चुनें — TapMind वहीं से अनुरोध भेजेगा!"
 
     internal fun buildGeminiModelsListUrl(apiKey: String): String {
         val encoded = java.net.URLEncoder.encode(apiKey.trim(), "UTF-8")
@@ -129,13 +128,13 @@ object TapMindDirectAiFallback {
         return "${AiProviderConfig.GEMINI_REST_BASE_URL}/models/$cleanModel:generateContent?key=$encoded"
     }
 
-    internal fun buildChatCompletionsUrl(baseUrl: String = AiProviderConfig.GROQ_BASE_URL): String {
-        val clean = baseUrl.trim().trimEnd('/').ifBlank { AiProviderConfig.GROQ_BASE_URL }
+    internal fun buildChatCompletionsUrl(baseUrl: String = AiProviderConfig.CUSTOM_BASE_URL): String {
+        val clean = baseUrl.trim().trimEnd('/').ifBlank { AiProviderConfig.CUSTOM_BASE_URL }
         return if (clean.endsWith("/chat/completions", ignoreCase = true)) clean else "$clean/chat/completions"
     }
 
-    internal fun buildModelsUrl(baseUrl: String = AiProviderConfig.GROQ_BASE_URL): String {
-        val clean = baseUrl.trim().trimEnd('/').ifBlank { AiProviderConfig.GROQ_BASE_URL }
+    internal fun buildModelsUrl(baseUrl: String = AiProviderConfig.CUSTOM_BASE_URL): String {
+        val clean = baseUrl.trim().trimEnd('/').ifBlank { AiProviderConfig.CUSTOM_BASE_URL }
         return when {
             clean.endsWith("/models", ignoreCase = true) -> clean
             clean.endsWith("/chat/completions", ignoreCase = true) ->
@@ -144,7 +143,17 @@ object TapMindDirectAiFallback {
         }
     }
 
-    internal fun buildAudioTranscriptionsUrl(): String = "${AiProviderConfig.GROQ_BASE_URL}/audio/transcriptions"
+    internal fun buildAudioTranscriptionsUrl(baseUrl: String = AiProviderConfig.CUSTOM_BASE_URL): String {
+        val clean = baseUrl.trim().trimEnd('/').ifBlank { AiProviderConfig.CUSTOM_BASE_URL }
+        return when {
+            clean.endsWith("/audio/transcriptions", ignoreCase = true) -> clean
+            clean.endsWith("/chat/completions", ignoreCase = true) ->
+                clean.removeSuffix("/chat/completions") + "/audio/transcriptions"
+            clean.endsWith("/models", ignoreCase = true) ->
+                clean.removeSuffix("/models") + "/audio/transcriptions"
+            else -> "$clean/audio/transcriptions"
+        }
+    }
 
     internal fun stripReasoningThinkTags(raw: String): String {
         var cleaned = THINK_TAG_REGEX.replace(raw, "")
@@ -596,76 +605,43 @@ object TapMindDirectAiFallback {
     }
 
     /**
-     * Resolves the active model for Normal AI & Floating Orb (Groq API, Gemini REST API, or Custom Base URL),
-     * fetching live models when needed (zero hardcoded Normal AI models).
+     * Resolves the active model for Normal AI & Floating Orb strictly from the user's Custom Base URL,
+     * fetching live models from `<baseUrl>/models` when needed.
      */
     suspend fun resolveActiveNormalEndpointModelOrFetchLive(): String = withContext(Dispatchers.IO) {
         val currentCfg = AiProviderConfigStore.current()
         val endpoint = AiProviderConfigStore.resolveEndpoint(currentCfg)
-        if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL && endpoint.selectedModel.isNotBlank()) {
+        if (endpoint.selectedModel.isNotBlank()) {
             return@withContext endpoint.selectedModel
         }
-        val cached = currentCfg.profileFor(endpoint.mode).cachedFetchedModels
-        if (endpoint.selectedModel.isNotBlank() &&
-            (cached.isEmpty() || cached.contains(endpoint.selectedModel))
-        ) {
-            return@withContext endpoint.selectedModel
-        }
+        val cached = currentCfg.customBaseUrlProfile.cachedFetchedModels
         if (cached.isNotEmpty()) {
-            val chosenCached = when (endpoint.mode) {
-                AiProviderMode.CUSTOM_BASE_URL,
-                AiProviderMode.GEMINI_API,
-                AiProviderMode.GEMINI_PLAN_MODE -> endpoint.selectedModel.ifBlank { cached.first() }
-                AiProviderMode.GROQ_API,
-                AiProviderMode.GEMINI_TASK_LIVE -> pickDefaultGroqModel(cached, endpoint.selectedModel)
-            }
+            val chosenCached = cached.first()
             AiProviderConfigStore.updateInMemoryOnly(
                 fetchedModels = cached,
                 selectedModel = chosenCached,
-                targetMode = endpoint.mode
+                targetMode = AiProviderMode.CUSTOM_BASE_URL
             )
             return@withContext chosenCached
         }
-        if (endpoint.mode == AiProviderMode.GROQ_API && endpoint.apiKeys.isEmpty()) {
-            throw IllegalStateException(missingSetupGuidanceHindi())
-        }
-        if (endpoint.mode == AiProviderMode.GEMINI_API && endpoint.apiKeys.isEmpty()) {
-            throw IllegalStateException(missingGeminiNormalSetupGuidanceHindi())
-        }
-        val fetched = if (endpoint.mode == AiProviderMode.GEMINI_API) {
-            fetchGeminiNormalModels(
-                apiKeys = endpoint.apiKeys,
-                selectedKeyIndex = endpoint.selectedKeyIndex
-            )
-        } else {
-            fetchModelsForEndpoint(
-                baseUrl = endpoint.baseUrl,
-                apiKeys = endpoint.apiKeys,
-                selectedKeyIndex = endpoint.selectedKeyIndex,
-                filterGroqChatOnly = (endpoint.mode == AiProviderMode.GROQ_API)
-            )
-        }.getOrElse { err ->
+        val fetched = fetchModelsForEndpoint(
+            baseUrl = endpoint.baseUrl,
+            apiKeys = endpoint.apiKeys,
+            selectedKeyIndex = endpoint.selectedKeyIndex,
+            filterGroqChatOnly = false
+        ).getOrElse { err ->
             throw IllegalStateException(
-                "Live models fetch failed (${endpoint.baseUrl}): ${err.message ?: "Check API key or internet"}",
+                "Live models fetch failed (${endpoint.baseUrl}): ${err.message ?: "Check Base URL or internet"}",
                 err
             )
         }
-        val chosenLive = (
-            when (endpoint.mode) {
-                AiProviderMode.CUSTOM_BASE_URL,
-                AiProviderMode.GEMINI_API,
-                AiProviderMode.GEMINI_PLAN_MODE -> endpoint.selectedModel.ifBlank { fetched.models.firstOrNull().orEmpty() }
-                AiProviderMode.GROQ_API,
-                AiProviderMode.GEMINI_TASK_LIVE -> pickDefaultGroqModel(fetched.models, endpoint.selectedModel)
-            }
-        )
-            .takeIf { it.isNotBlank() }
+        val chosenLive = fetched.models.firstOrNull()?.takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("No live chat models available at ${endpoint.baseUrl}.")
         AiProviderConfigStore.updateInMemoryOnly(
             fetchedModels = fetched.models,
             selectedModel = chosenLive,
             selectedKeyIndex = fetched.activeKeyIndex,
-            targetMode = endpoint.mode
+            targetMode = AiProviderMode.CUSTOM_BASE_URL
         )
         return@withContext chosenLive
     }
@@ -942,7 +918,7 @@ object TapMindDirectAiFallback {
         client: OkHttpClient,
         apiKey: String,
         requestBodyJson: String,
-        baseUrl: String = AiProviderConfig.GROQ_BASE_URL
+        baseUrl: String = AiProviderConfig.CUSTOM_BASE_URL
     ): JSONObject {
         val reqBuilder = Request.Builder()
             .url(buildChatCompletionsUrl(baseUrl))
@@ -965,6 +941,175 @@ object TapMindDirectAiFallback {
             }
             return parseChatCompletionPayload(rawBody)
         }
+    }
+
+    internal fun stripStreamingPreviewTags(raw: String): String {
+        var cleaned = THINK_TAG_REGEX.replace(raw, "")
+        cleaned = PARTIAL_OPEN_THINK_REGEX.replace(cleaned, "")
+        cleaned = ELICITATIONS_GROUP_REGEX.replace(cleaned, "")
+        cleaned = STRAY_ELICITATION_TAG_REGEX.replace(cleaned, "")
+        cleaned = TOOL_CALL_BLOCK_REGEX.replace(cleaned, "")
+        return cleaned.trimStart()
+    }
+
+    /**
+     * Executes `/chat/completions` with real-time Server-Sent Events (SSE) streaming,
+     * invoking [onPartialText] incrementally as chunks arrive while cleanly accumulating `tool_calls`.
+     * Automatically handles standard non-SSE JSON responses when the server returns `application/json`.
+     */
+    internal fun executeGroqChatCompletionSseStream(
+        client: OkHttpClient,
+        apiKey: String,
+        requestBodyJson: String,
+        baseUrl: String = AiProviderConfig.CUSTOM_BASE_URL,
+        onPartialText: (String) -> Unit = {}
+    ): JSONObject {
+        val reqBuilder = Request.Builder()
+            .url(buildChatCompletionsUrl(baseUrl))
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream, application/json")
+            .post(requestBodyJson.toRequestBody(JSON_MEDIA_TYPE))
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isNotBlank()) {
+            reqBuilder.header("Authorization", "Bearer $cleanKey")
+        }
+
+        client.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val rawErr = resp.body?.string().orEmpty()
+                val errMsg = extractGroqErrorMessage(rawErr)
+                throw GroqHttpException(
+                    statusCode = resp.code,
+                    rawBody = rawErr,
+                    message = "HTTP ${resp.code}${if (errMsg.isNotBlank()) ": ${errMsg.take(220)}" else ": ${rawErr.take(180)}"}"
+                )
+            }
+
+            val contentType = resp.header("Content-Type").orEmpty()
+            val body = resp.body ?: throw IOException("Empty response body from AI server")
+            if (!contentType.contains("text/event-stream", ignoreCase = true)) {
+                val firstLine = body.source().readUtf8Line()
+                val looksLikeSse = firstLine?.trimStart()?.startsWith("data:", ignoreCase = true) == true
+                if (!looksLikeSse) {
+                    val rest = runCatching { body.source().readUtf8() }.getOrDefault("")
+                    val fullBody = buildString {
+                        if (firstLine != null) append(firstLine)
+                        if (rest.isNotEmpty()) {
+                            if (firstLine != null) append('\n')
+                            append(rest)
+                        }
+                    }
+                    val parsedJson = parseChatCompletionPayload(fullBody)
+                    val preview = stripStreamingPreviewTags(parseGroqChatResponse(parsedJson).text)
+                    if (preview.isNotBlank()) {
+                        runCatching { onPartialText(preview) }
+                    }
+                    return parsedJson
+                }
+                return consumeSseSource(
+                    firstLine = firstLine,
+                    readNextLine = { body.source().readUtf8Line() },
+                    onPartialText = onPartialText
+                )
+            }
+
+            return consumeSseSource(
+                firstLine = null,
+                readNextLine = { body.source().readUtf8Line() },
+                onPartialText = onPartialText
+            )
+        }
+    }
+
+    private fun consumeSseSource(
+        firstLine: String?,
+        readNextLine: () -> String?,
+        onPartialText: (String) -> Unit
+    ): JSONObject {
+        val contentBuf = StringBuilder()
+        val toolCallDeltas = linkedMapOf<Int, JSONObject>()
+        var lastChunkObj: JSONObject? = null
+        var lastEmittedPreview = ""
+        var pendingFirst = firstLine
+
+        while (true) {
+            val line = if (pendingFirst != null) {
+                val tmp = pendingFirst
+                pendingFirst = null
+                tmp
+            } else {
+                readNextLine()
+            } ?: break
+
+            val cleanLine = line.trim().trimStart('\uFEFF')
+            if (!cleanLine.startsWith("data:", ignoreCase = true)) continue
+            val payload = cleanLine.substring(5).trim()
+            if (payload.isBlank() || payload == "[DONE]") continue
+
+            val chunk = runCatching { JSONObject(payload) }.getOrNull() ?: continue
+            lastChunkObj = chunk
+            val choice = chunk.optJSONArray("choices")?.optJSONObject(0) ?: continue
+            val msg = choice.optJSONObject("message")
+            if (msg != null) {
+                val mContent = msg.optString("content").orEmpty()
+                if (mContent.isNotEmpty()) contentBuf.append(mContent)
+            }
+            val delta = choice.optJSONObject("delta")
+            if (delta != null) {
+                val dContent = delta.optString("content").orEmpty()
+                if (dContent.isNotEmpty()) {
+                    contentBuf.append(dContent)
+                    val preview = stripStreamingPreviewTags(contentBuf.toString())
+                    if (preview.isNotBlank() && preview != lastEmittedPreview) {
+                        lastEmittedPreview = preview
+                        runCatching { onPartialText(preview) }
+                    }
+                }
+                val tcArr = delta.optJSONArray("tool_calls")
+                if (tcArr != null) {
+                    for (i in 0 until tcArr.length()) {
+                        val tcDelta = tcArr.optJSONObject(i) ?: continue
+                        val idx = tcDelta.optInt("index", i)
+                        val acc = toolCallDeltas.getOrPut(idx) {
+                            JSONObject()
+                                .put("type", "function")
+                                .put("function", JSONObject().put("name", "").put("arguments", ""))
+                        }
+                        val idStr = tcDelta.optString("id")
+                        if (idStr.isNotBlank()) acc.put("id", idStr)
+                        val fnDelta = tcDelta.optJSONObject("function")
+                        if (fnDelta != null) {
+                            val accFn = acc.getJSONObject("function")
+                            val fnName = fnDelta.optString("name")
+                            if (fnName.isNotBlank()) {
+                                accFn.put("name", accFn.optString("name") + fnName)
+                            }
+                            val fnArgs = fnDelta.optString("arguments")
+                            if (fnArgs.isNotEmpty()) {
+                                accFn.put("arguments", accFn.optString("arguments") + fnArgs)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (contentBuf.isNotEmpty() || toolCallDeltas.isNotEmpty()) {
+            val msgObj = JSONObject()
+                .put("role", "assistant")
+                .put("content", contentBuf.toString())
+            if (toolCallDeltas.isNotEmpty()) {
+                msgObj.put(
+                    "tool_calls",
+                    JSONArray().apply { toolCallDeltas.values.forEach { put(it) } }
+                )
+            }
+            return JSONObject().put(
+                "choices",
+                JSONArray().put(JSONObject().put("index", 0).put("message", msgObj))
+            )
+        }
+        return lastChunkObj ?: throw IOException("Empty SSE stream from AI server")
     }
 
     class GroqHttpException(
@@ -1267,8 +1412,7 @@ object TapMindDirectAiFallback {
     }
 
     /**
-     * Generates a complete non-streaming text response using the active Normal AI provider
-     * (Gemini Normal REST, Custom Base URL, or Groq `/chat/completions`).
+     * Generates a complete text response strictly through the user's Custom Base URL (`/chat/completions`).
      */
     suspend fun generateTextWithUserKey(
         systemPrompt: String,
@@ -1277,34 +1421,11 @@ object TapMindDirectAiFallback {
         temperature: Double = 0.35
     ): Pair<String, String> = withContext(Dispatchers.IO) {
         val activeEndpoint = AiProviderConfigStore.resolveEndpoint()
-        if (activeEndpoint.mode == AiProviderMode.GEMINI_API) {
-            return@withContext generateTextWithGeminiNormal(
-                systemPrompt = systemPrompt,
-                userPrompt = userPrompt,
-                enableGoogleSearch = enableGoogleSearch,
-                temperature = temperature
-            )
-        }
+        val requestKeys: List<String> = activeEndpoint.apiKeys.ifEmpty { listOf("") }
+        val targetBaseUrl = activeEndpoint.baseUrl
+        val providerPrefix = "SuperAvon ⚡"
 
-        val useCustom = activeEndpoint.mode == AiProviderMode.CUSTOM_BASE_URL
-        val requestKeys: List<String> = if (useCustom) {
-            activeEndpoint.apiKeys.ifEmpty { listOf("") }
-        } else {
-            val groqKeys = AiProviderConfigStore.current().groqProfile.orderedKeysForFailover()
-            if (groqKeys.isEmpty()) {
-                throw IllegalStateException(missingSetupGuidanceHindi())
-            }
-            groqKeys
-        }
-        val targetBaseUrl = if (useCustom) activeEndpoint.baseUrl else AiProviderConfig.GROQ_BASE_URL
-        val providerPrefix = if (useCustom) "SuperAvon ⚡" else "Groq ⚡"
-
-        var modelId = if (useCustom) {
-            resolveActiveNormalEndpointModelOrFetchLive()
-        } else {
-            resolveActiveGroqModelOrFetchLive()
-        }
-        var recoveredUnavailableModel = false
+        val modelId = resolveActiveNormalEndpointModelOrFetchLive()
         val toolsArray = if (enableGoogleSearch) {
             JSONArray().put(
                 JSONObject()
@@ -1348,11 +1469,14 @@ object TapMindDirectAiFallback {
                 }
 
                 var allowTools = toolsArray != null
+                var includeTemperature = true
                 for (round in 0..3) {
                     val bodyObj = JSONObject().apply {
                         put("model", modelId)
                         put("messages", messages)
-                        put("temperature", temperature)
+                        if (includeTemperature) {
+                            put("temperature", temperature)
+                        }
                         put("stream", false)
                         if (allowTools && toolsArray != null) {
                             put("tools", toolsArray)
@@ -1368,19 +1492,14 @@ object TapMindDirectAiFallback {
                             baseUrl = targetBaseUrl
                         )
                     } catch (httpErr: GroqHttpException) {
-                        if (!useCustom && isModelUnavailableError(httpErr) && !recoveredUnavailableModel) {
-                            val replacement = recoverLiveModelAfterModelNotFound(key, modelId)
-                            if (!replacement.isNullOrBlank()) {
-                                modelId = replacement
-                                recoveredUnavailableModel = true
-                                continue
-                            }
-                        }
-                        if (httpErr.statusCode == 400 && allowTools &&
-                            (httpErr.rawBody.contains("tool", ignoreCase = true) ||
-                                httpErr.rawBody.contains("function", ignoreCase = true))
+                        if (allowTools &&
+                            (httpErr.statusCode in setOf(400, 422, 500, 502, 503))
                         ) {
                             allowTools = false
+                            continue
+                        }
+                        if (!allowTools && includeTemperature && httpErr.statusCode == 400) {
+                            includeTemperature = false
                             continue
                         }
                         throw httpErr
@@ -1439,10 +1558,10 @@ object TapMindDirectAiFallback {
                 throw ce
             } catch (t: Throwable) {
                 lastError = t
-                Log.w(TAG, "Groq ($modelId) text failed: ${t.message}")
+                Log.w(TAG, "Custom Base URL ($modelId) text failed: ${t.message}")
             }
         }
-        throw lastError ?: IOException("Groq ($modelId) request failed")
+        throw lastError ?: IOException("Custom Base URL ($modelId) request failed")
     }
 
     private fun extensionForAudioMime(mimeType: String): String = when {
@@ -1454,42 +1573,41 @@ object TapMindDirectAiFallback {
         else -> "m4a"
     }
 
-    private fun fetchLiveWhisperModelsSync(apiKey: String): List<String> {
+    private fun fetchLiveWhisperModelsSync(baseUrl: String, apiKey: String): List<String> {
         if (cachedLiveWhisperModels.isNotEmpty()) return cachedLiveWhisperModels
-        val req = Request.Builder()
-            .url(buildModelsUrl())
-            .header("Authorization", "Bearer ${apiKey.trim()}")
+        val reqBuilder = Request.Builder()
+            .url(buildModelsUrl(baseUrl))
             .header("Accept", "application/json")
             .get()
-            .build()
-        restHttpClient.newCall(req).execute().use { resp ->
+        if (apiKey.isNotBlank()) {
+            reqBuilder.header("Authorization", "Bearer ${apiKey.trim()}")
+        }
+        restHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw GroqHttpException(
-                    statusCode = resp.code,
-                    rawBody = raw,
-                    message = "HTTP ${resp.code}: ${extractGroqErrorMessage(raw).ifBlank { raw.take(160) }}"
-                )
+                return listOf("whisper-1")
             }
             val allIds = parseAllActiveGroqModelIds(raw)
-            val whisperIds = allIds.filter { it.contains("whisper", ignoreCase = true) }
-                .sortedWith(compareByDescending<String> { it.contains("turbo", ignoreCase = true) }.thenBy { it })
-            cachedLiveWhisperModels = whisperIds
-            return whisperIds
+            val whisperIds = allIds.filter {
+                it.contains("whisper", ignoreCase = true) ||
+                    it.contains("transcribe", ignoreCase = true)
+            }.sortedWith(compareByDescending<String> { it.contains("turbo", ignoreCase = true) }.thenBy { it })
+            val finalIds = whisperIds.ifEmpty { listOf("whisper-1") }
+            cachedLiveWhisperModels = finalIds
+            return finalIds
         }
     }
 
-    private suspend fun transcribeAudioFileWithGroqWhisper(
+    private suspend fun transcribeAudioFileWithCustomEndpoint(
+        baseUrl: String,
         apiKey: String,
         audioFile: File,
         mimeType: String
     ): String {
         val ext = extensionForAudioMime(mimeType)
         val audioMediaType = mimeType.ifBlank { "audio/mp4" }.toMediaType()
-        val whisperModels = fetchLiveWhisperModelsSync(apiKey)
-        if (whisperModels.isEmpty()) {
-            throw IOException("No live Whisper transcription model available on this Groq API key.")
-        }
+        val whisperModels = runCatching { fetchLiveWhisperModelsSync(baseUrl, apiKey) }
+            .getOrDefault(listOf("whisper-1"))
         var lastErr: Throwable? = null
         for (whisperModel in whisperModels) {
             for (attempt in 0..1) {
@@ -1506,13 +1624,14 @@ object TapMindDirectAiFallback {
                         .addFormDataPart("temperature", "0")
                         .build()
 
-                    val req = Request.Builder()
-                        .url(buildAudioTranscriptionsUrl())
-                        .header("Authorization", "Bearer ${apiKey.trim()}")
+                    val reqBuilder = Request.Builder()
+                        .url(buildAudioTranscriptionsUrl(baseUrl))
                         .post(multipart)
-                        .build()
+                    if (apiKey.isNotBlank()) {
+                        reqBuilder.header("Authorization", "Bearer ${apiKey.trim()}")
+                    }
 
-                    pdfRestHttpClient.newCall(req).execute().use { resp ->
+                    pdfRestHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                         val rawBody = resp.body?.string().orEmpty().trim()
                         if (!resp.isSuccessful) {
                             val retryAfterSec = resp.header("retry-after")?.toLongOrNull()?.coerceIn(1L, 12L)
@@ -1520,7 +1639,7 @@ object TapMindDirectAiFallback {
                             val err = GroqHttpException(
                                 statusCode = resp.code,
                                 rawBody = rawBody,
-                                message = "Whisper HTTP ${resp.code}: ${errMsg.ifBlank { rawBody.take(180) }}"
+                                message = "Audio HTTP ${resp.code}: ${errMsg.ifBlank { rawBody.take(180) }}"
                             )
                             if (resp.code == 429 && attempt == 0) {
                                 delay((retryAfterSec ?: 2L) * 1000L)
@@ -1537,7 +1656,7 @@ object TapMindDirectAiFallback {
                     throw ce
                 } catch (t: Throwable) {
                     lastErr = t
-                    Log.w(TAG, "Groq Whisper ($whisperModel attempt ${attempt + 1}) failed: ${t.message}")
+                    Log.w(TAG, "Custom Base URL audio ($whisperModel attempt ${attempt + 1}) failed: ${t.message}")
                     if (t is GroqHttpException && (t.statusCode == 401 || t.statusCode == 403)) {
                         throw t
                     }
@@ -1547,50 +1666,43 @@ object TapMindDirectAiFallback {
                 }
             }
         }
-        throw lastErr ?: IOException("Groq Whisper transcription failed")
+        throw lastErr ?: IOException("Audio transcription failed on ${buildAudioTranscriptionsUrl(baseUrl)}")
     }
 
     /**
-     * Transcribes a single audio file/chunk directly via disk-streaming multipart upload (ZERO OOM)
-     * using live Groq Whisper with multi-key failover & rate-limit retry.
+     * Transcribes a single audio file/chunk strictly via the user's Custom Base URL `/audio/transcriptions`.
      */
     suspend fun transcribeAudioFileWithUserKey(
         audioFile: File,
         mimeType: String
     ): Pair<String, String> = withContext(Dispatchers.IO) {
-        val groqKeys = AiProviderConfigStore.current().groqProfile.orderedKeysForFailover()
-        if (groqKeys.isEmpty()) {
-            throw IllegalStateException(missingSetupGuidanceHindi())
-        }
+        val endpoint = AiProviderConfigStore.resolveEndpoint()
+        val requestKeys = endpoint.apiKeys.ifEmpty { listOf("") }
         var lastErr: Throwable? = null
-        for (key in groqKeys) {
+        for (key in requestKeys) {
             currentCoroutineContext().ensureActive()
             try {
-                val transcript = transcribeAudioFileWithGroqWhisper(
+                val transcript = transcribeAudioFileWithCustomEndpoint(
+                    baseUrl = endpoint.baseUrl,
                     apiKey = key,
                     audioFile = audioFile,
                     mimeType = mimeType
                 )
-                val usedWhisper = cachedLiveWhisperModels.firstOrNull().orEmpty().ifBlank { "whisper" }
+                val usedWhisper = cachedLiveWhisperModels.firstOrNull().orEmpty().ifBlank { "whisper-1" }
                 return@withContext transcript to usedWhisper
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 lastErr = t
-                Log.w(TAG, "Groq Whisper key failover: ${t.message}")
+                Log.w(TAG, "Custom Base URL audio key failover: ${t.message}")
             }
         }
         throw IllegalStateException(
-            "Audio transcription failed on Groq Whisper: ${lastErr?.message ?: "Check Groq API key"}"
+            "Audio transcription failed on Custom Base URL (${endpoint.baseUrl}): ${lastErr?.message ?: "Endpoint unreachable"}"
         )
     }
 
-    fun hasAnyAudioTranscriptionKey(): Boolean {
-        val cfg = AiProviderConfigStore.current()
-        return cfg.groqProfile.orderedKeysForFailover().isNotEmpty() ||
-            cfg.geminiNormalProfile.orderedKeysForFailover().isNotEmpty() ||
-            cfg.geminiTaskProfile.orderedKeysForFailover().isNotEmpty()
-    }
+    fun hasAnyAudioTranscriptionKey(): Boolean = hasUserDirectApiKey()
 
     internal fun buildGeminiAudioTranscriptionBodyJson(
         audioBase64: String,
@@ -1631,170 +1743,54 @@ object TapMindDirectAiFallback {
             .toString()
     }
 
-    private suspend fun transcribeAudioFileWithGemini(
-        audioFile: File,
-        mimeType: String,
-        languageTag: String = "hi-IN"
-    ): Pair<String, String> = withContext(Dispatchers.IO) {
-        val cfg = AiProviderConfigStore.current()
-        val geminiKeys = cfg.geminiNormalProfile.orderedKeysForFailover()
-            .ifEmpty { cfg.geminiTaskProfile.orderedKeysForFailover() }
-        if (geminiKeys.isEmpty()) {
-            throw IllegalStateException(missingGeminiNormalSetupGuidanceHindi())
-        }
-        var modelId = cfg.geminiNormalProfile.selectedModel.trim()
-        if (modelId.isBlank()) {
-            val fetched = fetchGeminiNormalModels(geminiKeys, 0).getOrNull()
-            modelId = fetched?.models?.firstOrNull {
-                it.contains("flash", ignoreCase = true)
-            } ?: fetched?.models?.firstOrNull().orEmpty()
-        }
-        if (modelId.isBlank()) {
-            throw IllegalStateException("No live Gemini model available for audio transcription.")
-        }
-
-        val audioBytes = audioFile.readBytes()
-        val audioB64 = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
-        val reqBody = buildGeminiAudioTranscriptionBodyJson(
-            audioBase64 = audioB64,
-            mimeType = mimeType,
-            languageTag = languageTag
-        )
-        var recoveredUnavailable = false
-        var lastErr: Throwable? = null
-        for (key in geminiKeys) {
-            currentCoroutineContext().ensureActive()
-            for (attempt in 0..1) {
-                try {
-                    val respJson = try {
-                        executeGeminiNormalGenerateContent(
-                            client = pdfRestHttpClient,
-                            apiKey = key,
-                            modelId = modelId,
-                            requestBodyJson = reqBody
-                        )
-                    } catch (httpErr: GroqHttpException) {
-                        if (isModelUnavailableError(httpErr) && !recoveredUnavailable) {
-                            val fetched = fetchGeminiNormalModels(listOf(key), 0).getOrNull()
-                            val replacement = fetched?.models?.firstOrNull { !it.equals(modelId, ignoreCase = true) }
-                                ?: fetched?.models?.firstOrNull()
-                            if (!replacement.isNullOrBlank()) {
-                                modelId = replacement
-                                recoveredUnavailable = true
-                                continue
-                            }
-                        }
-                        if (httpErr.statusCode == 429 && attempt == 0) {
-                            delay(1_500L)
-                            continue
-                        }
-                        throw httpErr
-                    }
-                    val parsed = parseGeminiNormalResponse(respJson)
-                    return@withContext parsed.text.trim() to "Gemini ${AiProviderConfig.shortModelDisplayName(modelId)}"
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    lastErr = t
-                    Log.w(TAG, "Gemini audio transcription failed ($modelId): ${t.message}")
-                    if (t is GroqHttpException && (t.statusCode == 401 || t.statusCode == 403)) {
-                        break
-                    }
-                    break
-                }
-            }
-        }
-        throw IllegalStateException("Audio transcription failed on Gemini: ${lastErr?.message ?: "Check Gemini API key"}")
-    }
-
-    /**
-     * Transcribes Push-to-Talk audio seamlessly across Groq Whisper and Gemini REST audio input
-     * so voice capture works regardless of which Normal Mode AI provider the user selected.
-     */
     suspend fun transcribePushToTalkAudioFile(
         audioFile: File,
         mimeType: String,
-        languageTag: String = "hi-IN"
-    ): Pair<String, String> = withContext(Dispatchers.IO) {
-        val cfg = AiProviderConfigStore.current()
-        val hasGroq = cfg.groqProfile.orderedKeysForFailover().isNotEmpty()
-        val hasGemini = cfg.geminiNormalProfile.orderedKeysForFailover().isNotEmpty() ||
-            cfg.geminiTaskProfile.orderedKeysForFailover().isNotEmpty()
-
-        val preferGeminiFirst = cfg.mode == AiProviderMode.GEMINI_API && hasGemini
-        val attempts: List<suspend () -> Pair<String, String>> = buildList {
-            if (preferGeminiFirst) {
-                add { transcribeAudioFileWithGemini(audioFile, mimeType, languageTag) }
-                if (hasGroq) add { transcribeAudioFileWithUserKey(audioFile, mimeType) }
-            } else {
-                if (hasGroq) add { transcribeAudioFileWithUserKey(audioFile, mimeType) }
-                if (hasGemini) add { transcribeAudioFileWithGemini(audioFile, mimeType, languageTag) }
-            }
-        }
-        if (attempts.isEmpty()) {
-            throw IllegalStateException(missingSetupGuidanceHindi())
-        }
-        var lastErr: Throwable? = null
-        for (attempt in attempts) {
-            currentCoroutineContext().ensureActive()
-            try {
-                val res = attempt()
-                return@withContext res
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                lastErr = t
-                Log.w(TAG, "Push-to-Talk transcription attempt failed, trying fallback: ${t.message}")
-            }
-        }
-        throw lastErr ?: IllegalStateException("Voice transcription failed")
-    }
+        @Suppress("UNUSED_PARAMETER") languageTag: String = "hi-IN"
+    ): Pair<String, String> = transcribeAudioFileWithUserKey(audioFile, mimeType)
 
     /**
-     * Synthesizes structured Notes JSON from text/transcript via `pdfRestHttpClient` (240s timeout)
-     * with automatic 404 model recovery & 429 rate-limit retry/failover.
+     * Synthesizes structured Notes JSON from text/transcript strictly via the user's Custom Base URL.
      */
     suspend fun synthesizeNotesChunkWithUserKey(
         systemPrompt: String,
         userContent: String,
         temperature: Double = 0.25
     ): Pair<String, String> = withContext(Dispatchers.IO) {
-        val groqKeys = AiProviderConfigStore.current().groqProfile.orderedKeysForFailover()
-        if (groqKeys.isEmpty()) {
-            throw IllegalStateException(missingSetupGuidanceHindi())
-        }
-        var modelId = resolveActiveGroqModelOrFetchLive()
-        var recoveredUnavailable = false
+        val endpoint = AiProviderConfigStore.resolveEndpoint()
+        val requestKeys = endpoint.apiKeys.ifEmpty { listOf("") }
+        val modelId = resolveActiveNormalEndpointModelOrFetchLive()
         var lastErr: Throwable? = null
 
-        for (key in groqKeys) {
+        for (key in requestKeys) {
             currentCoroutineContext().ensureActive()
+            var includeTemperature = true
             for (attempt in 0..1) {
                 try {
                     val messages = JSONArray()
                         .put(JSONObject().put("role", "system").put("content", systemPrompt))
                         .put(JSONObject().put("role", "user").put("content", userContent))
 
-                    val bodyObj = JSONObject()
-                        .put("model", modelId)
-                        .put("messages", messages)
-                        .put("temperature", temperature)
-                        .put("stream", false)
+                    val bodyObj = JSONObject().apply {
+                        put("model", modelId)
+                        put("messages", messages)
+                        if (includeTemperature) {
+                            put("temperature", temperature)
+                        }
+                        put("stream", false)
+                    }
 
                     val respJson = try {
                         executeGroqChatCompletion(
                             client = pdfRestHttpClient,
                             apiKey = key,
-                            requestBodyJson = bodyObj.toString()
+                            requestBodyJson = bodyObj.toString(),
+                            baseUrl = endpoint.baseUrl
                         )
                     } catch (httpErr: GroqHttpException) {
-                        if (isModelUnavailableError(httpErr) && !recoveredUnavailable) {
-                            val replacement = recoverLiveModelAfterModelNotFound(key, modelId)
-                            if (!replacement.isNullOrBlank()) {
-                                modelId = replacement
-                                recoveredUnavailable = true
-                                continue
-                            }
+                        if (httpErr.statusCode == 400 && includeTemperature) {
+                            includeTemperature = false
+                            continue
                         }
                         if (httpErr.statusCode == 429 && attempt == 0) {
                             delay(2_200L)
@@ -1805,23 +1801,23 @@ object TapMindDirectAiFallback {
 
                     val parsed = parseGroqChatResponse(respJson)
                     if (parsed.text.isNotBlank()) {
-                        return@withContext parsed.text to "Groq Whisper + ${AiProviderConfig.shortModelDisplayName(modelId)}"
+                        return@withContext parsed.text to "SuperAvon + ${AiProviderConfig.shortModelDisplayName(modelId)}"
                     }
-                    throw IOException("Empty Notes PDF response from Groq ($modelId)")
+                    throw IOException("Empty Notes PDF response from ${endpoint.baseUrl} ($modelId)")
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
                     lastErr = t
-                    Log.w(TAG, "Groq Notes synthesis failed ($modelId): ${t.message}")
+                    Log.w(TAG, "Custom Base URL Notes synthesis failed ($modelId): ${t.message}")
                     break
                 }
             }
         }
-        throw lastErr ?: IOException("Notes PDF synthesis failed on Groq ($modelId)")
+        throw lastErr ?: IOException("Notes PDF synthesis failed on ${endpoint.baseUrl} ($modelId)")
     }
 
     /**
-     * Backward-compatible audio-to-notes entry point delegating to disk-streaming Whisper + Groq synthesis.
+     * Backward-compatible audio-to-notes entry point delegating to disk-streaming Custom Base URL synthesis.
      */
     suspend fun analyzeAudioWithUserKey(
         audioBytes: ByteArray,

@@ -390,7 +390,7 @@ class AndroidTtsProvider(
             }
             val wavBytes = tempWav.readBytes()
             val wavInfo: ParsedWavPcm = TapMindBandAudioEngine.parseWavHeader(wavBytes) ?: return false
-            return playWavPcmStrictlyOnBand(wavBytes, wavInfo, epoch, onAudioStarted)
+            return playWavPcmStrictlyOnBand(wavBytes, wavInfo, epoch, onAudioStarted, spokenText = chunk)
         } finally {
             runCatching { tempWav.delete() }
         }
@@ -400,7 +400,8 @@ class AndroidTtsProvider(
         wavBytes: ByteArray,
         wavInfo: ParsedWavPcm,
         epoch: Long,
-        onAudioStarted: () -> Unit
+        onAudioStarted: () -> Unit,
+        spokenText: String = ""
     ): Boolean {
         val channelMask = if (wavInfo.channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val encoding = if (wavInfo.bitsPerSample == 8) AudioFormat.ENCODING_PCM_8BIT else AudioFormat.ENCODING_PCM_16BIT
@@ -435,6 +436,7 @@ class AndroidTtsProvider(
         }
 
         activeAudioTrack = track
+        LiveFeedbackAcoustics.start(spokenText)
         return try {
             track.play()
             onAudioStarted()
@@ -470,6 +472,7 @@ class AndroidTtsProvider(
         } catch (_: Throwable) {
             false
         } finally {
+            LiveFeedbackAcoustics.stop()
             if (activeAudioTrack === track) activeAudioTrack = null
             releaseTrackSafely(track)
         }
@@ -630,7 +633,7 @@ class VoiceAssistantEngine(
         private const val RETRY_IDLE_BACKOFF_MS = 80L
         private const val POST_TTS_MIC_RESUME_MS = 80L
         private const val DUPLICATE_UTTERANCE_WINDOW_MS = 2_400L
-        private const val SELF_ECHO_WINDOW_MS = 1_450L
+        private const val SELF_ECHO_WINDOW_MS = 2_000L
         private const val END_OF_SPEECH_WATCHDOG_MS = 7_000L
         private const val PENDING_REPLY_NOTICE_MS = 8_000L
         private const val REPLY_TIMEOUT_RECOVERY_MS = 24_000L
@@ -1543,6 +1546,7 @@ class VoiceAssistantEngine(
                 onStart = {
                     ai.skydive.agent.core.SpeechExpression.update(cleaned)
                     lastSpokenText = cleaned
+                    LiveFeedbackAcoustics.recordSpokenUtterance(cleaned)
                     JarvisSessionManager.transitionTo(JarvisSessionState.SPEAKING)
                     McpState.setCaption(cleaned)
                     // Start real-time hardware AEC voice barge-in monitoring while JARVIS speaks!
@@ -1804,7 +1808,7 @@ class VoiceAssistantEngine(
                 }
                 return
             }
-            if (voicePipeline.isSpeaking()) return
+            if (voicePipeline.isSpeaking() || isLikelySelfEcho(partial)) return
             if (partial.length >= 2) {
                 lastPartialTranscript = partial
                 JarvisSessionManager.transitionTo(JarvisSessionState.RECOGNIZING_SPEECH)
@@ -1927,17 +1931,24 @@ class VoiceAssistantEngine(
     }.getOrDefault(false)
 
     private fun isLikelySelfEcho(candidate: String): Boolean {
-        val prev = lastSpokenText
-        if (prev.isBlank() || (!voicePipeline.isSpeaking() && System.currentTimeMillis() - lastSpokenEndedAtMs > SELF_ECHO_WINDOW_MS)) return false
         if (isHeadsetConnected()) return false
+        val speakingOrTail = voicePipeline.isSpeaking() ||
+            (lastSpokenEndedAtMs > 0L && System.currentTimeMillis() - lastSpokenEndedAtMs <= SELF_ECHO_WINDOW_MS)
+        if (LiveFeedbackAcoustics.isLikelySelfEcho(candidate, btOrSpeakerActive = speakingOrTail)) {
+            return true
+        }
+        val prev = lastSpokenText
+        if (prev.isBlank() || !speakingOrTail) return false
         val normCand = candidate.trim().lowercase(Locale.US)
-        if (IMPERATIVE_PREFIXES.any { normCand.startsWith(it) }) return false
-        val cWords = normCand.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length >= 3 }.toSet()
+        if (IMPERATIVE_PREFIXES.any { normCand.startsWith(it) } && !prev.lowercase(Locale.US).contains(normCand)) {
+            return false
+        }
+        val cWords = normCand.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length >= 2 }.toSet()
         if (cWords.isEmpty()) return false
-        val pWords = prev.lowercase(Locale.US).split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length >= 3 }.toSet()
+        val pWords = prev.lowercase(Locale.US).split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length >= 2 }.toSet()
         if (pWords.isEmpty()) return false
         val overlap = cWords.count { it in pWords }.toFloat() / cWords.size.toFloat()
-        return overlap >= 0.84f
+        return overlap >= 0.70f
     }
 
     internal fun handleSpokenText(utterance: String, isFinal: Boolean = true) {
