@@ -177,25 +177,12 @@ class JarvisLiveAudioEngine(
         private const val MAX_RECONNECT_ATTEMPTS = 24
 
         /**
-         * Ordered Gemini Live model chain: official Google AI Studio GA Live models first
-         * (`gemini-3.8-live`, `gemini-3.8-live-extended-thinking`, `gemini-3.5-transcribe-live`),
-         * with preview native-audio fallbacks if a key/region hasn't enabled the GA model yet.
+         * Strict single-model Gemini Live policy (`gemini-live-1`) with zero fallback.
          */
-        val LIVE_MODEL_CHAIN: List<String> = listOf(
-            "gemini-3.8-live",
-            "gemini-3.8-live-extended-thinking",
-            "gemini-3.5-transcribe-live",
-            "gemini-3.1-flash-live-preview",
-            "gemini-2.5-flash-native-audio-preview-12-2025"
-        )
+        val LIVE_MODEL_CHAIN: List<String> = listOf("gemini-live-1")
 
         internal fun friendlyModelDisplay(model: String): String = when (model.trim().lowercase()) {
-            "gemini-3.8-live" -> "Gemini 3.8 Live"
-            "gemini-3.8-live-extended-thinking" -> "Gemini 3.8 Live Thinking"
-            "gemini-3.5-transcribe-live" -> "Gemini 3.5 Transcribe Live"
-            "gemini-live-duplex-1" -> "Gemini Live Duplex 1"
             "gemini-live-1" -> "Gemini Live 1"
-            "gemini-3.1-flash-live-preview" -> "Gemini 3.1 Live"
             else -> model.removePrefix("models/")
         }
 
@@ -208,31 +195,12 @@ class JarvisLiveAudioEngine(
         }.toString()
 
         /**
-         * Orders candidate models for `BidiGenerateContent`:
-         * - Prefers official Google AI Studio GA Bidi models (`gemini-3.8-live`,
-         *   `gemini-3.8-live-extended-thinking`) ahead of preview native-audio fallbacks.
+         * Strict single-model Bidi candidate ordering: always uses `gemini-live-1` only (no fallback).
          */
-        internal fun bidiCandidateOrder(configuredModel: String, reconnectModel: String? = null): List<String> {
-            val preferred = listOf(
-                "gemini-3.8-live",
-                "gemini-3.8-live-extended-thinking",
-                "gemini-3.1-flash-live-preview",
-                "gemini-2.5-flash-native-audio-preview-12-2025"
-            )
-            return buildList {
-                if (!reconnectModel.isNullOrBlank() && reconnectModel !in bidiRejectedModels) add(reconnectModel)
-                if (GeminiLiveWebSocketClient.supportsLiveWebSocket(configuredModel) &&
-                    !configuredModel.equals("gemini-live-duplex-1", ignoreCase = true) &&
-                    configuredModel !in bidiRejectedModels && configuredModel !in this
-                ) {
-                    add(configuredModel)
-                }
-                for (m in preferred) {
-                    if (m !in bidiRejectedModels && m !in this) add(m)
-                }
-                if (isEmpty()) addAll(preferred)
-            }
-        }
+        internal fun bidiCandidateOrder(
+            @Suppress("UNUSED_PARAMETER") configuredModel: String,
+            @Suppress("UNUSED_PARAMETER") reconnectModel: String? = null
+        ): List<String> = listOf("gemini-live-1")
 
         internal fun isNativeAudioOnlyModel(model: String): Boolean {
             val low = model.trim().lowercase(java.util.Locale.US)
@@ -248,7 +216,8 @@ class JarvisLiveAudioEngine(
             voiceName: String,
             voiceMode: LiveVoiceMode,
             toolsPayload: JsonArray,
-            resumptionHandle: String? = null
+            resumptionHandle: String? = null,
+            allowBargeInInterruption: Boolean = true
         ): String {
             val fullModel = if (model.startsWith("models/")) model else "models/$model"
             val modality = if (voiceMode == LiveVoiceMode.GEMINI_NATIVE_AUDIO || isNativeAudioOnlyModel(model)) {
@@ -274,12 +243,15 @@ class JarvisLiveAudioEngine(
                             })
                         }
                     })
-                    // Fast conversational VAD paired with strict local RMS+ZCR noise gate + audioStreamEnd
+                    // Fast conversational VAD paired with DSP VocalNoiseSuppressor + generous pause margins + audioStreamEnd
                     put("realtimeInputConfig", buildJsonObject {
-                        put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
+                        put(
+                            "activityHandling",
+                            if (allowBargeInInterruption) "START_OF_ACTIVITY_INTERRUPTS" else "NO_INTERRUPTION"
+                        )
                         put("automaticActivityDetection", buildJsonObject {
                             put("disabled", false)
-                            put("prefixPaddingMs", 60)
+                            put("prefixPaddingMs", 140)
                             put("silenceDurationMs", JarvisLoudAudioEngine.HANGOVER_FRAMES * 20)
                             put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
                             put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
@@ -1092,26 +1064,14 @@ class JarvisLiveAudioEngine(
             "\nThe desktop bridge is optional. Use open_app, open_url, play_on_youtube and native phone tools directly, regardless of desktop status. Never infer that the phone has no connection, the server is offline or the user must tap Resume from the desktop's absence. Respect an explicit user pause and stop. Report only observed results. Never search the web with a private desktop task. Use search_realtime_web only for a separate public query." +
             "\nWhenever the user corrects a wrong tap or says not to repeat a mistake, IMMEDIATELY call learn_mistake_rule(app_package, user_goal, wrong_target, correct_target, rule_summary)." +
             "\nNever say that a tap, dial or message happened unless the phone confirms it. A Jarvis approval is not a WhatsApp or Android prompt. While working on a task you may talk casually and naturally with brief progress updates; only go quiet when the user asks you to be quiet (e.g. 'चुप हो जाओ' / 'silent हो जाओ') or stops speaking. Never narrate guesses; give the accurate result in the speaker's language once confirmed." +
+            "\nSPEAKER_ISOLATION: Focus ONLY on the clear foreground primary user speaking directly into the microphone. Completely ignore faint/distant background voices, other people talking in the room, TV/radio chatter, or ambient noise — treat only foreground directed speech as user turns." +
             "\nFor visual explanations call show_visual_explanation with the exact spoken question and explain the concept aloud. Only use show_visual_lesson for explicit cards or practice decks. Never substitute cards for a requested visual." +
             ai.skydive.agent.automation.MistakeRuleEngine.formatActiveRulesForPrompt(
                 ai.skydive.agent.accessibility.SkydiveAccessibilityService.foregroundPackage()
             ).let { if (it.isNotEmpty()) "\n$it" else "" }
         val toolsPayload = prebuiltToolsPayload
         val uri = URI("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
-        val discovered = try {
-            ai.skydive.agent.brain.GeminiModelDiscovery.liveModels(activeApiKey)
-        } catch (cancel: kotlinx.coroutines.CancellationException) {
-            throw cancel
-        } catch (error: Exception) {
-            lastErrorMessage = error.message?.takeIf { it.startsWith("Gemini models HTTP") } ?: "Gemini Live model discovery unavailable."
-            return false
-        }
-        if (discovered.isEmpty()) {
-            lastErrorMessage = "No Gemini Live model was found for this key."
-            return false
-        }
-        val candidateModels = if (isReconnect && activeModel in discovered)
-            listOf(activeModel) + discovered.filterNot { it == activeModel } else discovered
+        val candidateModels = LIVE_MODEL_CHAIN
 
         for (model in candidateModels) {
             if (userClosed.get() || sessionSeq.get() != mySeq) return false
@@ -1159,7 +1119,8 @@ class JarvisLiveAudioEngine(
                 voiceName = activeGeminiVoice,
                 voiceMode = activeVoiceMode,
                 toolsPayload = toolsPayload,
-                resumptionHandle = if (isReconnect) lastResumptionHandle else null
+                resumptionHandle = if (isReconnect) lastResumptionHandle else null,
+                allowBargeInInterruption = !com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex()
             )
             if (!socket.sendText(setupJson)) {
                 socket.abortNow()
@@ -1243,6 +1204,9 @@ class JarvisLiveAudioEngine(
                         }
                     },
                     onLocalBargeInDetected = {
+                        if (com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex()) {
+                            return@startAudioPipeline
+                        }
                         if (sessionSeq.get() == mySeq && !muted.get()) {
                             JarvisSessionManager.onBargeInTriggered()
                             interruptSpeech()
@@ -1352,8 +1316,12 @@ class JarvisLiveAudioEngine(
 
         // Handle real-time Server Content (audio PCM, transcripts, barge-in, turn complete)
         root["serverContent"]?.jsonObject?.let { sc ->
-            if (sc["interrupted"]?.jsonPrimitive?.booleanOrNull == true &&
-                !LaunchAudioProtection.suppressInterruption()) {
+            val strictHalfDuplexSpeaking = com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex() &&
+                (loudAudio.isSpeakerPhysicallyPlaying() || _state.value == LiveEngineState.SPEAKING)
+            if (!strictHalfDuplexSpeaking &&
+                sc["interrupted"]?.jsonPrimitive?.booleanOrNull == true &&
+                !LaunchAudioProtection.suppressInterruption()
+            ) {
                 val locallyInterrupted = replyGate.discard(android.os.SystemClock.elapsedRealtime())
                 replyGate.reset()
                 McpState.stopLocalFeedback()
@@ -1383,7 +1351,7 @@ class JarvisLiveAudioEngine(
 
             val speakerEchoActive = loudAudio.isSpeakerPhysicallyPlaying() || LiveFeedbackAcoustics.audible()
             sc["interimInputTranscription"]?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
-                ?.takeIf { it.isNotBlank() }
+                ?.takeIf { it.isNotBlank() && !strictHalfDuplexSpeaking }
                 ?.let { interim ->
                     if (!LiveFeedbackAcoustics.isLikelySelfEcho(interim, btOrSpeakerActive = speakerEchoActive)) {
                         McpState.setCaption(interim.takeLast(140))
@@ -1391,7 +1359,7 @@ class JarvisLiveAudioEngine(
                 }
 
             sc["inputTranscription"]?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
-                ?.takeIf { it.isNotEmpty() }
+                ?.takeIf { it.isNotEmpty() && !strictHalfDuplexSpeaking }
                 ?.let { chunk ->
                     val (liveText, ignoredEcho) = synchronized(transcriptLock) {
                         val candidateCombined = (userTranscriptBuf.toString() + chunk).trim()
@@ -1530,7 +1498,32 @@ class JarvisLiveAudioEngine(
                     }
                 }
                 if (!screenHandled.get()) {
-                    if (completedInput.isNotEmpty() && !routeScreen(completedInput, mySeq, allowApproval = inputFinished.get() || sc["modelTurn"] != null) && handlePresentation(completedInput)) return
+                    if (completedInput.isNotEmpty() &&
+                        !routeScreen(completedInput, mySeq, allowApproval = inputFinished.get() || sc["modelTurn"] != null) &&
+                        handlePresentation(completedInput)
+                    ) {
+                        return
+                    }
+                    val isTaskModeNow = com.example.agent.AgentRuntimeState.state.value.activeAppMode ==
+                        com.example.agent.TapMindAppMode.TASK_MODE
+                    if (isTaskModeNow &&
+                        completedInput.isNotEmpty() &&
+                        !screenHandled.get() &&
+                        com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore(completedInput) &&
+                        screenHandled.compareAndSet(false, true)
+                    ) {
+                        localHandled.set(true)
+                        McpState.stopLocalFeedback()
+                        flushSpeakerPlayback()
+                        if (activeVoiceMode == LiveVoiceMode.GEMINI_TEXT_WITH_CARTESIA) resetCartesiaPipeline()
+                        McpState.recordLocalExchange(completedInput, "TapMind Core ⚡", "voice")
+                        McpState.appendLog("TapMind Core delegated from Gemini Live 1: ${completedInput.take(64)}")
+                        com.example.agent.TapMindAgentService.startOrCoordinateTaskFromDeepX(
+                            context = appContext,
+                            userCommand = completedInput,
+                            fromVoice = true
+                        )
+                    }
                 }
             }
 

@@ -59,7 +59,7 @@ data class FetchedWebSnippet(
  * Dual-Tier Guaranteed Live Google & Web Search Engine for BOTH Normal AI Mode and Task Mode.
  *
  * Uses Direct Real-Time HTTPS Web Search (`Google News Live RSS` + `DuckDuckGo HTML Web Search`)
- * paired with `gemini-4-live` WebSocket synthesis — zero Firebase, zero Groq.
+ * paired with `gemini-live-1` WebSocket synthesis — zero Firebase, zero Groq.
  */
 object TapMindLiveGoogleSearchEngine {
     private const val TAG = "TapMindLiveSearch"
@@ -109,7 +109,7 @@ object TapMindLiveGoogleSearchEngine {
     }
 
     /**
-     * Executes guaranteed live Google/Web search via HTTPS Google News RSS + DuckDuckGo HTML + Gemini 4 Live synthesis.
+     * Executes guaranteed live Google/Web search via HTTPS Google News RSS + DuckDuckGo HTML + Gemini Live 1 synthesis.
      */
     suspend fun searchLiveGoogle(query: String): LiveGoogleSearchResult = withContext(Dispatchers.IO) {
         val cleanQuery = query.trim()
@@ -194,7 +194,7 @@ object TapMindLiveGoogleSearchEngine {
     }
 
     /**
-     * Zero-hardcoding AI rescue gate: dynamically checks via `gemini-4-live` WebSocket whether a
+     * Zero-hardcoding AI rescue gate: dynamically checks via `gemini-live-1` WebSocket whether a
      * draft reply failed to answer a real-time/live/detailed web question.
      */
     suspend fun evaluateIfReplyNeedsLiveWebRescue(
@@ -248,7 +248,7 @@ AI_DRAFT_REPLY: $cleanDraft
     }
 
     /**
-     * Synthesizes a natural, full-potential reply in the user's language via `gemini-4-live` WebSocket.
+     * Synthesizes a natural, full-potential reply in the user's language via `gemini-live-1` WebSocket.
      */
     suspend fun synthesizeLiveReplyForUser(
         userMessage: String,
@@ -291,7 +291,7 @@ RULES:
     }
 
     /**
-     * Dynamically generates 3 context-aware, task-related suggestions via `gemini-4-live` WebSocket
+     * Dynamically generates 3 context-aware, task-related suggestions via `gemini-live-1` WebSocket
      * whenever an automation task is paused.
      */
     suspend fun generateDynamicPauseSuggestions(

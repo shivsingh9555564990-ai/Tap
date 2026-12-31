@@ -55,8 +55,8 @@ class JarvisLoudAudioEngine(
         const val ADAPTIVE_BARGE_IN_FLOOR_RMS = 1200.0
         const val ADAPTIVE_ECHO_MARGIN = 2.05
         const val ADAPTIVE_LOUDSPEAKER_MAX_RMS = 5600.0
-        const val PLAYBACK_REVERB_TAIL_MS = 380L
-        internal const val LOUDSPEAKER_TAIL_GUARD_MS = 850L
+        const val PLAYBACK_REVERB_TAIL_MS = 320L
+        internal const val LOUDSPEAKER_TAIL_GUARD_MS = 600L
         private const val BAND_GATE_MISS_TOLERANCE = 4 // 4 * 150ms = 600ms transient blip guard
         private const val PREBUFFER_BYTES = 1_920
         private const val PREBUFFER_MAX_WAIT_MS = 35L
@@ -65,9 +65,9 @@ class JarvisLoudAudioEngine(
         private const val IDLE_KEEPALIVE_INTERVAL_MS = 20_000L
         private const val STARTUP_DISCARD_FRAMES = 2
         internal const val SPEECH_ONSET_FRAMES = 2
-        internal const val HANGOVER_FRAMES = 14 // 14 * 20ms = 280ms ultra-snappy end-of-turn
+        internal const val HANGOVER_FRAMES = 26 // 26 * 20ms = 520ms natural pause tolerance (no mid-sentence drops)
         private const val UPLINK_BATCH_FRAMES = 1 // 20ms real-time uplink frames (zero batching lag)
-        private const val PRE_ROLL_FRAMES = 10 // 10 * 20ms = 200ms pre-roll ring buffer
+        private const val PRE_ROLL_FRAMES = 14 // 14 * 20ms = 280ms pre-roll protects opening syllable
 
         private val WAKE_SENTINEL = ByteArray(0)
         private val DRAIN_SENTINEL = ByteArray(0)
@@ -118,7 +118,7 @@ class JarvisLoudAudioEngine(
             }
         }
 
-        internal fun speechThreshold(floor: Double) = maxOf(220.0, floor * 2.2).coerceAtMost(1300.0)
+        internal fun speechThreshold(floor: Double) = maxOf(165.0, floor * 2.10).coerceAtMost(980.0)
 
         // Only a successful PCM write may advance the deadline. A stalled DAC counter
         // must never push it into the future again when the microphone polls.
@@ -666,12 +666,13 @@ class JarvisLoudAudioEngine(
 
             var seenMute = muteGeneration.get()
             var startupFramesLeft = STARTUP_DISCARD_FRAMES
-            var noiseFloorRms = 90.0
+            val noiseSuppressor = VocalNoiseSuppressor(sampleRateHz = sampleRate, highPassCutoffHz = 85.0)
             var echoCouplingRatio = if (externalHeadsetActive) 0.04 else 0.24
             var consecutiveVoiceFrames = 0
             var gateOpenFramesLeft = 0
             val evidence = SpeechEvidence()
             var lastUplinkAtMs = SystemClock.elapsedRealtime()
+            var wasSpeakerActiveLastFrame = false
 
             fun flushUplinkBatch() {
                 if (muted || seenMute != muteGeneration.get()) {
@@ -714,21 +715,56 @@ class JarvisLoudAudioEngine(
                     continue
                 }
 
-                val (rmsRaw, zcr) = computePcm16RmsAndZcr(buf, read)
+                val strictHalfDuplex = com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex()
+                val speakerActive = isSpeakerPhysicallyPlaying() || LiveFeedbackAcoustics.audible()
+
+                if (strictHalfDuplex && speakerActive) {
+                    // Strict Half-Duplex Turn-Based Mic in Task Mode:
+                    // While AI speaks (or BT tail drains), completely ignore mic input:
+                    // zero barge-in, zero self-echo uplink, zero floor drift.
+                    wasSpeakerActiveLastFrame = true
+                    if (gateOpenFramesLeft > 0) {
+                        flushUplinkBatch()
+                        onAudioStreamEnd()
+                        gateOpenFramesLeft = 0
+                    }
+                    batchFilled = 0
+                    consecutiveVoiceFrames = 0
+                    preRollCount = 0
+                    evidence.clear()
+                    val nowMuted = System.currentTimeMillis()
+                    if (nowMuted - lastMicAmpMs >= 60L) {
+                        lastMicAmpMs = nowMuted
+                        onMicRms(-2f)
+                    }
+                    continue
+                }
+
+                if (wasSpeakerActiveLastFrame && !speakerActive) {
+                    wasSpeakerActiveLastFrame = false
+                    consecutiveVoiceFrames = 0
+                    evidence.clear()
+                    preRollCount = 0
+                }
+
+                // Real-time DSP noise cancellation + primary foreground speaker isolation
+                val dspMetrics = noiseSuppressor.processLeByteFrameInPlace(
+                    pcmBytes = buf,
+                    byteLength = read,
+                    noiseGateFloorBias = 145.0
+                )
+                val rmsClean = dspMetrics.denoisedRms
+                val zcr = dspMetrics.zcr
                 val now = System.currentTimeMillis()
                 if (now - lastMicAmpMs >= 45L) {
                     lastMicAmpMs = now
-                    val norm = ((rmsRaw / 32768.0) * 4.8).toFloat().coerceIn(0f, 1f)
+                    val norm = ((rmsClean / 32768.0) * 4.8).toFloat().coerceIn(0f, 1f)
                     onMicRms((norm * 14f - 2f).coerceIn(-2f, 10f))
                 }
 
-                val speakerActive = isSpeakerPhysicallyPlaying() || LiveFeedbackAcoustics.audible()
-                val gateThreshold = speechThreshold(noiseFloorRms)
-                val isVocalZcr = zcr in 0.015f..0.44f
-                val isVoiceFrame = rmsRaw >= gateThreshold && isVocalZcr
-                if (gateOpenFramesLeft == 0 && !speakerActive && !isVoiceFrame && rmsRaw < 850.0) {
-                    noiseFloorRms = noiseFloorRms * 0.95 + rmsRaw * 0.05
-                }
+                val gateThreshold = speechThreshold(dspMetrics.noiseFloorRms)
+                val isVocalZcr = zcr in 0.010f..0.46f
+                val isVoiceFrame = dspMetrics.isPrimaryVoice || (rmsClean >= gateThreshold && isVocalZcr)
 
                 if (speakerActive) {
                     if (gateOpenFramesLeft > 0) {
@@ -739,7 +775,7 @@ class JarvisLoudAudioEngine(
 
                     val spkRms = currentSpeakerRms
                     val isBargeFrame = detectAdaptiveBargeIn(
-                        micRms = rmsRaw,
+                        micRms = dspMetrics.rawRms,
                         micZcr = zcr,
                         speakerRms = spkRms,
                         echoCouplingRatio = echoCouplingRatio,
@@ -768,8 +804,8 @@ class JarvisLoudAudioEngine(
                             flushUplinkBatch()
                     } else if (!isBargeFrame) {
                         // Dynamically learn the phone's live loudspeaker-to-mic residual echo ratio
-                        if (!externalHeadsetActive && spkRms > 900.0 && rmsRaw < spkRms * 0.60) {
-                            val observed = (rmsRaw / spkRms).coerceIn(0.06, 0.55)
+                        if (!externalHeadsetActive && spkRms > 900.0 && dspMetrics.rawRms < spkRms * 0.60) {
+                            val observed = (dspMetrics.rawRms / spkRms).coerceIn(0.06, 0.55)
                             echoCouplingRatio = echoCouplingRatio * 0.94 + observed * 0.06
                         }
                     }

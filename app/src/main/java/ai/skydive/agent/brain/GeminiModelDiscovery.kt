@@ -10,18 +10,7 @@ import java.security.MessageDigest
 /** IO only. Keep the catalog in memory and never retain or print a credential. */
 internal object GeminiModelDiscovery {
     data class Catalog(val live:List<String>, val search:List<String>, val tts:List<String>, val image:List<String>)
-    // Official Google AI Studio GA Live models first (Sep 2026+):
-    // - gemini-3.8-live: real-time voice + screen/image/audio + function calling + Google Search
-    // - gemini-3.8-live-extended-thinking: complex reasoning + long-horizon async tools
-    // - gemini-3.5-transcribe-live: dedicated bidirectional streaming STT (80+ langs, customVocab)
-    private val liveOrder = listOf(
-        "gemini-3.8-live",
-        "gemini-3.8-live-extended-thinking",
-        "gemini-3.5-transcribe-live",
-        "gemini-live-1",
-        "gemini-3.1-flash-live-preview",
-        "gemini-2.5-flash-native-audio-preview-12-2025"
-    )
+    private val liveOrder = listOf("gemini-live-1")
     // Official Google AI Studio GA fast grounded search models (Nov 2026+): gemini-4-hydrogen is free-tier capable!
     private val searchOrder = listOf(
         "gemini-4-hydrogen",

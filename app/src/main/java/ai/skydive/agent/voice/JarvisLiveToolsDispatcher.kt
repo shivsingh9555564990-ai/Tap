@@ -1127,24 +1127,40 @@ class JarvisLiveToolsDispatcher(
                     }
                 }
                 "run_autonomous_screen_task" -> {
-                    val b = backend
-                    if (b == null) {
-                        ok = false
-                        errorObj("Phone control unavailable")
-                    } else {
-                        val goal = args.str("goal")
-                        val maxSteps = args["max_steps"]?.jsonPrimitive?.intOrNull ?: 12
-                        val res = ai.skydive.agent.brain.AutonomousScreenAgent.executeGoal(
+                    val goal = args.str("goal")
+                    if (com.example.agent.AgentRuntimeState.state.value.activeAppMode == com.example.agent.TapMindAppMode.TASK_MODE &&
+                        goal.isNotBlank()
+                    ) {
+                        com.example.agent.TapMindAgentService.startOrCoordinateTaskFromDeepX(
                             context = context,
-                            backend = b,
-                            goal = goal,
-                            maxSteps = maxSteps
+                            userCommand = goal,
+                            fromVoice = true
                         )
-                        ok = res.ok
+                        ok = true
                         buildJsonObject {
-                            put("ok", res.ok)
-                            put("steps_executed", res.stepsExecuted)
-                            put("summary", res.summary)
+                            put("ok", true)
+                            put("status", "dispatched_to_tapmind_core")
+                            put("summary", "Dispatched task to TapMind Core Engine (Gemini Live 1): $goal")
+                        }
+                    } else {
+                        val b = backend
+                        if (b == null) {
+                            ok = false
+                            errorObj("Phone control unavailable")
+                        } else {
+                            val maxSteps = args["max_steps"]?.jsonPrimitive?.intOrNull ?: 12
+                            val res = ai.skydive.agent.brain.AutonomousScreenAgent.executeGoal(
+                                context = context,
+                                backend = b,
+                                goal = goal,
+                                maxSteps = maxSteps
+                            )
+                            ok = res.ok
+                            buildJsonObject {
+                                put("ok", res.ok)
+                                put("steps_executed", res.stepsExecuted)
+                                put("summary", res.summary)
+                            }
                         }
                     }
                 }

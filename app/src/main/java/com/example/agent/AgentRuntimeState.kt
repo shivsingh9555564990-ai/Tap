@@ -225,6 +225,9 @@ object AgentRuntimeState {
     private val _state = MutableStateFlow(AgentLiveState())
     val state: StateFlow<AgentLiveState> = _state.asStateFlow()
 
+    @JvmStatic
+    fun isTaskModeStrictHalfDuplex(): Boolean = _state.value.activeAppMode == TapMindAppMode.TASK_MODE
+
     private val _pendingDocumentPickRequest = MutableStateFlow<PendingDocumentPickRequest?>(null)
     val pendingDocumentPickRequest: StateFlow<PendingDocumentPickRequest?> = _pendingDocumentPickRequest.asStateFlow()
 

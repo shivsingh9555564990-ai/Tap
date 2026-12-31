@@ -681,8 +681,8 @@ class TapMindBandAudioEngine(
             val bytesPerFrame = (if (wavInfo.channels >= 2) 2 else 1) * (if (wavInfo.bitsPerSample == 8) 1 else 2)
             val totalFramesWritten = ((endOffset - wavInfo.dataOffset) / bytesPerFrame.coerceAtLeast(1)).coerceAtLeast(0)
             val drainStartMs = android.os.SystemClock.uptimeMillis()
-            val maxDrainMs = ((totalFramesWritten * 1000L) / wavInfo.sampleRate.coerceAtLeast(8000) + 600L)
-                .coerceIn(250L, 12_000L)
+            val maxDrainMs = ((totalFramesWritten * 1000L) / wavInfo.sampleRate.coerceAtLeast(8000) + 900L)
+                .coerceIn(250L, 120_000L)
             var abortedMidDrain = false
             while (cancelEpoch.get() == startEpoch &&
                 !AgentRuntimeState.state.value.isVoiceMuted &&

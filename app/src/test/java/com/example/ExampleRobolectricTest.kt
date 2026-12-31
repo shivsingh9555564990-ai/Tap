@@ -490,7 +490,7 @@ class ExampleRobolectricTest {
         val after = com.example.ai.AiProviderConfigStore.current()
         assertEquals("gemini-3.5-flash", after.planCustomBaseUrlProfile.selectedModel)
         assertEquals("gemini-3.5-flash", after.planCustomBaseUrlProfile.cachedFetchedModels.first())
-        assertEquals("gemini-4-live", com.example.ai.AiProviderConfigStore.resolveTaskGeminiEndpoint().selectedModel)
+        assertEquals("gemini-live-1", com.example.ai.AiProviderConfigStore.resolveTaskGeminiEndpoint().selectedModel)
         assertEquals("gemini-3.5-flash", com.example.ai.AiProviderConfigStore.resolvePlanCustomBaseUrlEndpoint().selectedModel)
     }
 
@@ -1195,4 +1195,95 @@ class ExampleRobolectricTest {
             )
         )
     }
+
+    @Test
+    fun `gemini live 1 strict single model with zero fallback across Task Core and DeepX`() {
+        assertEquals("gemini-live-1", com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL)
+        assertEquals(listOf("gemini-live-1"), ai.skydive.agent.voice.JarvisLiveAudioEngine.LIVE_MODEL_CHAIN)
+        assertEquals(
+            listOf("gemini-live-1"),
+            ai.skydive.agent.voice.JarvisLiveAudioEngine.bidiCandidateOrder(
+                configuredModel = "gemini-3.8-live",
+                reconnectModel = "gemini-2.5-flash-native-audio-preview-12-2025"
+            )
+        )
+    }
+
+    @Test
+    fun `vocal noise suppressor attenuates low rumble while keeping strong foreground voice`() {
+        val suppressor = ai.skydive.agent.voice.VocalNoiseSuppressor(sampleRateHz = 16_000)
+        val frameLen = 320 // 20ms @ 16kHz
+
+        // Feed 15 frames of steady 45 Hz low-frequency rumble / fan hum (amp ~320)
+        var lastRumbleMetrics: ai.skydive.agent.voice.VocalNoiseSuppressor.FrameMetrics? = null
+        val rumble = ShortArray(frameLen)
+        for (f in 0 until 15) {
+            for (i in 0 until frameLen) {
+                val t = (f * frameLen + i) / 16_000.0
+                rumble[i] = (320.0 * kotlin.math.sin(2.0 * kotlin.math.PI * 45.0 * t)).toInt().toShort()
+            }
+            lastRumbleMetrics = suppressor.processShortFrameInPlace(rumble, frameLen)
+        }
+        assertFalse(lastRumbleMetrics!!.isPrimaryVoice)
+        assertTrue(lastRumbleMetrics.denoisedRms < lastRumbleMetrics.rawRms * 0.6)
+
+        // Feed strong foreground 500 Hz vocal-band frame (amp ~6000)
+        val voice = ShortArray(frameLen) { i ->
+            val t = i / 16_000.0
+            (6000.0 * kotlin.math.sin(2.0 * kotlin.math.PI * 500.0 * t)).toInt().toShort()
+        }
+        val voiceMetrics = suppressor.processShortFrameInPlace(voice, frameLen)
+        assertTrue(voiceMetrics.isPrimaryVoice)
+        assertTrue(voiceMetrics.denoisedRms > 1500.0)
+    }
+
+    @Test
+    fun `task mode strict half duplex disables barge-in interruption and extends band WAV timeout`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.agent.AgentRuntimeState.setActiveAppMode(context, com.example.agent.TapMindAppMode.TASK_MODE)
+        assertTrue(com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex())
+
+        val taskSetup = ai.skydive.agent.voice.JarvisLiveAudioEngine.buildLiveSetupJson(
+            model = "gemini-live-1",
+            systemPrompt = "Test",
+            voiceName = "Puck",
+            voiceMode = ai.skydive.agent.voice.LiveVoiceMode.GEMINI_NATIVE_AUDIO,
+            toolsPayload = kotlinx.serialization.json.buildJsonArray { },
+            allowBargeInInterruption = false
+        )
+        assertTrue(taskSetup.contains("\"activityHandling\":\"NO_INTERRUPTION\""))
+
+        val normalSetup = ai.skydive.agent.voice.JarvisLiveAudioEngine.buildLiveSetupJson(
+            model = "gemini-live-1",
+            systemPrompt = "Test",
+            voiceName = "Puck",
+            voiceMode = ai.skydive.agent.voice.LiveVoiceMode.GEMINI_NATIVE_AUDIO,
+            toolsPayload = kotlinx.serialization.json.buildJsonArray { },
+            allowBargeInInterruption = true
+        )
+        assertTrue(normalSetup.contains("\"activityHandling\":\"START_OF_ACTIVITY_INTERRUPTS\""))
+
+        // 25s @ 24kHz PCM -> should allow full sentence completion well past 12s
+        val waitMs = ai.skydive.agent.voice.AndroidTtsProvider.computeBandWavMaxWaitMs(
+            totalFrames = 25L * 24_000L,
+            sampleRate = 24_000
+        )
+        assertTrue("Expected > 25000ms wait for 25s speech, got $waitMs", waitMs >= 26_000L)
+
+        com.example.agent.AgentRuntimeState.setActiveAppMode(context, com.example.agent.TapMindAppMode.NORMAL_MODE)
+        assertFalse(com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex())
+    }
+
+    @Test
+    fun `task mode delegation keeps instant reflexes on DeepX and routes autonomous tasks to TapMind Core`() {
+        assertFalse(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("ye padho"))
+        assertFalse(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("ye click karo"))
+        assertFalse(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("scroll down"))
+        assertFalse(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("back jao"))
+
+        assertTrue(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("WhatsApp par Rahul ko message bhejo"))
+        assertTrue(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("YouTube open karke Arijit Singh chalao"))
+        assertTrue(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("Chrome khol kar weather search karo"))
+    }
 }
+

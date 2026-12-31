@@ -79,11 +79,11 @@ class ExampleUnitTest {
         assertEquals("sk_custom_1", customResolved.apiKey)
         assertEquals("qwen/qwen3-32b", customResolved.selectedModel)
 
-        // Task Mode routes strictly to hardcoded Gemini 4 Live WebSocket with dedicated Gemini key vault
+        // Task Mode routes strictly to hardcoded Gemini Live 1 WebSocket with dedicated Gemini key vault
         val taskResolved = AiProviderConfigStore.resolveTaskGeminiEndpoint(cfg)
         assertFalse(taskResolved.useGroqApi)
         assertEquals(AiProviderMode.GEMINI_TASK_LIVE, taskResolved.mode)
-        assertEquals("gemini-4-live", taskResolved.selectedModel)
+        assertEquals("gemini-live-1", taskResolved.selectedModel)
         assertEquals("AQ.test_gemini_key_1", taskResolved.apiKey)
         assertEquals(2, taskResolved.apiKeys.size)
 
@@ -93,9 +93,9 @@ class ExampleUnitTest {
         assertEquals(AiProviderMode.CUSTOM_BASE_URL, restored?.mode)
         assertEquals("sk_custom_1", restored?.customBaseUrlProfile?.primaryApiKey())
         assertEquals("AQ.test_gemini_key_1", restored?.geminiTaskProfile?.primaryApiKey())
-        assertEquals("gemini-4-live", restored?.geminiTaskProfile?.selectedModel)
+        assertEquals("gemini-live-1", restored?.geminiTaskProfile?.selectedModel)
 
-        // Silent Tool-Only + Plan/Execute Gemini 4 Live engine declares 24 task tools (including music & selective virtual browser!)
+        // Silent Tool-Only + Plan/Execute Gemini Live 1 engine declares 24 task tools (including music & selective virtual browser!)
         val geminiTools = com.example.ai.GeminiTaskLiveWebSocketEngine.GEMINI_TASK_TOOL_NAMES
         assertEquals(24, geminiTools.size)
         assertFalse(geminiTools.contains("chat_reply"))
@@ -2774,7 +2774,7 @@ class ExampleUnitTest {
 
         val execEp = AiProviderConfigStore.resolveTaskGeminiEndpoint(cfg)
         assertEquals(AiProviderMode.GEMINI_TASK_LIVE, execEp.mode)
-        assertEquals("gemini-4-live", execEp.selectedModel)
+        assertEquals("gemini-live-1", execEp.selectedModel)
         assertEquals("AIzaExecuteKey1234567890", execEp.apiKey)
 
         val roundTrip = AiProviderConfigStore.deserializeConfig(

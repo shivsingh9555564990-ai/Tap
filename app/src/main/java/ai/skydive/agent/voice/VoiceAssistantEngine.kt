@@ -82,6 +82,11 @@ class AndroidTtsProvider(
         private const val DEFAULT_MAX_CHUNK_CHARS = 360
         private const val FAST_FIRST_CHUNK_CHARS = 140
 
+        internal fun computeBandWavMaxWaitMs(totalFrames: Long, sampleRate: Int): Long {
+            val wavDurationMs = (totalFrames.coerceAtLeast(0L) * 1000L) / sampleRate.coerceAtLeast(8_000)
+            return maxOf(8_000L, wavDurationMs + 4_500L).coerceAtMost(120_000L)
+        }
+
         internal fun humanizeTextForSpeech(text: String): String =
             collapseStutteredWords(
                 ai.skydive.agent.core.MemoryStore.stripMemoryBlocks(text)
@@ -457,11 +462,12 @@ class AndroidTtsProvider(
             }
             val bytesPerFrame = (if (wavInfo.channels >= 2) 2 else 1) * (if (wavInfo.bitsPerSample == 8) 1 else 2)
             val totalFrames = ((endOffset - wavInfo.dataOffset) / bytesPerFrame.coerceAtLeast(1)).toLong().coerceAtLeast(0L)
+            val maxWaitMs = computeBandWavMaxWaitMs(totalFrames, wavInfo.sampleRate)
             var waitedMs = 0L
             while (cancelEpoch.get() == epoch &&
                 playbackAllowed() &&
                 DeepXBandSpeakerGate.findAuthorizedOutputDevice(context) != null &&
-                waitedMs < 8_000L
+                waitedMs < maxWaitMs
             ) {
                 val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(totalFrames)
                 if (head >= totalFrames) break
@@ -629,9 +635,9 @@ class VoiceAssistantEngine(
     private val appContext: Context = context.applicationContext
 
     companion object {
-        private const val RETRY_BUSY_BACKOFF_MS = 450L
-        private const val RETRY_IDLE_BACKOFF_MS = 80L
-        private const val POST_TTS_MIC_RESUME_MS = 80L
+        private const val RETRY_BUSY_BACKOFF_MS = 380L
+        private const val RETRY_IDLE_BACKOFF_MS = 45L
+        private const val POST_TTS_MIC_RESUME_MS = 180L
         private const val DUPLICATE_UTTERANCE_WINDOW_MS = 2_400L
         private const val SELF_ECHO_WINDOW_MS = 2_000L
         private const val END_OF_SPEECH_WATCHDOG_MS = 7_000L
@@ -1242,6 +1248,9 @@ class VoiceAssistantEngine(
                 return@runOnMain
             }
             if (voicePipeline.isSpeaking()) {
+                if (com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex()) {
+                    return@runOnMain
+                }
                 voicePipeline.stopAll()
             }
             val geminiKeyForStt = AgentPrefs.getEffectiveGeminiApiKey(appContext)
@@ -1337,10 +1346,10 @@ class VoiceAssistantEngine(
                 putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-                // Fast conversational endpointing (~280-360ms snappy turn-taking)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 320L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 360L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 280L)
+                // Balanced pause tolerance so short natural pauses never clip user speech
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 450L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_150L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     // Keep ONE SpeechRecognizer session open on Android 13+ so Google's start/end earcon
@@ -1350,7 +1359,7 @@ class VoiceAssistantEngine(
                         RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS
                     )
                     // Balanced pause tolerance: never clips mid-sentence ("Acha, ... Ratan Tata") and never hangs 15s!
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_250L)
                     val biases = ArrayList<String>().apply {
                         add("Deepx")
                         add("Jarvis")
@@ -1549,8 +1558,10 @@ class VoiceAssistantEngine(
                     LiveFeedbackAcoustics.recordSpokenUtterance(cleaned)
                     JarvisSessionManager.transitionTo(JarvisSessionState.SPEAKING)
                     McpState.setCaption(cleaned)
-                    // Start real-time hardware AEC voice barge-in monitoring while JARVIS speaks!
-                    if (continuousMode.get() && !McpState.callMuted.value && !silentSession.isRunning()) {
+                    // Start real-time hardware AEC voice barge-in monitoring ONLY when strict half-duplex is NOT active
+                    if (!com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex() &&
+                        continuousMode.get() && !McpState.callMuted.value && !silentSession.isRunning()
+                    ) {
                         bargeInVad.startMonitoringDuringSpeech { onsetTs ->
                             interruptCallSpeech(onsetTs)
                         }
@@ -1783,6 +1794,11 @@ class VoiceAssistantEngine(
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
+            if (com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex() &&
+                (voicePipeline.isSpeaking() || LiveFeedbackAcoustics.audible())
+            ) {
+                return
+            }
             val partial = partialResults
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()
@@ -1817,6 +1833,11 @@ class VoiceAssistantEngine(
         }
 
         override fun onSegmentResults(segmentResults: Bundle) {
+            if (com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex() &&
+                (voicePipeline.isSpeaking() || LiveFeedbackAcoustics.audible())
+            ) {
+                return
+            }
             // Android 13+ continuous segmented session: process each spoken phrase without restarting the mic!
             val candidates = segmentResults
                 .getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -1825,7 +1846,7 @@ class VoiceAssistantEngine(
                 .orEmpty()
             val spoken = pickSharpestTranscript(candidates)
             if (spoken.isEmpty()) return
-            if (McpState.callMuted.value || spoken.isBlank() && voicePipeline.isSpeaking()) return
+            if (McpState.callMuted.value || (spoken.isBlank() && voicePipeline.isSpeaking())) return
             lastPartialTranscript = ""
             cancelEndOfSpeechWatchdog()
             handleSpokenText(spoken)
@@ -1842,6 +1863,11 @@ class VoiceAssistantEngine(
         override fun onResults(results: Bundle?) {
             cancelEndOfSpeechWatchdog()
             listening.set(false)
+            if (com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex() &&
+                (voicePipeline.isSpeaking() || LiveFeedbackAcoustics.audible())
+            ) {
+                return
+            }
             val candidates = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.map { it.trim() }
@@ -1849,7 +1875,7 @@ class VoiceAssistantEngine(
                 .orEmpty()
             val bestFinal = pickSharpestTranscript(candidates)
             val spoken = bestFinal.ifBlank { lastPartialTranscript }
-            if (McpState.callMuted.value || spoken.isBlank() && voicePipeline.isSpeaking()) return
+            if (McpState.callMuted.value || (spoken.isBlank() && voicePipeline.isSpeaking())) return
             lastPartialTranscript = ""
             if (spoken.isEmpty()) {
                 if (continuousMode.get()) {

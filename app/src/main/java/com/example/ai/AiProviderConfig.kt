@@ -19,7 +19,7 @@ import kotlinx.serialization.json.put
 /**
  * Multi-Provider Dual-Routed AI Architecture:
  * - [GEMINI_TASK_LIVE]: Dedicated EXCLUSIVELY to Task Mode over persistent WebSocket
- *   with hardcoded `gemini-4-live` (Silent Tool-Only execution) and its own Gemini Task Key Vault.
+ *   with hardcoded `gemini-live-1` (Silent Tool-Only execution) and its own Gemini Task Key Vault.
  * - [GROQ_API]: Normal AI Mode & Smart Notes PDF with ZERO hardcoded models (`GET /openai/v1/models`).
  * - [GEMINI_API]: Normal AI Mode via official Gemini REST (`v1beta/models`) with ZERO hardcoded models.
  * - [CUSTOM_BASE_URL]: Normal AI Mode & Floating Orb via custom OpenAI-compatible Base URL.
@@ -28,7 +28,7 @@ enum class AiProviderMode(val displayName: String) {
     GROQ_API("Groq API ⚡"),
     GEMINI_API("Gemini AI ⚡"),
     CUSTOM_BASE_URL("SuperAvon URL ⚡"),
-    GEMINI_TASK_LIVE("Gemini 4 Live (Task)"),
+    GEMINI_TASK_LIVE("Gemini Live 1 (Task)"),
     GEMINI_PLAN_MODE("Gemini Plan Flash")
 }
 
@@ -191,7 +191,7 @@ data class AiProviderConfig(
 
     fun shortBadgeLabel(): String = "Base URL ⚡ ${shortModelDisplayName(selectedModel)}"
 
-    fun taskBadgeLabel(): String = "Gemini 4 Live ⚡"
+    fun taskBadgeLabel(): String = "Gemini Live 1 ⚡"
 
     fun planBadgeLabel(): String {
         val chosen = planCustomBaseUrlProfile.selectedModel.trim()
@@ -203,7 +203,7 @@ data class AiProviderConfig(
         const val GROQ_BASE_URL = "https://api.groq.com/openai/v1"
         const val GEMINI_REST_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
         const val CUSTOM_BASE_URL = "https://superavon-1.onrender.com/v1"
-        const val GEMINI_TASK_LIVE_MODEL = "gemini-4-live"
+        const val GEMINI_TASK_LIVE_MODEL = "gemini-live-1"
         const val GEMINI_LIVE_WS_V1BETA =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
         const val GEMINI_LIVE_WS_V1ALPHA =
@@ -699,7 +699,7 @@ object AiProviderConfigStore {
 
     /**
      * Restores the preloaded build GEMINI_API_KEY (from AI Studio Secrets / GitHub Secrets)
-     * into Task Mode's Gemini 4 Live Vault Slot #1 without touching Groq settings.
+     * into Task Mode's Gemini Live 1 Vault Slot #1 without touching Groq settings.
      */
     fun reloadPreloadedGeminiKey(context: Context): Result<AiProviderConfig> {
         val buildGeminiKey = configuredBuildGeminiApiKey()
@@ -1115,7 +1115,7 @@ object AiProviderConfigStore {
     }
 
     /**
-     * Resolves the dedicated Task Mode Gemini 4 Live WebSocket endpoint using ONLY the Gemini Key Vault.
+     * Resolves the dedicated Task Mode Gemini Live 1 WebSocket endpoint using ONLY the Gemini Key Vault.
      */
     fun resolveTaskGeminiEndpoint(cfg: AiProviderConfig = _config.value): ResolvedProviderEndpoint {
         val profile = cfg.geminiTaskProfile.sanitizedForPersistence(forGeminiTask = true)
@@ -1124,7 +1124,7 @@ object AiProviderConfigStore {
         return ResolvedProviderEndpoint(
             mode = AiProviderMode.GEMINI_TASK_LIVE,
             useGroqApi = false,
-            providerLabel = "Gemini 4 Live ⚡",
+            providerLabel = "Gemini Live 1 ⚡",
             baseUrl = AiProviderConfig.GEMINI_LIVE_WS_V1BETA,
             apiKey = primaryKey,
             apiKeys = profile.apiKeys,

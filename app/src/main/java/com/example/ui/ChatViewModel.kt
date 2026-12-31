@@ -271,8 +271,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 repository.addUserMessage("$prefix$cleanText")
                             }
                         } else if (item.sender == "agent") {
-                            repository.ensureActiveSessionInitialized()
-                            repository.addSystemMessage(text = cleanText, badge = "DEEPX ⚡")
+                            val lowMsg = cleanText.lowercase()
+                            val isTrivialStatusChatter = cleanText.length < 3 ||
+                                lowMsg in setOf(
+                                    "stopped.", "रोक दिया।", "stopped scrolling.",
+                                    "okay.", "ok.", "done.", "listening…", "listening...",
+                                    "tapmind core started", "dispatched to tapmind core."
+                                ) ||
+                                (com.example.agent.TapMindAgentService.isTaskCoreActive() &&
+                                    (lowMsg.startsWith("stopped") || lowMsg.startsWith("working with")))
+                            if (!isTrivialStatusChatter) {
+                                repository.ensureActiveSessionInitialized()
+                                repository.addSystemMessage(text = cleanText, badge = "DEEPX ⚡")
+                            }
                         }
                     }
                 }
@@ -440,6 +451,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onActiveTabChanged(isTaskTab: Boolean, isBandHubTab: Boolean) {
         if (isTaskTab) {
+            TapMindAgentService.prewarmTaskLiveSocket(getApplication())
             ensureDeepXTaskVoiceActive()
         } else {
             // Leaving to Normal AI or Band Hub stops DeepX continuous mic so Normal Mode stays button-only
@@ -457,6 +469,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             deepXTaskVoiceManuallyPaused = false
             AgentRuntimeState.setTaskSubMode(getApplication(), TaskSubMode.EXECUTE_MODE)
             TapMindAgentService.pauseLegacyMicForDeepXTaskMode(getApplication())
+            TapMindAgentService.prewarmTaskLiveSocket(getApplication())
             ensureDeepXTaskVoiceActive()
         } else {
             stopDeepXTaskVoiceIfActive()
@@ -1032,7 +1045,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         normalLiveWsModel = updatedNow.selectedModel
                     )
                 }
-                val geminiNote = if (hasGeminiKey) "Task: Gemini 4 Live ✓ • " else ""
+                val geminiNote = if (hasGeminiKey) "Task: Gemini Live 1 ✓ • " else ""
                 _providerStatusMessage.value = "✅ ${geminiNote}Normal/Plan Base URL: ${updatedNow.selectedModel} (${liveModels.size} live models, ${fetchRes.latencyMs}ms)"
             }.onFailure { err ->
                 _providerStatusMessage.value = "Saved Base URL${if (activeModelId.isNotBlank()) " ($activeModelId)" else ""}, model fetch failed: ${err.message ?: "Check Base URL"}"
@@ -1064,7 +1077,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         return result.fold(
             onSuccess = { reloadedCfg ->
                 TapMindAgentService.notifyProviderConfigUpdated(getApplication())
-                _providerStatusMessage.value = "🔄 Preloaded Gemini 4 Live key restored to Execute Vault Slot #1!"
+                _providerStatusMessage.value = "🔄 Preloaded Gemini Live 1 key restored to Execute Vault Slot #1!"
                 reloadedCfg.geminiTaskProfile.primaryApiKey()
             },
             onFailure = { err ->
@@ -1351,37 +1364,45 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (PermissionUtils.isMicrophonePermissionGranted(app) && !deepXTaskVoiceManuallyPaused) {
                     ensureDeepXTaskVoiceActive()
                 }
-                withContext(Dispatchers.IO) {
-                    JarvisCommandRouter.handle(
+                if (TapMindAgentService.shouldDelegateToTapMindCore(textToSend)) {
+                    TapMindAgentService.startOrCoordinateTaskFromDeepX(
                         context = app,
-                        backend = backend,
-                        rawText = textToSend,
-                        source = "chat",
-                        callbacks = object : JarvisCommandRouter.Callbacks {
-                            override val speakReply: Boolean
-                                get() = !McpState.callMuted.value && !AgentRuntimeState.state.value.isVoiceMuted
-                            override fun onBargeIn() {
-                                voiceEngine.bargeIn()
-                            }
-                            override fun onSpeak(text: String, fastLocal: Boolean) {
-                                if (speakReply && DeepXBandSpeakerGate.isAuthorizedBandConnected(app)) {
-                                    voiceEngine.speak(text, fastLocal = fastLocal)
-                                }
-                            }
-                            override fun onEnqueueSpeak(text: String, fastLocal: Boolean) {
-                                if (speakReply && DeepXBandSpeakerGate.isAuthorizedBandConnected(app)) {
-                                    voiceEngine.enqueueSpeak(text, fastLocal = fastLocal)
-                                }
-                            }
-                        },
-                        finalTranscript = true
+                        userCommand = textToSend,
+                        fromVoice = false
                     )
+                } else {
+                    withContext(Dispatchers.IO) {
+                        JarvisCommandRouter.handle(
+                            context = app,
+                            backend = backend,
+                            rawText = textToSend,
+                            source = "chat",
+                            callbacks = object : JarvisCommandRouter.Callbacks {
+                                override val speakReply: Boolean
+                                    get() = !McpState.callMuted.value && !AgentRuntimeState.state.value.isVoiceMuted
+                                override fun onBargeIn() {
+                                    voiceEngine.bargeIn()
+                                }
+                                override fun onSpeak(text: String, fastLocal: Boolean) {
+                                    if (speakReply && DeepXBandSpeakerGate.isAuthorizedBandConnected(app)) {
+                                        voiceEngine.speak(text, fastLocal = fastLocal)
+                                    }
+                                }
+                                override fun onEnqueueSpeak(text: String, fastLocal: Boolean) {
+                                    if (speakReply && DeepXBandSpeakerGate.isAuthorizedBandConnected(app)) {
+                                        voiceEngine.enqueueSpeak(text, fastLocal = fastLocal)
+                                    }
+                                }
+                            },
+                            finalTranscript = true
+                        )
+                    }
                 }
             } else {
-                TapMindAgentService.startTask(
+                TapMindAgentService.startOrCoordinateTaskFromDeepX(
                     context = app,
                     userCommand = textToSend,
-                    fromNotification = false
+                    fromVoice = false
                 )
             }
         }

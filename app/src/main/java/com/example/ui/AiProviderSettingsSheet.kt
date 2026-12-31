@@ -314,7 +314,7 @@ fun AiProviderSettingsSheet(
                 }
             }
 
-            // Separate Routing Summary + Task Mode Gemini 4 Live Key Vault Card
+            // Separate Routing Summary + Task Mode Gemini Live 1 Key Vault Card
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = TapMindSuccessGreen.copy(alpha = 0.08f),
@@ -336,13 +336,13 @@ fun AiProviderSettingsSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Execute Mode: Gemini 4 Live (WS) ($validGeminiKeyCount)",
+                                text = "Execute Mode: Gemini Live 1 (WS) ($validGeminiKeyCount)",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Model: gemini-4-live (Silent Tool-Only • Shared Memory with Plan Mode)",
+                                text = "Model: gemini-live-1 (Silent Tool-Only • Combined with DeepX)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TapMindSuccessGreen,
                                 maxLines = 1,

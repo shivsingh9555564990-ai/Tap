@@ -181,6 +181,17 @@ object JarvisCommandRouter {
             VisualKnowledge.stopBackground()
             ExecutionControlGate.pauseByUserTakeover(reason = "voice_stop")
             McpState.stopAllSpeechAndHud()
+            if (com.example.agent.AgentRuntimeState.state.value.activeAppMode == com.example.agent.TapMindAppMode.TASK_MODE &&
+                com.example.agent.TapMindAgentService.isTaskCoreActive()
+            ) {
+                val lowStop = trimmed.lowercase()
+                val wantsPauseOnly = Regex("""\b(?:pause|ruko|ruk jao|roko)\b|रुको|रुक जाओ|रोको""").containsMatchIn(lowStop)
+                if (wantsPauseOnly) {
+                    com.example.agent.TapMindAgentService.pauseTaskFromDeepX(context, speakAloud = false)
+                } else {
+                    com.example.agent.TapMindAgentService.stopTaskFromDeepX(context)
+                }
+            }
             val stopped = SmartLocalBrain.tryHandle(context, backend, trimmed)
             val reply = stopped?.reply ?: if (hindi) "रोक दिया।" else "Stopped."
             JarvisContextMemory.recordTurn(trimmed, reply, "stop")
@@ -337,6 +348,43 @@ object JarvisCommandRouter {
                 McpState.appendLog("Conversational reflex: ${smallTalk.actionSummary}")
                 JarvisContextMemory.recordTurn(trimmed, smallTalk.reply, smallTalk.actionSummary)
                 emitReply(trimmed, smallTalk.reply, source, fastSpeech = true, callbacks = callbacks)
+                return
+            }
+        }
+
+        // --- LAYER 0D: Sync Resume / Combined TapMind Core + DeepX Autonomous Delegation ---
+        if (com.example.agent.AgentRuntimeState.state.value.activeAppMode == com.example.agent.TapMindAppMode.TASK_MODE) {
+            if (SmartLocalBrain.isResumePhrase(trimmed) &&
+                com.example.agent.AgentRuntimeState.state.value.status == com.example.agent.AgentRunStatus.PAUSED
+            ) {
+                JarvisSessionManager.recordRoutingLatency((System.nanoTime() - routingStartNs) / 1_000_000L)
+                lease.let {
+                    ExecutionControlGate.selectRoute(it, ExecutionRoute.CLOUD_AI)
+                    ExecutionControlGate.finishCompleted(it, "tapmind_core_resume")
+                }
+                callbacks.onKeepVoiceLoop()
+                com.example.agent.TapMindAgentService.resumeTaskFromDeepX(context)
+                val resumeAck = if (hindi) "टास्क फिर से शुरू कर दिया।" else "Resuming task."
+                emitReply(trimmed, resumeAck, source, fastSpeech = true, callbacks = callbacks)
+                return
+            }
+            if (com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore(trimmed)) {
+                JarvisSessionManager.recordRoutingLatency((System.nanoTime() - routingStartNs) / 1_000_000L)
+                lease.let {
+                    ExecutionControlGate.selectRoute(it, ExecutionRoute.CLOUD_AI)
+                    ExecutionControlGate.markAttempt(it, "tapmind_core")
+                    ExecutionControlGate.finishCompleted(it, "tapmind_core_delegated")
+                }
+                callbacks.onKeepVoiceLoop()
+                JarvisContextMemory.recordTurn(trimmed, "TapMind Core started: $trimmed", "tapmind_core")
+                if (source == "voice") {
+                    McpState.recordLocalExchange(trimmed, "", source = source)
+                }
+                com.example.agent.TapMindAgentService.startOrCoordinateTaskFromDeepX(
+                    context = context,
+                    userCommand = trimmed,
+                    fromVoice = (source == "voice")
+                )
                 return
             }
         }

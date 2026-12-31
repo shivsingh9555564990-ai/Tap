@@ -49,7 +49,7 @@ class SilentContinuousAudioSession(
         private const val PREROLL_FRAMES = 20 // 400 ms pre-roll ring buffer
         private const val MIN_UTTERANCE_FRAMES = 10 // >= 200 ms real speech
         private const val MAX_UTTERANCE_FRAMES = 750 // 15 s max single utterance
-        private const val POST_TTS_TAIL_GUARD_MS = 850L
+        private const val POST_TTS_TAIL_GUARD_MS = 280L
 
         private val HALLUCINATION_NOISE = setOf(
             ".", "..", "...", "?", "!", "uh", "um", "hmm", "hm", "ah", "oh",
@@ -117,9 +117,9 @@ class SilentContinuousAudioSession(
             }
 
             val instruction =
-                "Transcribe ONLY the clear human speech spoken directly to the assistant in $langHint. " +
+                "Transcribe ONLY the clear near-field primary human speaker talking directly into the microphone in $langHint. " +
                     "Output ONLY the raw spoken words with no quotes, no labels, and no commentary. " +
-                    "If the audio is only background noise, breathing, coughs, TV bleed, or unintelligible sound, output NOTHING (empty string)."
+                    "Strictly IGNORE faint background chatter, other people talking far away, TV/radio audio, traffic, fan hum, breathing, or coughs. If no primary foreground speaker is talking to the assistant, output NOTHING (empty string)."
 
             val payload = buildJsonObject {
                 put("contents", buildJsonArray {
@@ -257,10 +257,11 @@ class SilentContinuousAudioSession(
 
                 val vad = VadFrameAnalyzer(
                     requiredSpeechFrames = 2,    // 40ms snappy speech onset
-                    requiredSilenceFrames = 11,  // 220ms ultra-fast end-of-turn
-                    baseEnergyThreshold = 0.020f,
+                    requiredSilenceFrames = 24,  // 480ms natural end-of-turn (prevents mid-sentence cuts)
+                    baseEnergyThreshold = 0.016f,
                     echoLeakGain = 0.055f
                 )
+                val noiseSuppressor = VocalNoiseSuppressor(sampleRateHz = SAMPLE_RATE_HZ, highPassCutoffHz = 85.0)
                 val frameBuf = ShortArray(FRAME_SAMPLES)
                 val preRollRing = Array(PREROLL_FRAMES) { ShortArray(FRAME_SAMPLES) }
                 var preRollWriteIdx = 0
@@ -294,9 +295,28 @@ class SilentContinuousAudioSession(
 
                     val now = System.currentTimeMillis()
                     val assistantSpeaking = isAssistantSpeaking() || LiveFeedbackAcoustics.audible()
+                    val strictHalfDuplex = com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex()
                     val withinTailCooldown = !assistantSpeaking && (now - lastSpeechEndedAtMs() < POST_TTS_TAIL_GUARD_MS)
                     val speakerAmp = if (assistantSpeaking) maxOf(McpState.speakAmplitude.value, 0.35f) else 0f
 
+                    if (strictHalfDuplex && (assistantSpeaking || withinTailCooldown)) {
+                        capturingUtterance = false
+                        capturedFrames = 0
+                        evidence.clear()
+                        preRollFilled = 0
+                        preRollWriteIdx = 0
+                        utterancePcm.reset()
+                        vad.reset()
+                        if (now - lastRmsUiUpdateMs >= 60L) {
+                            lastRmsUiUpdateMs = now
+                            McpState.setMicRmsDb(-2f)
+                        }
+                        continue
+                    }
+
+                    val dsp = if (!assistantSpeaking) {
+                        noiseSuppressor.processShortFrameInPlace(frameBuf, read, noiseGateFloorBias = 140.0)
+                    } else null
                     val decision = vad.processPcm16Frame(frameBuf, read, activeSpeakerAmplitude = speakerAmp)
 
                     if (!assistantSpeaking && now - lastRmsUiUpdateMs >= 45L) {
@@ -355,8 +375,10 @@ class SilentContinuousAudioSession(
                         break
                     }
 
+                    val onsetNow = decision.speechOnsetTriggered || (dsp?.isPrimaryVoice == true && decision.rms >= 0.012f)
                     if (!capturingUtterance) {
-                        if (decision.speechOnsetTriggered) {
+                        if (onsetNow) {
+                            vad.beginConfirmedSpeech()
                             onSpeechOnset()
                             utterancePcm.reset()
                             writePreRollToStream(preRollRing, preRollWriteIdx, preRollFilled, utterancePcm)
