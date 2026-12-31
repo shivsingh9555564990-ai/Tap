@@ -94,12 +94,19 @@ import com.example.band.SosChannel
 import com.example.band.SosContact
 import com.example.band.SosSaveStatus
 import com.example.data.NormalMemoryEntity
+import com.example.agent.LectureMicSource
+import com.example.data.LectureNoteEntity
 import com.example.ui.theme.TapMindCyan
 import com.example.ui.theme.TapMindErrorRose
 import com.example.ui.theme.TapMindIndigo
 import com.example.ui.theme.TapMindSuccessGreen
 import com.example.ui.theme.TapMindWarningAmber
 import java.io.File
+
+enum class SmartBandHubSection {
+    BAND_HUB,
+    CLASS_RECORDING
+}
 
 @Composable
 fun SmartBandHubScreen(
@@ -139,9 +146,21 @@ fun SmartBandHubScreen(
     onResetSosSaveStatus: () -> Unit,
     onTriggerSos: (targetPhone: String?, channel: SosChannel) -> Unit,
     onClearFeedback: () -> Unit,
-    onToggleTaskModeTestingBypass: (Boolean) -> Unit = {},
-    onToggleNormalModeTestingBypass: (Boolean) -> Unit = {}
+    lectureNotes: List<LectureNoteEntity> = emptyList(),
+    onRequestRecordingPermissions: () -> Unit = {},
+    onSelectMicSource: (LectureMicSource) -> Unit = {},
+    onStartRecording: () -> Unit = {},
+    onStopRecording: () -> Unit = {},
+    onReadNoteOnBand: (LectureNoteEntity) -> Unit = {},
+    onDeleteNote: (Long) -> Unit = {},
+    recordingTabSignal: Int = 0
 ) {
+    var selectedSection by remember { mutableStateOf(SmartBandHubSection.BAND_HUB) }
+    androidx.compose.runtime.LaunchedEffect(recordingTabSignal) {
+        if (recordingTabSignal > 0) {
+            selectedSection = SmartBandHubSection.CLASS_RECORDING
+        }
+    }
     var memoryKey by remember { mutableStateOf("") }
     var memoryValue by remember { mutableStateOf("") }
     var docLabelInput by remember { mutableStateOf("") }
@@ -159,13 +178,76 @@ fun SmartBandHubScreen(
         }
     }
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .testTag("smart_band_hub_screen"),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Sub-section Switcher inside Band Hub: Band & Vault vs Class Recording & PDF
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = selectedSection == SmartBandHubSection.BAND_HUB,
+                onClick = { selectedSection = SmartBandHubSection.BAND_HUB },
+                label = {
+                    Text(
+                        text = stringResource(R.string.band_subtab_hub),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("smart_band_subtab_hub")
+            )
+            FilterChip(
+                selected = selectedSection == SmartBandHubSection.CLASS_RECORDING,
+                onClick = { selectedSection = SmartBandHubSection.CLASS_RECORDING },
+                label = {
+                    val badgeText = if (liveState.isRecordingLecture) {
+                        "🔴 ${stringResource(R.string.band_subtab_recording)}"
+                    } else if (lectureNotes.isNotEmpty()) {
+                        "${stringResource(R.string.band_subtab_recording)} (${lectureNotes.size})"
+                    } else {
+                        stringResource(R.string.band_subtab_recording)
+                    }
+                    Text(
+                        text = badgeText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("smart_band_subtab_recording")
+            )
+        }
+
+        if (selectedSection == SmartBandHubSection.CLASS_RECORDING) {
+            NotesPdfScreen(
+                liveState = liveState,
+                lectureNotes = lectureNotes,
+                permissionStatus = permissionStatus,
+                onRequestRecordingPermissions = onRequestRecordingPermissions,
+                onSelectMicSource = onSelectMicSource,
+                onStartRecording = onStartRecording,
+                onStopRecording = onStopRecording,
+                onReadNoteOnBand = onReadNoteOnBand,
+                onDeleteNote = onDeleteNote
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .testTag("smart_band_hub_screen"),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
         // 0. Live Action Feedback Banner (Shows immediate real result for Offline Check, SOS, Band Test, Save, Vault)
         if (liveState.lastBandHubFeedback.isNotBlank()) {
             item(key = "band_hub_live_feedback") {
@@ -451,86 +533,6 @@ fun SmartBandHubScreen(
                                 }
                             }
                         }
-                    }
-                }
-            }
-        }
-
-        // 1b. Band-Free Testing Bypass Controls (Normal Mode + Task Mode)
-        item {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = stringResource(R.string.hub_testing_bypass_section_title),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = stringResource(R.string.hub_testing_bypass_section_desc),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 52.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.normal_testing_bypass_title),
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = if (liveState.isNormalModeTestingBypassEnabled) TapMindCyan else MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = stringResource(R.string.normal_testing_bypass_desc),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = liveState.isNormalModeTestingBypassEnabled,
-                            onCheckedChange = onToggleNormalModeTestingBypass,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("hub_normal_testing_bypass_toggle")
-                        )
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 52.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.task_testing_bypass_title),
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = if (liveState.isTaskModeTestingBypassEnabled) TapMindCyan else MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = stringResource(R.string.task_testing_bypass_desc),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = liveState.isTaskModeTestingBypassEnabled,
-                            onCheckedChange = onToggleTaskModeTestingBypass,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("hub_task_testing_bypass_toggle")
-                        )
                     }
                 }
             }
@@ -1361,6 +1363,8 @@ fun SmartBandHubScreen(
                         }
                     }
                 }
+            }
+        }
             }
         }
     }

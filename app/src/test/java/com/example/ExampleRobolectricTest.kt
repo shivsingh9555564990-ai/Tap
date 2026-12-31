@@ -306,28 +306,18 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `normal mode and task mode testing bypass toggle independently while band lock default stays false`() {
+    fun `strict hardware lock stays false by default and task submode updates cleanly without bypass`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         assertFalse(com.example.band.BluetoothBandState().isAppUnlockedForBand)
+        assertFalse(com.example.band.BluetoothBandState().isAudioOutputPermitted)
 
-        com.example.agent.AgentRuntimeState.setTaskModeTestingBypass(context, true)
-        com.example.agent.AgentRuntimeState.setNormalModeTestingBypass(context, true)
         com.example.agent.AgentRuntimeState.setTaskSubMode(context, com.example.agent.TaskSubMode.EXECUTE_MODE)
-        assertTrue(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
-        assertTrue(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
         assertEquals(
             com.example.agent.TaskSubMode.EXECUTE_MODE,
             com.example.agent.AgentRuntimeState.state.value.taskSubMode
         )
 
-        com.example.agent.AgentRuntimeState.setNormalModeTestingBypass(context, false)
-        assertTrue(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
-        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
-
-        com.example.agent.AgentRuntimeState.setTaskModeTestingBypass(context, false)
         com.example.agent.AgentRuntimeState.setTaskSubMode(context, com.example.agent.TaskSubMode.PLAN_MODE)
-        assertFalse(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
-        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
         assertEquals(
             com.example.agent.TaskSubMode.PLAN_MODE,
             com.example.agent.AgentRuntimeState.state.value.taskSubMode
@@ -1043,5 +1033,158 @@ class ExampleRobolectricTest {
         assertEquals(4, normalTools.length())
         assertTrue(normalTools.toString().contains("\"artist\""))
         assertTrue(normalTools.toString().contains("\"criteria\""))
+    }
+
+    @Test
+    fun `deepx integration isolates host intents, keeps recording section in band hub, and locks speaker audio`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Recording / NotesPdf is shifted inside SmartBandHubScreen sections
+        assertEquals(
+            setOf(
+                com.example.ui.SmartBandHubSection.BAND_HUB,
+                com.example.ui.SmartBandHubSection.CLASS_RECORDING
+            ),
+            com.example.ui.SmartBandHubSection.entries.toSet()
+        )
+
+        // 2. DeepX audio gate strictly refuses output when authorized Mini boost 4 band is disconnected (zero bypass)
+        assertFalse(ai.skydive.agent.voice.DeepXBandSpeakerGate.isAuthorizedBandConnected(context))
+        org.junit.Assert.assertNull(
+            ai.skydive.agent.voice.DeepXBandSpeakerGate.findAuthorizedOutputDevice(context)
+        )
+
+        // 2b. Bluetooth A2DP loudspeakers must NEVER be treated as sealed headsets so echo suppression stays active
+        assertFalse(
+            ai.skydive.agent.voice.DeepXBandSpeakerGate.isSealedHeadsetDeviceType(
+                android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            )
+        )
+        assertFalse(
+            ai.skydive.agent.voice.DeepXBandSpeakerGate.isSealedHeadsetDeviceType(
+                android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER
+            )
+        )
+        assertTrue(
+            ai.skydive.agent.voice.DeepXBandSpeakerGate.isSealedHeadsetDeviceType(
+                android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET
+            )
+        )
+        // Residual loudspeaker echo (RMS 1400 during loud 5000 speaker playback) must NOT false-trigger barge-in
+        assertFalse(
+            ai.skydive.agent.voice.JarvisLoudAudioEngine.detectAdaptiveBargeIn(
+                micRms = 1400.0,
+                micZcr = 0.12f,
+                speakerRms = 5000.0,
+                echoCouplingRatio = 0.24,
+                externalHeadsetActive = false
+            )
+        )
+
+        // 3. DeepXHostBridge launch intents target com.example.MainActivity and emit DeepX tab signal
+        val launchIntent = ai.skydive.agent.core.DeepXHostBridge.createLaunchDeepXIntent(
+            context = context,
+            authorizeVoice = true
+        )
+        assertEquals("com.example.MainActivity", launchIntent.component?.className)
+        assertTrue(launchIntent.getBooleanExtra(ai.skydive.agent.core.DeepXHostBridge.EXTRA_OPEN_DEEPX_TAB, false))
+
+        val beforeTabSig = ai.skydive.agent.core.DeepXHostBridge.openDeepXTabSignal.value
+        val beforeVoiceSig = ai.skydive.agent.core.DeepXHostBridge.autoListenSignal.value
+        ai.skydive.agent.core.DeepXHostBridge.onHostIntent(launchIntent, isFreshCreate = true)
+        assertEquals(beforeTabSig + 1, ai.skydive.agent.core.DeepXHostBridge.openDeepXTabSignal.value)
+        assertEquals(beforeVoiceSig + 1, ai.skydive.agent.core.DeepXHostBridge.autoListenSignal.value)
+    }
+
+    @Test
+    fun `deepx defaults to Gemini Live while keeping Cartesia, Standard, Local, and Offline switchable`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Fresh AgentPrefs defaults active voice provider to Gemini Live ("gemini")
+        assertEquals("gemini", ai.skydive.agent.core.AgentPrefs.getActiveVoiceProvider(context))
+
+        // 2. Call-mode router prioritizes Gemini Live by default even if Cartesia is also configured
+        assertEquals(
+            "gemini_live",
+            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
+                voicePref = "gemini",
+                hasGeminiKey = true,
+                hasCartesiaConfigured = true,
+                hasLocalNeuralConfigured = true
+            )
+        )
+        assertEquals(
+            "gemini_live",
+            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
+                voicePref = "auto",
+                hasGeminiKey = true,
+                hasCartesiaConfigured = true,
+                hasLocalNeuralConfigured = true
+            )
+        )
+
+        // 3. Explicit user switches honor Cartesia, Standard, Local, and Offline immediately
+        assertEquals(
+            "cartesia",
+            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
+                voicePref = "cartesia",
+                hasGeminiKey = true,
+                hasCartesiaConfigured = true,
+                hasLocalNeuralConfigured = false
+            )
+        )
+        assertEquals(
+            "standard",
+            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
+                voicePref = "standard",
+                hasGeminiKey = true,
+                hasCartesiaConfigured = false,
+                hasLocalNeuralConfigured = false
+            )
+        )
+        assertEquals(
+            "local_tts",
+            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
+                voicePref = "local_tts",
+                hasGeminiKey = true,
+                hasCartesiaConfigured = false,
+                hasLocalNeuralConfigured = true
+            )
+        )
+        assertEquals(
+            "offline",
+            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
+                voicePref = "offline",
+                hasGeminiKey = true,
+                hasCartesiaConfigured = true,
+                hasLocalNeuralConfigured = true
+            )
+        )
+
+        // 4. NaturalVoicePipeline route resolver prefers Gemini for default/auto & honors user switches
+        assertEquals(
+            "gemini",
+            ai.skydive.agent.voice.NaturalVoicePipeline.resolveVoiceRoute(
+                activePref = "auto",
+                hasCartesiaKey = true,
+                hasCartesiaVoice = true,
+                cartesiaEnabled = true,
+                hasGeminiKey = true,
+                geminiTtsEnabled = true,
+                hasLocalNeuralServer = false
+            )
+        )
+        assertEquals(
+            "cartesia",
+            ai.skydive.agent.voice.NaturalVoicePipeline.resolveVoiceRoute(
+                activePref = "cartesia",
+                hasCartesiaKey = true,
+                hasCartesiaVoice = true,
+                cartesiaEnabled = true,
+                hasGeminiKey = true,
+                geminiTtsEnabled = true,
+                hasLocalNeuralServer = false
+            )
+        )
     }
 }

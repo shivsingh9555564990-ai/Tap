@@ -721,14 +721,7 @@ class TapMindAccessibilityService : AccessibilityService() {
             return super.onKeyEvent(event)
         }
         val bandConnected = runCatching {
-            val bandUnlocked = TapMindBluetoothBandManager.getInstance(applicationContext).refreshState().isAppUnlockedForBand
-            val st = AgentRuntimeState.state.value
-            val bypassUnlocked = if (st.activeAppMode == TapMindAppMode.TASK_MODE) {
-                st.isTaskModeTestingBypassEnabled
-            } else {
-                st.isNormalModeTestingBypassEnabled
-            }
-            bandUnlocked || bypassUnlocked
+            TapMindBluetoothBandManager.getInstance(applicationContext).refreshState().isAppUnlockedForBand
         }.getOrDefault(false)
         if (!bandConnected) {
             return super.onKeyEvent(event)

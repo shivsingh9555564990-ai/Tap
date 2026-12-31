@@ -126,13 +126,11 @@ class TapMindAgentService : Service() {
         )
     }
     private fun isTaskModeUnlocked(): Boolean {
-        return bandManager.refreshState().isAppUnlockedForBand ||
-            AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled
+        return bandManager.refreshState().isAppUnlockedForBand
     }
 
     private fun isNormalModeUnlocked(): Boolean {
-        return bandManager.refreshState().isAppUnlockedForBand ||
-            AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled
+        return bandManager.refreshState().isAppUnlockedForBand
     }
 
     private fun isActiveModeUnlocked(): Boolean {
@@ -143,11 +141,8 @@ class TapMindAgentService : Service() {
         }
     }
 
-    private fun isAnyModeBypassOrBandUnlocked(): Boolean {
-        val st = AgentRuntimeState.state.value
-        return bandManager.refreshState().isAppUnlockedForBand ||
-            st.isNormalModeTestingBypassEnabled ||
-            st.isTaskModeTestingBypassEnabled
+    private fun isBandUnlocked(): Boolean {
+        return bandManager.refreshState().isAppUnlockedForBand
     }
 
     private fun isExecuteModeSilentNow(): Boolean {
@@ -158,15 +153,8 @@ class TapMindAgentService : Service() {
     private fun speakTaskStatusOnSpeaker(devanagariText: String, flushQueue: Boolean = false) {
         val clean = devanagariText.trim()
         if (clean.isBlank() || AgentRuntimeState.state.value.isVoiceMuted) return
-        val hasBand = bandManager.findAuthorizedBluetoothOutputDevice() != null
-        if (hasBand) {
+        if (bandManager.findAuthorizedBluetoothOutputDevice() != null) {
             voiceController.speakDevanagariNonBlocking(devanagariText = clean, flushQueue = flushQueue)
-        } else {
-            GeminiMaleVoiceTtsEngine.getInstance(applicationContext).speakMessage(
-                messageId = System.currentTimeMillis(),
-                rawText = clean,
-                allowPhoneSpeakerFallback = true
-            )
         }
     }
 
@@ -932,7 +920,7 @@ class TapMindAgentService : Service() {
             AgentRuntimeState.update {
                 it.copy(
                     activeActionBadge = "UNVERIFIED 🔒",
-                    lastBandAudioBlockedNotice = "🔒 Unverified Device — Connect Mini boost 4 or enable Testing Bypass"
+                    lastBandAudioBlockedNotice = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})"
                 )
             }
             return
@@ -954,7 +942,7 @@ class TapMindAgentService : Service() {
             AgentRuntimeState.update {
                 it.copy(
                     activeActionBadge = "UNVERIFIED 🔒",
-                    lastBandAudioBlockedNotice = "🔒 Unverified Device — Connect Mini boost 4 or enable Testing Bypass"
+                    lastBandAudioBlockedNotice = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})"
                 )
             }
             return
@@ -1672,7 +1660,7 @@ class TapMindAgentService : Service() {
                 if (!isActiveModeUnlocked()) {
                     promoteToForeground(
                         title = "TapMind • 🔒 Unverified Device",
-                        body = "Connect Mini boost 4 or enable Testing Bypass",
+                        body = "Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})",
                         badge = "LOCKED 🔒",
                         isPaused = false,
                         isRunning = false,
@@ -1773,15 +1761,15 @@ class TapMindAgentService : Service() {
                 provisionOfflineVoiceModelsInBackground(forceRetryDownload = true)
             }
             ACTION_ENTER_FLOATING_SKYDIVE -> {
-                if (!isAnyModeBypassOrBandUnlocked()) return START_STICKY
+                if (!isBandUnlocked()) return START_STICKY
                 enterFloatingSkydiveSession()
             }
             ACTION_FLOATING_ORB_TAP -> {
-                if (!isAnyModeBypassOrBandUnlocked()) return START_STICKY
+                if (!isBandUnlocked()) return START_STICKY
                 triggerFloatingOrbTapInService()
             }
             ACTION_FLOATING_TEXT_COMMAND -> {
-                if (!isAnyModeBypassOrBandUnlocked()) return START_STICKY
+                if (!isBandUnlocked()) return START_STICKY
                 val cmd = intent.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
                 if (cmd.isNotBlank()) {
                     clearUserHardKillGate()
@@ -1875,7 +1863,7 @@ class TapMindAgentService : Service() {
     private fun connectNormalLiveWsSession(startVoiceLoop: Boolean) {
         if (!isNormalModeUnlocked()) {
             serviceScope.launch {
-                val lockMsg = "🔒 Unverified Device — Mini boost 4 connect karein ya Normal Mode me 'Bypass ON' dabayein."
+                val lockMsg = "🔒 Unverified Device — Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) connect karein."
                 chatRepository.addNormalSystemMessage(lockMsg, badge = "UNVERIFIED 🔒")
             }
             return
@@ -2039,7 +2027,7 @@ class TapMindAgentService : Service() {
     private fun connectTaskLiveWsSession(startVoiceLoop: Boolean) {
         if (!isTaskModeUnlocked()) {
             serviceScope.launch {
-                val lockMsg = "🔒 Unverified Device — पहले Mini boost 4 कनेक्ट करें या Testing Bypass ऑन करें।"
+                val lockMsg = "🔒 Unverified Device — पहले Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) कनेक्ट करें।"
                 chatRepository.addSystemMessage(lockMsg, badge = "LOCKED 🔒")
             }
             return
@@ -2361,11 +2349,11 @@ class TapMindAgentService : Service() {
     ) {
         if (!isNormalModeUnlocked()) {
             serviceScope.launch {
-                val lockMsg = "🔒 Unverified Device: पहले Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) कनेक्ट करें या Normal Mode में 'Bypass ON' दबाएँ।"
+                val lockMsg = "🔒 Unverified Device: पहले Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) कनेक्ट करें।"
                 chatRepository.addNormalSystemMessage(text = lockMsg, badge = "UNVERIFIED 🔒")
                 AgentRuntimeState.update {
                     it.copy(
-                        liveStatusLine = "🔒 Unverified Device — Connect Mini boost 4 or tap Bypass ON",
+                        liveStatusLine = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})",
                         activeActionBadge = "UNVERIFIED 🔒",
                         lastBandAudioBlockedNotice = lockMsg
                     )
@@ -2464,15 +2452,6 @@ class TapMindAgentService : Service() {
                         text = result.spokenText,
                         languageTag = result.spokenLanguageTag,
                         flushQueue = true
-                    )
-                } else if (AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled &&
-                    !AgentRuntimeState.state.value.isVoiceMuted &&
-                    result.spokenText.isNotBlank()
-                ) {
-                    GeminiMaleVoiceTtsEngine.getInstance(applicationContext).speakMessage(
-                        messageId = System.currentTimeMillis(),
-                        rawText = result.spokenText,
-                        allowPhoneSpeakerFallback = true
                     )
                 }
             } catch (e: CancellationException) {
@@ -2671,8 +2650,8 @@ class TapMindAgentService : Service() {
         fromVoice: Boolean,
         skipDispatchVoiceAck: Boolean = false
     ) {
-        if (!isAnyModeBypassOrBandUnlocked()) {
-            val lockMsg = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) or enable Testing Bypass."
+        if (!isBandUnlocked()) {
+            val lockMsg = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})."
             AgentRuntimeState.update {
                 it.copy(
                     floatingReplyText = lockMsg,
@@ -2881,7 +2860,7 @@ class TapMindAgentService : Service() {
         if (!isNormalModeUnlocked()) {
             serviceScope.launch {
                 chatRepository.addNormalSystemMessage(
-                    text = "🔒 Smart Band कनेक्ट नहीं है — पहले Bluetooth Band (${bandState.authorizedBandName.ifBlank { "M3" }}) कनेक्ट करें या Normal Mode में Bypass ON करें।",
+                    text = "🔒 Unverified Device — पहले Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) कनेक्ट करें।",
                     badge = "BAND LOCKED 🔒"
                 )
             }
@@ -2938,9 +2917,9 @@ class TapMindAgentService : Service() {
         if (alwaysOnLiveJob?.isActive == true) return
         if (!PermissionUtils.isMicrophonePermissionGranted(applicationContext)) return
         promoteToForeground(
-            title = "TapMind • Always-On Live Band 🎧",
+            title = "TapMind • Always-On Live 🎧",
             body = "बिना बटन और बिना वेक-वर्ड लगातार बातचीत चालू है",
-            badge = "LIVE BAND 🎧",
+            badge = "LIVE 🎧",
             isPaused = false,
             isRunning = true,
             showHud = false,
@@ -3350,7 +3329,7 @@ class TapMindAgentService : Service() {
     }
 
     private fun triggerEmergencySosInService(skipLeadingTone: Boolean = false) {
-        if (!isAnyModeBypassOrBandUnlocked()) return
+        if (!isBandUnlocked()) return
         serviceScope.launch {
             if (!skipLeadingTone) {
                 voiceController.playBandToneNonBlocking(BandCueTone.SOS_ALERT_CHIME, flushQueue = true)
@@ -3377,7 +3356,7 @@ class TapMindAgentService : Service() {
     }
 
     private fun runOfflineUtilitySummaryInService(skipLeadingTone: Boolean = false) {
-        if (!isAnyModeBypassOrBandUnlocked()) return
+        if (!isBandUnlocked()) return
         serviceScope.launch {
             if (!skipLeadingTone) {
                 voiceController.playBandToneNonBlocking(BandCueTone.STATUS_INFO_CHIME, flushQueue = true)
@@ -3553,7 +3532,7 @@ class TapMindAgentService : Service() {
         if (!isTaskModeUnlocked()) {
             serviceScope.launch {
                 chatRepository.addSystemMessage(
-                    text = "🔒 Execute Mode के लिए पहले Mini boost 4 कनेक्ट करें या Testing Bypass ऑन करें।",
+                    text = "🔒 Execute Mode के लिए पहले Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) कनेक्ट करें।",
                     badge = "LOCKED 🔒"
                 )
             }
@@ -3683,7 +3662,7 @@ class TapMindAgentService : Service() {
                 appendLine("no recorded errors")
             }
             appendLine("=== SWITCHES_AND_SETTINGS ===")
-            appendLine("voiceMuted=${st.isVoiceMuted}, wakeWord=${st.isHeyMindWakeWordEnabled}, floatingTts=${st.isFloatingTtsModeEnabled}, demoMax=${st.isDemoMaxStreamingEnabled}, screenHighlighter=${st.isScreenHighlighterEnabled}, taskTestingBypass=${st.isTaskModeTestingBypassEnabled}, normalTestingBypass=${st.isNormalModeTestingBypassEnabled}")
+            appendLine("voiceMuted=${st.isVoiceMuted}, wakeWord=${st.isHeyMindWakeWordEnabled}, floatingTts=${st.isFloatingTtsModeEnabled}, demoMax=${st.isDemoMaxStreamingEnabled}, screenHighlighter=${st.isScreenHighlighterEnabled}")
             appendLine("activationMode=${st.activationMode}, translatorMode=${st.translatorMode}, lectureMic=${st.lectureMicSource}, recording=${st.isRecordingLecture} (${st.lectureRecordingSeconds}s), timerRemaining=${st.activeTimerRemainingSec}s")
             appendLine("offlineSpeech=${st.offlineSpeechStatus} (${st.offlineSpeechActiveLang}), taskWsConnected=${st.isTaskLiveWsConnected}, normalWsConnected=${st.isNormalLiveWsConnected}")
             appendLine("bandConnected=${band.isAuthorizedBandConnected}, unlockedForBand=${band.isAppUnlockedForBand}")
@@ -3732,7 +3711,7 @@ class TapMindAgentService : Service() {
         if (!isTaskModeUnlocked()) {
             serviceScope.launch {
                 chatRepository.addSystemMessage(
-                    text = "🔒 Plan Mode के लिए पहले Mini boost 4 कनेक्ट करें या Testing Bypass ऑन करें।",
+                    text = "🔒 Plan Mode के लिए पहले Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) कनेक्ट करें।",
                     badge = "LOCKED 🔒"
                 )
             }
@@ -4504,7 +4483,7 @@ class TapMindAgentService : Service() {
                     return errJson("Smart Band abhi Bluetooth se connected nahi hai — pehle Band connect karein (phone speaker par test audio block hai).")
                 }
                 voiceController.speakSmartBandTextNonBlocking(
-                    "टैपमाइंड स्मार्ट बैंड ऑडियो टेस्ट सफल।",
+                    "टैपमाइंड ऑडियो टेस्ट सफल।",
                     languageTag = "hi-IN",
                     flushQueue = true
                 )
@@ -5443,7 +5422,7 @@ class TapMindAgentService : Service() {
     ) {
         if (!isTaskModeUnlocked()) {
             serviceScope.launch {
-                val lockMsg = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) or enable Testing Bypass to run tasks."
+                val lockMsg = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) to run tasks."
                 chatRepository.addSystemMessage(lockMsg, badge = "UNVERIFIED 🔒")
                 AgentRuntimeState.update {
                     it.copy(
@@ -9223,7 +9202,7 @@ class TapMindAgentService : Service() {
             AgentRuntimeState.update {
                 it.copy(
                     activeActionBadge = "LOCKED 🔒",
-                    liveStatusLine = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) or enable Testing Bypass"
+                    liveStatusLine = "🔒 Unverified Device — Connect Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})"
                 )
             }
             return
@@ -9403,7 +9382,7 @@ class TapMindAgentService : Service() {
         if (!isTaskModeUnlocked()) {
             postTaskInterruptedAlertNotification(
                 goal = cp.activeUserCommand,
-                reasonHindi = "Mini boost 4 कनेक्ट करें या Testing Bypass ऑन करके ▶ Resume दबाएँ",
+                reasonHindi = "Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) कनेक्ट करके ▶ Resume दबाएँ",
                 stepNum = cp.stepNum
             )
             return
@@ -9466,7 +9445,7 @@ class TapMindAgentService : Service() {
         if (!isTaskModeUnlocked()) {
             postTaskInterruptedAlertNotification(
                 goal = cp.activeUserCommand,
-                reasonHindi = "Mini boost 4 कनेक्ट करके या Testing Bypass ऑन करके ▶ Resume दबाएँ",
+                reasonHindi = "Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) कनेक्ट करके ▶ Resume दबाएँ",
                 stepNum = cp.stepNum
             )
             return

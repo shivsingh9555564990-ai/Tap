@@ -43,8 +43,6 @@
     <string name="task_submode_plan_label">Plan Mode</string>
     <string name="task_submode_execute_label">Execute Mode</string>
     <string name="task_start_execute_cta">Start Execute ▶</string>
-    <string name="task_testing_bypass_title">Band-Free Task Testing</string>
-    <string name="task_testing_bypass_desc">Test Task Mode Plan &amp; Execute without connecting Mini boost 4</string>
     <string name="task_plan_overview_header">Planned Tasks Checklist</string>
     <string name="task_queued_batches_fmt">%1$d Queued</string>
     <string name="task_step_running_desc">Task currently running</string>
@@ -82,12 +80,10 @@
     <string name="virtual_browser_watch_live">Watch Live</string>
     <string name="virtual_browser_close_desc">Close Virtual Browser</string>
     <string name="virtual_browser_open_chrome">Open in Chrome</string>
-    <string name="normal_testing_bypass_title">Band-Free Normal Testing</string>
-    <string name="normal_testing_bypass_desc">Test Normal AI, Live Voice &amp; Chat without connecting Mini boost 4</string>
-    <string name="bypass_enable_cta">Bypass ON</string>
-    <string name="bypass_disable_cta">Bypass OFF</string>
-    <string name="normal_testing_bypass_active_banner">Normal Testing Bypass ON • Band-Free</string>
-    <string name="task_testing_bypass_active_banner">Task Testing Bypass ON • Band-Free</string>
-    <string name="hub_testing_bypass_section_title">Testing Bypass (Band-Free Mode)</string>
-    <string name="hub_testing_bypass_section_desc">Quickly bypass the Mini boost 4 hardware lock separately for Normal Mode or Task Mode testing.</string>
+    <string name="skydive_accessibility_service_label">DeepX Screen Control</string>
+    <string name="skydive_accessibility_service_description">Lets DeepX tap, scroll, type, skip ads, extract text, and control app windows on your phone when you ask. You can stop or pause anytime in one tap.</string>
+    <string name="skydive_notification_listener_label">DeepX Notification Reader</string>
+    <string name="band_subtab_hub">Band &amp; Vault</string>
+    <string name="band_subtab_recording">Recording &amp; PDF</string>
+    <string name="deepx_tab_label">DeepX</string>
 </resources>

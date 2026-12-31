@@ -36,7 +36,7 @@ data class PushToTalkCaptureResult(
 )
 
 /**
- * Unified Voice Controller for TapMind Smart Band & Mobile Agent.
+ * Unified Voice Controller for TapMind Mobile Agent.
  *
  * STRICT HARDWARE AUDIO RULE:
  * - ALL speech output routes exclusively through [TapMindBandAudioEngine] -> Bluetooth-pinned AudioTrack.

@@ -338,13 +338,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun isTaskModeUnlocked(): Boolean {
-        return bandManager.refreshState().isAppUnlockedForBand ||
-            AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled
+        return bandManager.refreshState().isAppUnlockedForBand
     }
 
     fun isNormalModeUnlocked(): Boolean {
-        return bandManager.refreshState().isAppUnlockedForBand ||
-            AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled
+        return bandManager.refreshState().isAppUnlockedForBand
     }
 
     // Dual-Mode, Auto-Routing & Persistent Normal Live WebSocket Controls
@@ -358,32 +356,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setTaskSubMode(@Suppress("UNUSED_PARAMETER") subMode: TaskSubMode) {
         TapMindAgentService.switchTaskSubMode(getApplication(), TaskSubMode.EXECUTE_MODE)
-    }
-
-    fun setTaskModeTestingBypass(enabled: Boolean) {
-        AgentRuntimeState.setTaskModeTestingBypass(getApplication(), enabled)
-        AgentRuntimeState.update {
-            it.copy(
-                lastBandHubFeedback = if (enabled) {
-                    "⚡ Task Mode Testing Bypass ON — Mini boost 4 ke bina Task Mode test karein."
-                } else {
-                    "🔒 Task Mode Testing Bypass OFF — Mini boost 4 hardware lock active."
-                }
-            )
-        }
-    }
-
-    fun setNormalModeTestingBypass(enabled: Boolean) {
-        AgentRuntimeState.setNormalModeTestingBypass(getApplication(), enabled)
-        AgentRuntimeState.update {
-            it.copy(
-                lastBandHubFeedback = if (enabled) {
-                    "⚡ Normal Mode Testing Bypass ON — Mini boost 4 ke bina Normal AI test karein."
-                } else {
-                    "🔒 Normal Mode Testing Bypass OFF — Mini boost 4 hardware lock active."
-                }
-            )
-        }
     }
 
     fun startPlannedExecution() {
@@ -489,7 +461,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (st.isAppUnlockedForBand && st.isAuthorizedBandConnected) {
             TapMindAgentService.speakStrictlyOnBand(
                 context = getApplication(),
-                text = "टैपमाइंड स्मार्ट बैंड ऑडियो टेस्ट सफल। आवाज़ सीधे आपके ब्लूटूथ बैंड से आ रही है।",
+                text = "टैपमाइंड ऑडियो टेस्ट सफल। आवाज़ सीधे आपके ब्लूटूथ बैंड से आ रही है।",
                 languageTag = "hi-IN"
             )
             AgentRuntimeState.update {
@@ -1462,8 +1434,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun postHardwareLockedChatFeedback(textToSend: String, isNormalMode: Boolean) {
-        val lockShort = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} or tap Bypass ON."
-        val lockChatBody = "🔒 Hardware Lock Active: ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) connect karein ya testing ke liye ऊपर 'Bypass ON' दबाएँ।"
+        val lockShort = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})."
+        val lockChatBody = "🔒 Hardware Lock Active: ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) connect karein — phone speaker locked hai."
         AgentRuntimeState.update {
             it.copy(lastBandHubFeedback = lockShort)
         }
@@ -1507,7 +1479,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (!isNormalModeUnlocked()) {
             AgentRuntimeState.update {
                 it.copy(
-                    lastBandHubFeedback = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} or tap Bypass ON."
+                    lastBandHubFeedback = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC})."
                 )
             }
             return
