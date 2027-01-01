@@ -345,7 +345,7 @@ data class CapturedPhoneNotification(
     val timestampMs: Long = System.currentTimeMillis()
 )
 
-class TapMindAccessibilityService : ai.skydive.agent.accessibility.SkydiveAccessibilityService() {
+class TapMindAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var latestSnapshotElements: Map<Int, UiElementNode> = emptyMap()
@@ -444,17 +444,15 @@ class TapMindAccessibilityService : ai.skydive.agent.accessibility.SkydiveAccess
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        applyServiceFlags(true)
         hudOverlay = OnScreenHudOverlay(this)
         highlightOverlay = TapMindScreenHighlightOverlay(this)
         _instance.value = this
-        Log.i(TAG, "TapMindAccessibilityService connected and ready (unified TapMind + DeepX)")
+        Log.i(TAG, "TapMindAccessibilityService connected and ready")
         maybeEnsureBackgroundWakeWordAlive()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        super.onAccessibilityEvent(event)
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg.isNotBlank() && pkg != packageName) {
             lastKnownPackage = pkg
@@ -723,7 +721,14 @@ class TapMindAccessibilityService : ai.skydive.agent.accessibility.SkydiveAccess
             return super.onKeyEvent(event)
         }
         val bandConnected = runCatching {
-            TapMindBluetoothBandManager.getInstance(applicationContext).refreshState().isAppUnlockedForBand
+            val bandUnlocked = TapMindBluetoothBandManager.getInstance(applicationContext).refreshState().isAppUnlockedForBand
+            val st = AgentRuntimeState.state.value
+            val bypassUnlocked = if (st.activeAppMode == TapMindAppMode.TASK_MODE) {
+                st.isTaskModeTestingBypassEnabled
+            } else {
+                st.isNormalModeTestingBypassEnabled
+            }
+            bandUnlocked || bypassUnlocked
         }.getOrDefault(false)
         if (!bandConnected) {
             return super.onKeyEvent(event)
@@ -744,7 +749,6 @@ class TapMindAccessibilityService : ai.skydive.agent.accessibility.SkydiveAccess
     }
 
     override fun onInterrupt() {
-        super.onInterrupt()
         Log.w(TAG, "TapMindAccessibilityService interrupted")
     }
 

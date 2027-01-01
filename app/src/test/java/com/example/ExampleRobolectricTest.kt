@@ -98,55 +98,48 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `normal mode locks exclusively to Custom Base URL while Gemini parsers remain verified`() {
+    fun `geminiNormal selected model updates cleanly from live fetch and preserves user choice`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         com.example.ai.AiProviderConfigStore.init(context)
 
-        val customCfg = com.example.ai.AiProviderConfig(
+        val initialGeminiCfg = com.example.ai.AiProviderConfig(
             mode = com.example.ai.AiProviderMode.GEMINI_API,
-            customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
-                baseUrl = com.example.ai.AiProviderConfig.CUSTOM_BASE_URL,
-                apiKeys = listOf("sk-normal-custom-123"),
-                selectedModel = "",
-                cachedFetchedModels = emptyList()
-            ),
             geminiNormalProfile = com.example.ai.ProviderProfileConfig(
                 apiKeys = listOf("AIzaSyDynamicTestKey1234567890"),
                 baseUrl = com.example.ai.AiProviderConfig.GEMINI_REST_BASE_URL,
-                selectedModel = "gemini-2.5-pro",
-                cachedFetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro")
+                selectedModel = "",
+                cachedFetchedModels = emptyList()
             )
         )
-        com.example.ai.AiProviderConfigStore.updateAndSave(context, customCfg, synchronousCommit = true)
+        com.example.ai.AiProviderConfigStore.updateAndSave(context, initialGeminiCfg, synchronousCommit = true)
 
         com.example.ai.AiProviderConfigStore.updateFetchedModelsCacheSafely(
             context = context,
-            targetMode = com.example.ai.AiProviderMode.CUSTOM_BASE_URL,
-            fetchedModels = listOf("custom-fast-1", "custom-pro-2"),
-            preferredSelectedModelIfBlank = "custom-fast-1"
+            targetMode = com.example.ai.AiProviderMode.GEMINI_API,
+            fetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro"),
+            preferredSelectedModelIfBlank = "gemini-2.5-flash"
         )
         val afterFirstFetch = com.example.ai.AiProviderConfigStore.current()
-        assertEquals(com.example.ai.AiProviderMode.CUSTOM_BASE_URL, afterFirstFetch.mode)
-        assertEquals("custom-fast-1", afterFirstFetch.customBaseUrlProfile.selectedModel)
+        assertEquals(com.example.ai.AiProviderMode.GEMINI_API, afterFirstFetch.mode)
+        assertEquals("gemini-2.5-flash", afterFirstFetch.geminiNormalProfile.selectedModel)
 
-        // User chooses custom-pro-2; subsequent fetch must preserve user choice
+        // User chooses gemini-2.5-pro; subsequent fetch must preserve user choice
         com.example.ai.AiProviderConfigStore.updateAndSave(
             context = context,
             newConfig = afterFirstFetch.copy(
-                customBaseUrlProfile = afterFirstFetch.customBaseUrlProfile.copy(selectedModel = "custom-pro-2")
+                geminiNormalProfile = afterFirstFetch.geminiNormalProfile.copy(selectedModel = "gemini-2.5-pro")
             ),
             synchronousCommit = true
         )
         com.example.ai.AiProviderConfigStore.updateFetchedModelsCacheSafely(
             context = context,
-            targetMode = com.example.ai.AiProviderMode.CUSTOM_BASE_URL,
-            fetchedModels = listOf("custom-fast-1", "custom-pro-2"),
-            preferredSelectedModelIfBlank = "custom-fast-1"
+            targetMode = com.example.ai.AiProviderMode.GEMINI_API,
+            fetchedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro"),
+            preferredSelectedModelIfBlank = "gemini-2.5-flash"
         )
         val afterSecondFetch = com.example.ai.AiProviderConfigStore.current()
-        assertEquals("custom-pro-2", afterSecondFetch.customBaseUrlProfile.selectedModel)
-        assertEquals(com.example.ai.AiProviderMode.CUSTOM_BASE_URL, com.example.ai.AiProviderConfigStore.resolveEndpoint().mode)
-        assertEquals("custom-pro-2", com.example.ai.AiProviderConfigStore.resolveEndpoint().selectedModel)
+        assertEquals("gemini-2.5-pro", afterSecondFetch.geminiNormalProfile.selectedModel)
+        assertEquals("gemini-2.5-pro", com.example.ai.AiProviderConfigStore.resolveEndpoint().selectedModel)
 
         // Dynamic Gemini models parser filters strictly generateContent chat models & strips "models/" prefix
         val liveGeminiModelsJson = """
@@ -313,18 +306,28 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `strict hardware lock stays false by default and task submode updates cleanly without bypass`() {
+    fun `normal mode and task mode testing bypass toggle independently while band lock default stays false`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         assertFalse(com.example.band.BluetoothBandState().isAppUnlockedForBand)
-        assertFalse(com.example.band.BluetoothBandState().isAudioOutputPermitted)
 
+        com.example.agent.AgentRuntimeState.setTaskModeTestingBypass(context, true)
+        com.example.agent.AgentRuntimeState.setNormalModeTestingBypass(context, true)
         com.example.agent.AgentRuntimeState.setTaskSubMode(context, com.example.agent.TaskSubMode.EXECUTE_MODE)
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
         assertEquals(
             com.example.agent.TaskSubMode.EXECUTE_MODE,
             com.example.agent.AgentRuntimeState.state.value.taskSubMode
         )
 
+        com.example.agent.AgentRuntimeState.setNormalModeTestingBypass(context, false)
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
+
+        com.example.agent.AgentRuntimeState.setTaskModeTestingBypass(context, false)
         com.example.agent.AgentRuntimeState.setTaskSubMode(context, com.example.agent.TaskSubMode.PLAN_MODE)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
         assertEquals(
             com.example.agent.TaskSubMode.PLAN_MODE,
             com.example.agent.AgentRuntimeState.state.value.taskSubMode
@@ -463,15 +466,14 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `planMode Custom URL vault caches models independently from Execute Mode`() {
+    fun `planMode Flash vault caches ranked Flash models independently from Execute Mode`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         com.example.ai.AiProviderConfigStore.init(context)
 
         val seeded = com.example.ai.AiProviderConfig(
             mode = com.example.ai.AiProviderMode.GROQ_API,
-            planCustomBaseUrlProfile = com.example.ai.ProviderProfileConfig(
-                baseUrl = com.example.ai.AiProviderConfig.CUSTOM_BASE_URL,
-                apiKeys = listOf("sk-plan-vault-123456"),
+            geminiPlanProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("AIzaPlanVaultTestKey123456"),
                 selectedModel = "",
                 cachedFetchedModels = emptyList()
             ),
@@ -488,10 +490,10 @@ class ExampleRobolectricTest {
             preferredSelectedModelIfBlank = ""
         )
         val after = com.example.ai.AiProviderConfigStore.current()
-        assertEquals("gemini-3.5-flash", after.planCustomBaseUrlProfile.selectedModel)
-        assertEquals("gemini-3.5-flash", after.planCustomBaseUrlProfile.cachedFetchedModels.first())
-        assertEquals("gemini-live-1", com.example.ai.AiProviderConfigStore.resolveTaskGeminiEndpoint().selectedModel)
-        assertEquals("gemini-3.5-flash", com.example.ai.AiProviderConfigStore.resolvePlanCustomBaseUrlEndpoint().selectedModel)
+        assertEquals("gemini-3.5-flash", after.geminiPlanProfile.selectedModel)
+        assertEquals("gemini-3.5-flash", after.geminiPlanProfile.cachedFetchedModels.first())
+        assertEquals("gemini-4-live", com.example.ai.AiProviderConfigStore.resolveTaskGeminiEndpoint().selectedModel)
+        assertEquals("gemini-3.5-flash", com.example.ai.AiProviderConfigStore.resolvePlanGeminiEndpoint().selectedModel)
     }
 
     @Test
@@ -1042,248 +1044,4 @@ class ExampleRobolectricTest {
         assertTrue(normalTools.toString().contains("\"artist\""))
         assertTrue(normalTools.toString().contains("\"criteria\""))
     }
-
-    @Test
-    fun `deepx integration isolates host intents, keeps recording section in band hub, and locks speaker audio`() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-
-        // 1. Recording / NotesPdf is shifted inside SmartBandHubScreen sections
-        assertEquals(
-            setOf(
-                com.example.ui.SmartBandHubSection.BAND_HUB,
-                com.example.ui.SmartBandHubSection.CLASS_RECORDING
-            ),
-            com.example.ui.SmartBandHubSection.entries.toSet()
-        )
-
-        // 2. DeepX audio gate strictly refuses output when authorized Mini boost 4 band is disconnected (zero bypass)
-        assertFalse(ai.skydive.agent.voice.DeepXBandSpeakerGate.isAuthorizedBandConnected(context))
-        org.junit.Assert.assertNull(
-            ai.skydive.agent.voice.DeepXBandSpeakerGate.findAuthorizedOutputDevice(context)
-        )
-
-        // 2b. Bluetooth A2DP loudspeakers must NEVER be treated as sealed headsets so echo suppression stays active
-        assertFalse(
-            ai.skydive.agent.voice.DeepXBandSpeakerGate.isSealedHeadsetDeviceType(
-                android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
-            )
-        )
-        assertFalse(
-            ai.skydive.agent.voice.DeepXBandSpeakerGate.isSealedHeadsetDeviceType(
-                android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER
-            )
-        )
-        assertTrue(
-            ai.skydive.agent.voice.DeepXBandSpeakerGate.isSealedHeadsetDeviceType(
-                android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET
-            )
-        )
-        // Residual loudspeaker echo (RMS 1400 during loud 5000 speaker playback) must NOT false-trigger barge-in
-        assertFalse(
-            ai.skydive.agent.voice.JarvisLoudAudioEngine.detectAdaptiveBargeIn(
-                micRms = 1400.0,
-                micZcr = 0.12f,
-                speakerRms = 5000.0,
-                echoCouplingRatio = 0.24,
-                externalHeadsetActive = false
-            )
-        )
-
-        // 3. DeepXHostBridge launch intents target com.example.MainActivity and emit DeepX tab signal
-        val launchIntent = ai.skydive.agent.core.DeepXHostBridge.createLaunchDeepXIntent(
-            context = context,
-            authorizeVoice = true
-        )
-        assertEquals("com.example.MainActivity", launchIntent.component?.className)
-        assertTrue(launchIntent.getBooleanExtra(ai.skydive.agent.core.DeepXHostBridge.EXTRA_OPEN_DEEPX_TAB, false))
-
-        val beforeTabSig = ai.skydive.agent.core.DeepXHostBridge.openDeepXTabSignal.value
-        val beforeVoiceSig = ai.skydive.agent.core.DeepXHostBridge.autoListenSignal.value
-        ai.skydive.agent.core.DeepXHostBridge.onHostIntent(launchIntent, isFreshCreate = true)
-        assertEquals(beforeTabSig + 1, ai.skydive.agent.core.DeepXHostBridge.openDeepXTabSignal.value)
-        assertEquals(beforeVoiceSig + 1, ai.skydive.agent.core.DeepXHostBridge.autoListenSignal.value)
-    }
-
-    @Test
-    fun `deepx defaults to Gemini Live while keeping Cartesia, Standard, Local, and Offline switchable`() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-
-        // 1. Fresh AgentPrefs defaults active voice provider to Gemini Live ("gemini")
-        assertEquals("gemini", ai.skydive.agent.core.AgentPrefs.getActiveVoiceProvider(context))
-
-        // 2. Call-mode router prioritizes Gemini Live by default even if Cartesia is also configured
-        assertEquals(
-            "gemini_live",
-            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
-                voicePref = "gemini",
-                hasGeminiKey = true,
-                hasCartesiaConfigured = true,
-                hasLocalNeuralConfigured = true
-            )
-        )
-        assertEquals(
-            "gemini_live",
-            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
-                voicePref = "auto",
-                hasGeminiKey = true,
-                hasCartesiaConfigured = true,
-                hasLocalNeuralConfigured = true
-            )
-        )
-
-        // 3. Explicit user switches honor Cartesia, Standard, Local, and Offline immediately
-        assertEquals(
-            "cartesia",
-            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
-                voicePref = "cartesia",
-                hasGeminiKey = true,
-                hasCartesiaConfigured = true,
-                hasLocalNeuralConfigured = false
-            )
-        )
-        assertEquals(
-            "standard",
-            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
-                voicePref = "standard",
-                hasGeminiKey = true,
-                hasCartesiaConfigured = false,
-                hasLocalNeuralConfigured = false
-            )
-        )
-        assertEquals(
-            "local_tts",
-            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
-                voicePref = "local_tts",
-                hasGeminiKey = true,
-                hasCartesiaConfigured = false,
-                hasLocalNeuralConfigured = true
-            )
-        )
-        assertEquals(
-            "offline",
-            ai.skydive.agent.voice.VoiceAssistantEngine.resolveLiveCallMode(
-                voicePref = "offline",
-                hasGeminiKey = true,
-                hasCartesiaConfigured = true,
-                hasLocalNeuralConfigured = true
-            )
-        )
-
-        // 4. NaturalVoicePipeline route resolver prefers Gemini for default/auto & honors user switches
-        assertEquals(
-            "gemini",
-            ai.skydive.agent.voice.NaturalVoicePipeline.resolveVoiceRoute(
-                activePref = "auto",
-                hasCartesiaKey = true,
-                hasCartesiaVoice = true,
-                cartesiaEnabled = true,
-                hasGeminiKey = true,
-                geminiTtsEnabled = true,
-                hasLocalNeuralServer = false
-            )
-        )
-        assertEquals(
-            "cartesia",
-            ai.skydive.agent.voice.NaturalVoicePipeline.resolveVoiceRoute(
-                activePref = "cartesia",
-                hasCartesiaKey = true,
-                hasCartesiaVoice = true,
-                cartesiaEnabled = true,
-                hasGeminiKey = true,
-                geminiTtsEnabled = true,
-                hasLocalNeuralServer = false
-            )
-        )
-    }
-
-    @Test
-    fun `gemini live 1 strict single model with zero fallback across Task Core and DeepX`() {
-        assertEquals("gemini-live-1", com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL)
-        assertEquals(listOf("gemini-live-1"), ai.skydive.agent.voice.JarvisLiveAudioEngine.LIVE_MODEL_CHAIN)
-        assertEquals(
-            listOf("gemini-live-1"),
-            ai.skydive.agent.voice.JarvisLiveAudioEngine.bidiCandidateOrder(
-                configuredModel = "gemini-3.8-live",
-                reconnectModel = "gemini-2.5-flash-native-audio-preview-12-2025"
-            )
-        )
-    }
-
-    @Test
-    fun `vocal noise suppressor attenuates low rumble while keeping strong foreground voice`() {
-        val suppressor = ai.skydive.agent.voice.VocalNoiseSuppressor(sampleRateHz = 16_000)
-        val frameLen = 320 // 20ms @ 16kHz
-
-        // Feed 15 frames of steady 45 Hz low-frequency rumble / fan hum (amp ~320)
-        var lastRumbleMetrics: ai.skydive.agent.voice.VocalNoiseSuppressor.FrameMetrics? = null
-        val rumble = ShortArray(frameLen)
-        for (f in 0 until 15) {
-            for (i in 0 until frameLen) {
-                val t = (f * frameLen + i) / 16_000.0
-                rumble[i] = (320.0 * kotlin.math.sin(2.0 * kotlin.math.PI * 45.0 * t)).toInt().toShort()
-            }
-            lastRumbleMetrics = suppressor.processShortFrameInPlace(rumble, frameLen)
-        }
-        assertFalse(lastRumbleMetrics!!.isPrimaryVoice)
-        assertTrue(lastRumbleMetrics.denoisedRms < lastRumbleMetrics.rawRms * 0.6)
-
-        // Feed strong foreground 500 Hz vocal-band frame (amp ~6000)
-        val voice = ShortArray(frameLen) { i ->
-            val t = i / 16_000.0
-            (6000.0 * kotlin.math.sin(2.0 * kotlin.math.PI * 500.0 * t)).toInt().toShort()
-        }
-        val voiceMetrics = suppressor.processShortFrameInPlace(voice, frameLen)
-        assertTrue(voiceMetrics.isPrimaryVoice)
-        assertTrue(voiceMetrics.denoisedRms > 1500.0)
-    }
-
-    @Test
-    fun `task mode strict half duplex disables barge-in interruption and extends band WAV timeout`() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        com.example.agent.AgentRuntimeState.setActiveAppMode(context, com.example.agent.TapMindAppMode.TASK_MODE)
-        assertTrue(com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex())
-
-        val taskSetup = ai.skydive.agent.voice.JarvisLiveAudioEngine.buildLiveSetupJson(
-            model = "gemini-live-1",
-            systemPrompt = "Test",
-            voiceName = "Puck",
-            voiceMode = ai.skydive.agent.voice.LiveVoiceMode.GEMINI_NATIVE_AUDIO,
-            toolsPayload = kotlinx.serialization.json.buildJsonArray { },
-            allowBargeInInterruption = false
-        )
-        assertTrue(taskSetup.contains("\"activityHandling\":\"NO_INTERRUPTION\""))
-
-        val normalSetup = ai.skydive.agent.voice.JarvisLiveAudioEngine.buildLiveSetupJson(
-            model = "gemini-live-1",
-            systemPrompt = "Test",
-            voiceName = "Puck",
-            voiceMode = ai.skydive.agent.voice.LiveVoiceMode.GEMINI_NATIVE_AUDIO,
-            toolsPayload = kotlinx.serialization.json.buildJsonArray { },
-            allowBargeInInterruption = true
-        )
-        assertTrue(normalSetup.contains("\"activityHandling\":\"START_OF_ACTIVITY_INTERRUPTS\""))
-
-        // 25s @ 24kHz PCM -> should allow full sentence completion well past 12s
-        val waitMs = ai.skydive.agent.voice.AndroidTtsProvider.computeBandWavMaxWaitMs(
-            totalFrames = 25L * 24_000L,
-            sampleRate = 24_000
-        )
-        assertTrue("Expected > 25000ms wait for 25s speech, got $waitMs", waitMs >= 26_000L)
-
-        com.example.agent.AgentRuntimeState.setActiveAppMode(context, com.example.agent.TapMindAppMode.NORMAL_MODE)
-        assertFalse(com.example.agent.AgentRuntimeState.isTaskModeStrictHalfDuplex())
-    }
-
-    @Test
-    fun `task mode delegation keeps instant reflexes on DeepX and routes autonomous tasks to TapMind Core`() {
-        assertFalse(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("ye padho"))
-        assertFalse(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("ye click karo"))
-        assertFalse(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("scroll down"))
-        assertFalse(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("back jao"))
-
-        assertTrue(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("WhatsApp par Rahul ko message bhejo"))
-        assertTrue(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("YouTube open karke Arijit Singh chalao"))
-        assertTrue(com.example.agent.TapMindAgentService.shouldDelegateToTapMindCore("Chrome khol kar weather search karo"))
-    }
 }
-

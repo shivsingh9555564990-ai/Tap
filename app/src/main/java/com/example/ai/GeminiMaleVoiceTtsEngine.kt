@@ -236,7 +236,8 @@ class GeminiMaleVoiceTtsEngine private constructor(
 
     fun speakMessage(
         messageId: Long,
-        rawText: String
+        rawText: String,
+        allowPhoneSpeakerFallback: Boolean = false
     ) {
         val cleaned = cleanTextForNaturalSpeech(rawText)
         if (cleaned.isBlank()) return
@@ -246,7 +247,7 @@ class GeminiMaleVoiceTtsEngine private constructor(
 
         val bandSnapshot = bandManager.refreshState()
         val preferredBtDevice = bandManager.findAuthorizedBluetoothOutputDevice()
-        if (preferredBtDevice == null || !bandSnapshot.isAppUnlockedForBand) {
+        if (!allowPhoneSpeakerFallback && bandSnapshot.hardwareLockEnabled && preferredBtDevice == null) {
             _state.value = MaleVoicePlaybackState(
                 activeMessageId = messageId,
                 isLoading = false,
@@ -284,7 +285,9 @@ class GeminiMaleVoiceTtsEngine private constructor(
                     return@launch
                 }
 
-                bandManager.stopBandScoMic()
+                if (preferredBtDevice != null) {
+                    bandManager.stopBandScoMic()
+                }
 
                 val chunks = chunkTextForSeamlessSpeech(cleaned)
                 var playedAnyChunk = false
@@ -293,15 +296,25 @@ class GeminiMaleVoiceTtsEngine private constructor(
                     currentCoroutineContext().ensureActive()
                     if (playbackEpoch.get() != myEpoch) return@launch
 
-                    val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: break
-                    val ok = speakChunkViaBandAudioTrack(
-                        engine = engine,
-                        messageId = messageId,
-                        chunkText = chunk,
-                        btDevice = liveBt,
-                        hardwareLocked = bandSnapshot.hardwareLockEnabled,
-                        myEpoch = myEpoch
-                    )
+                    val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: preferredBtDevice
+                    val ok = if (liveBt != null) {
+                        speakChunkViaBandAudioTrack(
+                            engine = engine,
+                            messageId = messageId,
+                            chunkText = chunk,
+                            btDevice = liveBt,
+                            hardwareLocked = bandSnapshot.hardwareLockEnabled,
+                            myEpoch = myEpoch
+                        )
+                    } else {
+                        speakChunkViaPhoneAndroidTts(
+                            engine = engine,
+                            messageId = messageId,
+                            chunkText = chunk,
+                            myEpoch = myEpoch,
+                            allowDefaultFallbackVoice = allowPhoneSpeakerFallback
+                        )
+                    }
 
                     if (ok) {
                         playedAnyChunk = true

@@ -103,9 +103,6 @@ class TapMindBandAudioEngine(
     private val cancelEpoch = AtomicInteger(0)
     private val isCurrentlyPlaying = AtomicBoolean(false)
 
-    @Volatile
-    private var lastPlaybackEndedElapsedMs: Long = 0L
-
     private val disconnectKillSwitch: () -> Unit = {
         stopAllAudioImmediately()
     }
@@ -313,18 +310,6 @@ class TapMindBandAudioEngine(
 
     fun isSpeakingNow(): Boolean = isCurrentlyPlaying.get()
 
-    fun isSpeakingOrInEchoTail(tailMs: Long = BT_ECHO_TAIL_GUARD_MS): Boolean {
-        if (isCurrentlyPlaying.get()) return true
-        val endedAt = lastPlaybackEndedElapsedMs
-        return endedAt > 0L && (android.os.SystemClock.elapsedRealtime() - endedAt) < tailMs
-    }
-
-    fun isLikelyEchoOfRecentTts(candidate: String): Boolean =
-        ai.skydive.agent.voice.LiveFeedbackAcoustics.isLikelySelfEcho(
-            candidate = candidate,
-            btOrSpeakerActive = isSpeakingOrInEchoTail()
-        )
-
     fun enqueueNonBlocking(
         cleanText: String,
         flushQueue: Boolean = false,
@@ -362,7 +347,6 @@ class TapMindBandAudioEngine(
 
         if (cleanText.isNotBlank()) {
             lastQueuedText = cleanText
-            ai.skydive.agent.voice.LiveFeedbackAcoustics.recordSpokenUtterance(cleanText)
             AgentRuntimeState.update {
                 it.copy(
                     lastSpokenDevanagari = cleanText,
@@ -440,8 +424,6 @@ class TapMindBandAudioEngine(
         releaseTrackSafely(activeAudioTrack)
         activeAudioTrack = null
         isCurrentlyPlaying.set(false)
-        lastPlaybackEndedElapsedMs = android.os.SystemClock.elapsedRealtime()
-        ai.skydive.agent.voice.LiveFeedbackAcoustics.stop()
         AgentRuntimeState.update { it.copy(isSpeaking = false) }
         if (!AgentRuntimeState.state.value.isListeningVoice) {
             runCatching {
@@ -491,8 +473,7 @@ class TapMindBandAudioEngine(
                 wavBytes = tonePcm,
                 wavInfo = toneInfo,
                 btDevice = initialBtDevice,
-                startEpoch = startEpoch,
-                spokenText = ""
+                startEpoch = startEpoch
             )
             if (cancelEpoch.get() != startEpoch) return false
         }
@@ -509,8 +490,7 @@ class TapMindBandAudioEngine(
                 wavBytes = cachedCue.first,
                 wavInfo = cachedCue.second,
                 btDevice = liveBtDevice,
-                startEpoch = startEpoch,
-                spokenText = request.text
+                startEpoch = startEpoch
             )
         }
 
@@ -582,8 +562,7 @@ class TapMindBandAudioEngine(
                     wavBytes = wavBytes,
                     wavInfo = wavInfo,
                     btDevice = liveBtDevice,
-                    startEpoch = startEpoch,
-                    spokenText = request.text
+                    startEpoch = startEpoch
                 )
             }
             return false
@@ -596,8 +575,7 @@ class TapMindBandAudioEngine(
         wavBytes: ByteArray,
         wavInfo: ParsedWavPcm,
         btDevice: AudioDeviceInfo,
-        startEpoch: Int,
-        spokenText: String = ""
+        startEpoch: Int
     ): Boolean {
         val channelMask = if (wavInfo.channels >= 2) {
             AudioFormat.CHANNEL_OUT_STEREO
@@ -648,7 +626,6 @@ class TapMindBandAudioEngine(
 
         activeAudioTrack = track
         isCurrentlyPlaying.set(true)
-        ai.skydive.agent.voice.LiveFeedbackAcoustics.start(spokenText)
         AgentRuntimeState.update { it.copy(isSpeaking = true) }
 
         return try {
@@ -656,21 +633,14 @@ class TapMindBandAudioEngine(
             val endOffset = (wavInfo.dataOffset + wavInfo.dataLength).coerceAtMost(wavBytes.size)
             var cursor = wavInfo.dataOffset
             val chunkSize = 3200 // ~60–100ms chunks for rapid disconnect checking
-            var consecutiveBtMisses = 0
 
             while (cursor < endOffset) {
-                if (cancelEpoch.get() != startEpoch || AgentRuntimeState.state.value.isVoiceMuted) {
-                    Log.w(TAG, "Mid-speech abort (muted/cancelled)")
+                if (cancelEpoch.get() != startEpoch ||
+                    AgentRuntimeState.state.value.isVoiceMuted ||
+                    bandManager.findAuthorizedBluetoothOutputDevice() == null
+                ) {
+                    Log.w(TAG, "Mid-speech abort (muted/cancelled/Band disconnected)")
                     return false
-                }
-                if (bandManager.findAuthorizedBluetoothOutputDevice() == null) {
-                    consecutiveBtMisses++
-                    if (consecutiveBtMisses >= 4) {
-                        Log.w(TAG, "Mid-speech abort (Band disconnected)")
-                        return false
-                    }
-                } else {
-                    consecutiveBtMisses = 0
                 }
                 val toWrite = minOf(chunkSize, endOffset - cursor)
                 val written = track.write(wavBytes, cursor, toWrite)
@@ -681,21 +651,14 @@ class TapMindBandAudioEngine(
             val bytesPerFrame = (if (wavInfo.channels >= 2) 2 else 1) * (if (wavInfo.bitsPerSample == 8) 1 else 2)
             val totalFramesWritten = ((endOffset - wavInfo.dataOffset) / bytesPerFrame.coerceAtLeast(1)).coerceAtLeast(0)
             val drainStartMs = android.os.SystemClock.uptimeMillis()
-            val maxDrainMs = ((totalFramesWritten * 1000L) / wavInfo.sampleRate.coerceAtLeast(8000) + 900L)
-                .coerceIn(250L, 120_000L)
+            val maxDrainMs = ((totalFramesWritten * 1000L) / wavInfo.sampleRate.coerceAtLeast(8000) + 600L)
+                .coerceIn(250L, 12_000L)
             var abortedMidDrain = false
             while (cancelEpoch.get() == startEpoch &&
                 !AgentRuntimeState.state.value.isVoiceMuted &&
+                bandManager.findAuthorizedBluetoothOutputDevice() != null &&
                 (android.os.SystemClock.uptimeMillis() - drainStartMs) < maxDrainMs
             ) {
-                if (bandManager.findAuthorizedBluetoothOutputDevice() == null) {
-                    consecutiveBtMisses++
-                    if (consecutiveBtMisses >= 10) {
-                        break
-                    }
-                } else {
-                    consecutiveBtMisses = 0
-                }
                 val playedFrames = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(totalFramesWritten.toLong())
                 if (playedFrames >= totalFramesWritten.toLong()) {
                     break
@@ -704,7 +667,7 @@ class TapMindBandAudioEngine(
             }
             if (cancelEpoch.get() != startEpoch ||
                 AgentRuntimeState.state.value.isVoiceMuted ||
-                consecutiveBtMisses >= 10
+                bandManager.findAuthorizedBluetoothOutputDevice() == null
             ) {
                 abortedMidDrain = true
             } else {
@@ -728,8 +691,6 @@ class TapMindBandAudioEngine(
                 activeAudioTrack = null
             }
             isCurrentlyPlaying.set(false)
-            lastPlaybackEndedElapsedMs = android.os.SystemClock.elapsedRealtime()
-            ai.skydive.agent.voice.LiveFeedbackAcoustics.stop()
             AgentRuntimeState.update { it.copy(isSpeaking = false) }
         }
     }
@@ -758,7 +719,6 @@ class TapMindBandAudioEngine(
 
     companion object {
         private const val TAG = "TapMindBandAudio"
-        const val BT_ECHO_TAIL_GUARD_MS = 850L
         private val STATIC_PREWARM_CUES = setOf(
             "मैं सुन रहा हूँ।",
             "हाँ, मैं सुन रहा हूँ, बोलिए।",

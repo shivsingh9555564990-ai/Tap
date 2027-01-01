@@ -36,13 +36,13 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
- * Dedicated Persistent **Gemini Live 1** WebSocket Engine (`BidiGenerateContent`) for **Task Mode ONLY**.
+ * Dedicated Persistent **Gemini 4 Live** WebSocket Engine (`BidiGenerateContent`) for **Task Mode ONLY**.
  *
  * Key Guarantees:
  * - Hardcoded strictly to `models/gemini-4-live` over persistent WebSocket ONLY in Task Mode.
  * - Uses ONLY the separate Gemini API Key Vault (`AiProviderConfig.geminiTaskProfile`) with multi-key failover.
  * - **STRICT SILENT TOOL-ONLY MODE**:
- *   * Instructs Gemini Live 1 to emit ZERO spoken audio and ZERO typed chat replies — screen task tools ONLY.
+ *   * Instructs Gemini 4 Live to emit ZERO spoken audio and ZERO typed chat replies — screen task tools ONLY.
  *   * Returns the exact millisecond `toolCall` arrives (never waits for audio frames or `turnComplete`).
  *   * Ignores/drops any incoming audio `inlineData` bytes with zero decoding or playback.
  *   * Strips `spokenHindi` / `summaryHindi` so Task Mode never speaks or narrates steps/completion.
@@ -120,7 +120,7 @@ class GeminiTaskLiveWebSocketEngine(
     val connectedModel: String = AiProviderConfig.GEMINI_TASK_LIVE_MODEL
 
     override val pipeLabel: String
-        get() = "Gemini Live 1 ⚡ (WS)"
+        get() = "Gemini 4 Live ⚡ (WS)"
 
     @Volatile
     override var connectLatencyMs: Long = 0L
@@ -285,7 +285,7 @@ class GeminiTaskLiveWebSocketEngine(
                     lastError = err
                     closeSocketOnlyLocked()
                     val msg = err.message.orEmpty()
-                    Log.w(TAG, "Gemini Live 1 connect failed (Key#${keyIdx + 1}, ${wsBase.substringAfterLast('/')}): $msg")
+                    Log.w(TAG, "Gemini 4 Live connect failed (Key#${keyIdx + 1}, ${wsBase.substringAfterLast('/')}): $msg")
                     // If server rejected stale resumption handle or extended setup fields, retry cleanly once on plain setup
                     if (!latestResumableHandle.isNullOrBlank() &&
                         (msg.contains("handle", ignoreCase = true) ||
@@ -378,12 +378,12 @@ class GeminiTaskLiveWebSocketEngine(
                     }
                 }
             }
-            delay(20L)
+            delay(150L)
         }
 
         isConnected = false
         throw IllegalStateException(
-            "Gemini Live 1 WebSocket failed across ${cleanKeys.size} Gemini key(s): ${lastError?.message ?: "Connection failed"}",
+            "Gemini 4 Live WebSocket failed across ${cleanKeys.size} Gemini key(s): ${lastError?.message ?: "Connection failed"}",
             lastError
         )
     }
@@ -457,7 +457,7 @@ class GeminiTaskLiveWebSocketEngine(
         }
         if (completed != true) {
             closeSocketOnlyLocked()
-            throw IllegalStateException("Gemini Live 1 setup timed out after ${SETUP_TIMEOUT_MS}ms")
+            throw IllegalStateException("Gemini 4 Live setup timed out after ${SETUP_TIMEOUT_MS}ms")
         }
     }
 
@@ -487,7 +487,7 @@ class GeminiTaskLiveWebSocketEngine(
         if (goAwayObj != null) {
             val timeLeft = (goAwayObj["timeLeft"] as? JsonPrimitive)?.contentOrNull.orEmpty()
             serverGoAwayRequested = true
-            Log.i(TAG, "Gemini Live 1 server goAway received (timeLeft=$timeLeft); will rotate cleanly before next turn")
+            Log.i(TAG, "Gemini 4 Live server goAway received (timeLeft=$timeLeft); will rotate cleanly before next turn")
         }
 
         // 2. Server-side error payload
@@ -720,7 +720,7 @@ class GeminiTaskLiveWebSocketEngine(
                 // Single persistent WebSocket stays alive continuously across Plan Mode, Execute Mode, and all tasks!
                 // Reconnect ONLY when the server sends `goAway` or the socket actually drops.
                 if (isConnected && serverGoAwayRequested) {
-                    Log.i(TAG, "Rotating Gemini Live 1 socket cleanly due to server goAway (socketTurns=$currentSocketTurns)")
+                    Log.i(TAG, "Rotating Gemini 4 Live socket cleanly due to server goAway (socketTurns=$currentSocketTurns)")
                     closeSocketOnlyLocked()
                     pendingActionFunctionCalls = emptyList()
                     serverGoAwayRequested = false
@@ -729,7 +729,7 @@ class GeminiTaskLiveWebSocketEngine(
                 if (!isConnected || webSocket == null) {
                     connectLocked()
                 }
-                val ws = webSocket ?: throw IllegalStateException("Gemini Live 1 WebSocket unavailable")
+                val ws = webSocket ?: throw IllegalStateException("Gemini 4 Live WebSocket unavailable")
 
                 // If previous task ended with a pending `finish_task` toolCall ID, cleanly close that toolResponse before starting new goal
                 if (isNewTaskGoal && pendingActionFunctionCalls.isNotEmpty()) {
@@ -783,13 +783,13 @@ class GeminiTaskLiveWebSocketEngine(
                     }
                     pendingActionFunctionCalls = emptyList()
                     val ok = ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responsesArr)).toString())
-                    if (!ok) throw IllegalStateException("Failed to transmit toolResponse on Gemini Live 1 WebSocket")
+                    if (!ok) throw IllegalStateException("Failed to transmit toolResponse on Gemini 4 Live WebSocket")
                 } else {
                     val ok = sendClientContentText(ws, turnPromptText)
-                    if (!ok) throw IllegalStateException("Failed to transmit clientContent on Gemini Live 1 WebSocket")
+                    if (!ok) throw IllegalStateException("Failed to transmit clientContent on Gemini 4 Live WebSocket")
                 }
 
-                // Notify live HUD that frame is sent and Gemini Live 1 is thinking
+                // Notify live HUD that frame is sent and Gemini 4 Live is thinking
                 val statusTag = if (turnSubMode == TaskSubMode.PLAN_MODE) "PLANNING" else "THINKING • Step $stepNumber"
                 onSkillStatus?.invoke(statusTag, if (turnSubMode == TaskSubMode.PLAN_MODE) "Designing task plan..." else "Analyzing screen & tools...")
 
@@ -804,17 +804,17 @@ class GeminiTaskLiveWebSocketEngine(
                 throw ce
             } catch (err: Throwable) {
                 lastError = err
-                Log.w(TAG, "Gemini Live 1 turn attempt $attempt failed (step $stepNumber): ${err.message}")
+                Log.w(TAG, "Gemini 4 Live turn attempt $attempt failed (step $stepNumber): ${err.message}")
                 closeSocketOnlyLocked()
                 pendingActionFunctionCalls = emptyList()
                 if (attempt < 2) {
-                    delay(30L)
+                    delay(250L)
                 }
             }
         }
 
         throw IllegalStateException(
-            "Gemini Live 1 Task turn failed: ${lastError?.message ?: "Connection interrupted"}",
+            "Gemini 4 Live Task turn failed: ${lastError?.message ?: "Connection interrupted"}",
             lastError
         )
     }
@@ -851,12 +851,12 @@ class GeminiTaskLiveWebSocketEngine(
                                 thought = "Plan mode text reply",
                                 action = AgentActionType.WAIT,
                                 spokenHindi = "",
-                                modelUsed = "Gemini Live 1 ⚡ (TEXT • 0B audio • ${rtt}ms)"
+                                modelUsed = "Gemini 4 Live ⚡ (TEXT • 0B audio • ${rtt}ms)"
                             ),
                             roundTripMs = rtt,
                             isConversationalChatOnly = true,
                             chatReplyHindi = transcript,
-                            modelUsed = "Gemini Live 1 ⚡ (TEXT • 0B audio • ${rtt}ms)"
+                            modelUsed = "Gemini 4 Live ⚡ (TEXT • 0B audio • ${rtt}ms)"
                         )
                     }
                     if (!nudgedOnce) {
@@ -869,7 +869,7 @@ class GeminiTaskLiveWebSocketEngine(
                         sendClientContentText(ws, nudge)
                         continue
                     }
-                    throw IllegalStateException("Gemini Live 1 returned without emitting a tool call")
+                    throw IllegalStateException("Gemini 4 Live returned without emitting a tool call")
                 }
 
                 is TurnSignal.ToolCalls -> {
@@ -1004,7 +1004,7 @@ class GeminiTaskLiveWebSocketEngine(
                     val rtt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                     totalLiveTurns++
                     currentSocketTurns++
-                    val modelTag = "Gemini Live 1 ⚡ (Key#${activeKeyIndex + 1} • ${rtt}ms)"
+                    val modelTag = "Gemini 4 Live ⚡ (Key#${activeKeyIndex + 1} • ${rtt}ms)"
 
                     val parsed = LivePipeProtocol.parseToolCallToLiveTurn(
                         toolName = primaryAction.name,
@@ -1012,7 +1012,7 @@ class GeminiTaskLiveWebSocketEngine(
                         roundTripMs = rtt,
                         stepNumber = stepNumber,
                         modelTag = modelTag,
-                        batchPrefix = "GeminiLive1"
+                        batchPrefix = "Gemini4Live"
                     ).copy(usedVisionTool = usedVisionToolThisTurn)
                     return if (turnSubMode == TaskSubMode.PLAN_MODE) {
                         parsed
@@ -1042,7 +1042,7 @@ class GeminiTaskLiveWebSocketEngine(
             while (!deferred.isCompleted) {
                 val now = System.currentTimeMillis()
                 if (now - startMs >= TURN_TIMEOUT_MS) {
-                    return TurnSignal.SocketError("Gemini Live 1 turn timed out (${TURN_TIMEOUT_MS / 1000}s)")
+                    return TurnSignal.SocketError("Gemini 4 Live turn timed out (${TURN_TIMEOUT_MS / 1000}s)")
                 }
                 // Anti-audio-drift guard (only when Execute Mode had to fall back to AUDIO): cut quickly if streaming drifts
                 if (!preferTextOnlyModality &&
@@ -1056,7 +1056,7 @@ class GeminiTaskLiveWebSocketEngine(
                     }
                     return TurnSignal.TurnEndedWithoutTool(partialText)
                 }
-                val res = withTimeoutOrNull(40L) { deferred.await() }
+                val res = withTimeoutOrNull(250L) { deferred.await() }
                 if (res != null) return res
             }
             return deferred.await()
@@ -1611,7 +1611,7 @@ Rules:
 
         const val PLAN_MODE_BASE_URL_TOOL_BRIDGE_PROMPT = """
 IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
-- You are TapMind's Task Mode Planner AI. You do NOT need to tap the phone yourself — the TapMind app reads your plain-text reply and executes everything via Gemini Live 1 Execute Mode!
+- You are TapMind's Task Mode Planner AI. You do NOT need to tap the phone yourself — the TapMind app reads your plain-text reply and executes everything via Gemini 4 Live Execute Mode!
 - NEVER say "I cannot edit contacts/settings/apps" or "external plan tools aren't available"! Just write the detailed steps as normal text and put ONE marker tag on the very last line!
 - STRICT PLAN CARD RULE (BASE URL OVERRIDE — if native `tool_calls` are unsupported, follow this over the prompt above!):
   * Normal casual chat / Q&A -> reply naturally in Hindi/Hinglish with NO marker tag at the bottom.
@@ -2587,7 +2587,7 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER
         """
 
         fun missingGeminiTaskKeyGuidanceHindi(): String =
-            "🔑 Task Mode (Gemini Live 1) के लिए Gemini API Key नहीं मिली! ऊपर Settings (⚙️) में जाकर 'Task Mode: Gemini Live 1 Key Vault' में अपनी Gemini API Key डालें या 'Preload Key' दबाएँ।"
+            "🔑 Task Mode (Gemini 4 Live) के लिए Gemini API Key नहीं मिली! ऊपर Settings (⚙️) में जाकर 'Task Mode: Gemini 4 Live Key Vault' में अपनी Gemini API Key डालें या 'Preload Key' दबाएँ।"
 
         private fun fnDecl(name: String, description: String, parameters: JSONObject): JSONObject {
             return JSONObject()

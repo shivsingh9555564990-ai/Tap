@@ -40,21 +40,40 @@ object SuperAvonAiClient {
         config: AiProviderConfig,
         targetMode: AiProviderMode = config.mode
     ): Result<List<String>> = withContext(Dispatchers.IO) {
-        val profile = if (targetMode == AiProviderMode.GEMINI_PLAN_MODE) {
-            config.planCustomBaseUrlProfile
-        } else {
-            config.customBaseUrlProfile
+        when (targetMode) {
+            AiProviderMode.CUSTOM_BASE_URL -> {
+                val baseUrl = AiProviderConfigStore.normalizeBaseUrl(
+                    config.customBaseUrlProfile.baseUrl,
+                    fallback = AiProviderConfig.CUSTOM_BASE_URL
+                )
+                TapMindDirectAiFallback.fetchModelsForEndpoint(
+                    baseUrl = baseUrl,
+                    apiKeys = config.customBaseUrlProfile.apiKeys,
+                    selectedKeyIndex = config.customBaseUrlProfile.selectedKeyIndex,
+                    filterGroqChatOnly = false
+                ).map { it.models }
+            }
+            AiProviderMode.GEMINI_API -> {
+                TapMindDirectAiFallback.fetchGeminiNormalModels(
+                    apiKeys = config.geminiNormalProfile.apiKeys,
+                    selectedKeyIndex = config.geminiNormalProfile.selectedKeyIndex
+                ).map { it.models }
+            }
+            AiProviderMode.GEMINI_PLAN_MODE -> {
+                TapMindDirectAiFallback.fetchGeminiNormalModels(
+                    apiKeys = config.geminiPlanProfile.apiKeys,
+                    selectedKeyIndex = config.geminiPlanProfile.selectedKeyIndex
+                ).map { AiProviderConfig.rankPlanFlashModels(it.models) }
+            }
+            AiProviderMode.GROQ_API,
+            AiProviderMode.GEMINI_TASK_LIVE -> {
+                val keys = config.groqProfile.apiKeys
+                TapMindDirectAiFallback.fetchGroqModels(
+                    apiKeys = keys,
+                    selectedKeyIndex = config.groqProfile.selectedKeyIndex
+                ).map { it.models }
+            }
         }
-        val baseUrl = AiProviderConfigStore.normalizeBaseUrl(
-            profile.baseUrl,
-            fallback = AiProviderConfig.CUSTOM_BASE_URL
-        )
-        TapMindDirectAiFallback.fetchModelsForEndpoint(
-            baseUrl = baseUrl,
-            apiKeys = profile.apiKeys,
-            selectedKeyIndex = profile.selectedKeyIndex,
-            filterGroqChatOnly = false
-        ).map { it.models }
     }
 
     internal fun rankModels(rawModels: List<String>): List<String> {

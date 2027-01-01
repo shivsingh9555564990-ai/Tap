@@ -411,7 +411,7 @@ class ChatRepository(private val chatDao: ChatDao) {
 
     /**
      * Returns the top [limit] latest messages from the active TASK session (in chronological order),
-     * including user goals, plans, executed step logs, errors, and system updates so Gemini Live 1
+     * including user goals, plans, executed step logs, errors, and system updates so Gemini 4 Live
      * always has accurate recent task memory on every fresh start or retry.
      */
     suspend fun getRecentTaskHistoryForGeminiLive(limit: Int = 10): String {

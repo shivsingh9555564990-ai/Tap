@@ -245,7 +245,7 @@ object NotesPdfGenerator {
         )
 
         val partialNotes = mutableListOf<StructuredLectureNotes>()
-        var modelUsed = "Custom URL ($whisperLabel)"
+        var modelUsed = "Groq $whisperLabel"
 
         transcriptChunks.forEachIndexed { idx, chunkText ->
             val partNum = idx + 1
