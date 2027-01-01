@@ -1274,5 +1274,136 @@ class ExampleRobolectricTest {
         assertTrue(halves[0].contains("पहला"))
         assertTrue(halves[1].contains("दूसरा"))
     }
+
+    @Test
+    fun `task live option A mic gate auto-closes on AI speech, obeys mute & Band lock, and preserves duplex setup`() {
+        // 1. Auto-close when AI is speaking, auto-reopen once AI speech ends
+        assertTrue(
+            com.example.band.TaskLiveAudioDuplexController.shouldOpenTaskLiveMic(
+                isDuplexSessionActive = true,
+                isBandUnlocked = true,
+                hasMicPermission = true,
+                isMicMutedByUser = false,
+                isAiStreamingOrPlaying = false,
+                isOtherCaptureBusy = false
+            )
+        )
+        assertFalse(
+            com.example.band.TaskLiveAudioDuplexController.shouldOpenTaskLiveMic(
+                isDuplexSessionActive = true,
+                isBandUnlocked = true,
+                hasMicPermission = true,
+                isMicMutedByUser = false,
+                isAiStreamingOrPlaying = true,
+                isOtherCaptureBusy = false
+            )
+        )
+        // 2. Respects Floating Orb mute & strict Smart Band hardware lock
+        assertFalse(
+            com.example.band.TaskLiveAudioDuplexController.shouldOpenTaskLiveMic(
+                isDuplexSessionActive = true,
+                isBandUnlocked = true,
+                hasMicPermission = true,
+                isMicMutedByUser = true,
+                isAiStreamingOrPlaying = false,
+                isOtherCaptureBusy = false
+            )
+        )
+        assertFalse(
+            com.example.band.TaskLiveAudioDuplexController.shouldOpenTaskLiveMic(
+                isDuplexSessionActive = true,
+                isBandUnlocked = false,
+                hasMicPermission = true,
+                isMicMutedByUser = false,
+                isAiStreamingOrPlaying = false,
+                isOtherCaptureBusy = false
+            )
+        )
+
+        // 3. Rolling PCM buffer stays strictly bounded without dropping newest audio chunks
+        val rolling = java.util.ArrayDeque<ByteArray>()
+        for (i in 1..10) {
+            com.example.band.TaskLiveAudioDuplexController.appendToRollingBuffer(
+                buffer = rolling,
+                chunk = byteArrayOf(i.toByte()),
+                maxChunks = 4
+            )
+        }
+        assertEquals(4, rolling.size)
+        assertEquals(7.toByte(), rolling.first.first())
+        assertEquals(10.toByte(), rolling.last.first())
+
+        // 4. Dynamic MIME PCM rate parsing avoids hardcoded playback rates
+        assertEquals(24_000, com.example.ai.GeminiTaskLiveWebSocketEngine.parsePcmSampleRateFromMime("audio/pcm;rate=24000"))
+        assertEquals(16_000, com.example.ai.GeminiTaskLiveWebSocketEngine.parsePcmSampleRateFromMime("audio/pcm; rate=16000"))
+        assertEquals(24_000, com.example.ai.GeminiTaskLiveWebSocketEngine.parsePcmSampleRateFromMime("audio/pcm"))
+
+        // 5. GeminiTaskLiveWebSocketEngine switches between Option A AUDIO duplex and silent TEXT cleanly
+        val engine = com.example.ai.GeminiTaskLiveWebSocketEngine(
+            apiKeys = listOf("test-key")
+        )
+        kotlinx.coroutines.runBlocking {
+            val silentPayload = org.json.JSONObject(engine.buildSetupPayloadJson())
+            val silentSetup = silentPayload.getJSONObject("setup")
+            assertEquals("TEXT", silentSetup.getJSONObject("generationConfig").getJSONArray("responseModalities").getString(0))
+
+            engine.setLiveAudioDuplexMode(true)
+            val duplexPayload = org.json.JSONObject(engine.buildSetupPayloadJson())
+            val duplexSetup = duplexPayload.getJSONObject("setup")
+            val duplexGen = duplexSetup.getJSONObject("generationConfig")
+            assertEquals("AUDIO", duplexGen.getJSONArray("responseModalities").getString(0))
+            assertTrue(duplexSetup.has("inputAudioTranscription"))
+            assertTrue(duplexSetup.has("outputAudioTranscription"))
+            assertTrue(duplexGen.has("speechConfig"))
+
+            // 6. Session rotation resets transcripts cleanly for isolated chats
+            engine.notifyActiveTaskSessionChanged(99L)
+            engine.close()
+        }
+    }
+
+    @Test
+    fun `task chat sessions stay strictly isolated so new chat sends zero older history to websocket`() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(ctx, com.example.data.TapMindDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val repo = com.example.data.ChatRepository(db.chatDao())
+            kotlinx.coroutines.runBlocking {
+                val firstId = repo.startNewChatSession("Chat One")
+                repo.addUserMessage("Swiggy se biryani order karo")
+                repo.addTaskAiVoiceMessage("Order check kar raha hoon.", "TASK_VOICE")
+
+                val (s1Id, s1Hist) = repo.getActiveTaskSessionHistoryForLive()
+                assertEquals(firstId, s1Id)
+                assertTrue(s1Hist.contains("Swiggy se biryani order karo"))
+                assertTrue(s1Hist.contains("Order check kar raha hoon."))
+
+                // Starting a brand-new Task Chat must yield completely empty history (zero Chat One leakage)
+                val secondId = repo.startNewChatSession("Chat Two")
+                assertTrue(secondId != firstId)
+                val (s2Id, s2Hist) = repo.getActiveTaskSessionHistoryForLive()
+                assertEquals(secondId, s2Id)
+                assertEquals("", s2Hist)
+
+                // Adding a message in Chat Two must only return Chat Two's message
+                repo.addUserMessage("YouTube kholo")
+                val (_, s2After) = repo.getActiveTaskSessionHistoryForLive()
+                assertTrue(s2After.contains("YouTube kholo"))
+                assertFalse(s2After.contains("biryani"))
+
+                // Switching back to Chat One restores ONLY Chat One's history
+                repo.switchToChatSession(firstId)
+                val (switchedId, switchedHist) = repo.getActiveTaskSessionHistoryForLive()
+                assertEquals(firstId, switchedId)
+                assertTrue(switchedHist.contains("Swiggy se biryani order karo"))
+                assertFalse(switchedHist.contains("YouTube kholo"))
+            }
+        } finally {
+            db.close()
+        }
+    }
 }
+
 

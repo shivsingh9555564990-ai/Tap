@@ -709,20 +709,32 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (isNormal) {
                 repository.startNewNormalChatSession("New Normal AI Chat")
             } else {
-                repository.startNewChatSession("New Task Chat")
+                val newSessionId = repository.startNewChatSession("New Task Chat")
+                TapMindAgentService.notifyTaskSessionChanged(getApplication(), newSessionId)
             }
         }
     }
 
     fun switchToChatSession(sessionId: Long) {
         viewModelScope.launch {
+            val previousTaskSessionId = repository.activeTaskSessionId.value
             repository.switchToChatSession(sessionId)
+            val currentTaskSessionId = repository.activeTaskSessionId.value
+            if (currentTaskSessionId != previousTaskSessionId) {
+                TapMindAgentService.notifyTaskSessionChanged(getApplication(), currentTaskSessionId)
+            }
         }
     }
 
     fun deleteChatSession(sessionId: Long) {
         viewModelScope.launch {
+            val previousTaskSessionId = repository.activeTaskSessionId.value
+            val wasTaskSession = taskSessions.value.any { it.id == sessionId }
             repository.deleteChatSession(sessionId)
+            val currentTaskSessionId = repository.activeTaskSessionId.value
+            if (wasTaskSession || currentTaskSessionId != previousTaskSessionId) {
+                TapMindAgentService.notifyTaskSessionChanged(getApplication(), currentTaskSessionId)
+            }
         }
     }
 
@@ -1519,7 +1531,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val currentSession = taskSessions.value.firstOrNull { it.id == activeTaskSessionId.value }
             if (currentSession?.isTaskCompleted == true) {
-                repository.startNewChatSession("New Task Chat")
+                val newSessionId = repository.startNewChatSession("New Task Chat")
+                TapMindAgentService.notifyTaskSessionChanged(getApplication(), newSessionId)
             } else {
                 repository.ensureActiveSessionInitialized()
             }
@@ -1571,6 +1584,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         TapMindAgentService.sendControlAction(getApplication(), TapMindAgentService.ACTION_TOGGLE_MUTE)
     }
 
+    fun toggleTaskLiveMicMute() {
+        TapMindAgentService.toggleTaskLiveMicMute(getApplication())
+    }
+
     fun toggleHeyMindWakeWord() {
         TapMindAgentService.sendControlAction(getApplication(), TapMindAgentService.ACTION_TOGGLE_WAKE_WORD)
     }
@@ -1595,6 +1612,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun clearHistory() {
         viewModelScope.launch {
             repository.clearHistory()
+            TapMindAgentService.notifyTaskSessionChanged(getApplication(), repository.activeTaskSessionId.value)
         }
     }
 

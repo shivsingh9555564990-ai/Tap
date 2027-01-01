@@ -817,7 +817,9 @@ class TapMindAccessibilityService : AccessibilityService() {
         onRefuseAndRetrySame: (() -> Unit)? = null,
         isFloatingSkydiveMode: Boolean = false,
         floatingReplyText: String = "",
-        floatingReplySeq: Long = 0L
+        floatingReplySeq: Long = 0L,
+        isTaskLiveMicControlVisible: Boolean = false,
+        isTaskLiveMicMuted: Boolean = false
     ) {
         hudOverlay?.showOrUpdate(
             badge = badge,
@@ -830,7 +832,9 @@ class TapMindAccessibilityService : AccessibilityService() {
             onRefuseAndRetrySame = onRefuseAndRetrySame,
             isFloatingSkydiveMode = isFloatingSkydiveMode,
             floatingReplyText = floatingReplyText,
-            floatingReplySeq = floatingReplySeq
+            floatingReplySeq = floatingReplySeq,
+            isTaskLiveMicControlVisible = isTaskLiveMicControlVisible,
+            isTaskLiveMicMuted = isTaskLiveMicMuted
         )
     }
 

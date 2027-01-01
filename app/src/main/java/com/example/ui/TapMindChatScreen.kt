@@ -66,6 +66,7 @@ import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
@@ -82,6 +83,8 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -866,12 +869,15 @@ fun TapMindChatScreen(
                         liveState.isTaskLiveWsConnecting
                     }
                     if (activeWsConnected || activeWsConnecting || liveState.isWakeWordListening) {
+                        val showTaskLiveMicToggle = !isNormalTab &&
+                            liveState.isTaskLiveWsConnected &&
+                            liveState.isTaskLiveDuplexAudioActive
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                                .padding(horizontal = 16.dp, vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Box(
                                 modifier = Modifier
@@ -883,6 +889,7 @@ fun TapMindChatScreen(
                                 text = when {
                                     activeWsConnecting -> "Live Voice connecting..."
                                     activeWsConnected && isNormalTab -> "Live Voice ON • ${liveState.currentAiThinkingLevel.label}"
+                                    activeWsConnected && liveState.isTaskLiveAiStreamingAudio -> "Task Live • AI Speaking"
                                     activeWsConnected -> "Task Live ON • ${liveState.currentAiThinkingLevel.label}"
                                     else -> "Hey Mind listening..."
                                 },
@@ -890,7 +897,52 @@ fun TapMindChatScreen(
                                 color = if (activeWsConnected) TapMindSuccessGreen else TapMindCyan,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (showTaskLiveMicToggle) {
+                                val isMuted = liveState.isTaskLiveMicMuted
+                                FilterChip(
+                                    selected = !isMuted,
+                                    onClick = { viewModel.toggleTaskLiveMicMute() },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("task_live_mic_mute_chip"),
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (isMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                                            contentDescription = stringResource(R.string.floating_orb_mic_toggle_desc),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = stringResource(
+                                                if (isMuted) R.string.task_live_mic_chip_muted
+                                                else R.string.task_live_mic_chip_live
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = TapMindSuccessGreen.copy(alpha = 0.16f),
+                                        selectedLabelColor = TapMindSuccessGreen,
+                                        selectedLeadingIconColor = TapMindSuccessGreen
+                                    )
+                                )
+                            }
+                        }
+                        if (!isNormalTab && liveState.isTaskLiveWsConnected && liveState.taskLivePartialTranscript.isNotBlank()) {
+                            Text(
+                                text = liveState.taskLivePartialTranscript,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 2.dp)
                             )
                         }
                     }

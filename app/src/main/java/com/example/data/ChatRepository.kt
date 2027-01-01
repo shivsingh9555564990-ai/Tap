@@ -249,6 +249,24 @@ class ChatRepository(private val chatDao: ChatDao) {
         )
     }
 
+    suspend fun addTaskAiVoiceMessage(
+        text: String,
+        badge: String = "LIVE VOICE ⚡"
+    ): Long {
+        val clean = text.trim()
+        if (clean.isBlank()) return -1L
+        val sessionId = ensureActiveSessionForMode(ChatSessionEntity.MODE_TASK)
+        chatDao.updateSessionStatus(sessionId, System.currentTimeMillis(), isCompleted = false)
+        return chatDao.insertMessage(
+            ChatMessageEntity(
+                sessionId = sessionId,
+                sender = "NORMAL_AI",
+                text = clean,
+                actionBadge = badge
+            )
+        )
+    }
+
     suspend fun addErrorMessage(text: String): Long {
         val sessionId = ensureActiveSessionForMode(ChatSessionEntity.MODE_TASK)
         return chatDao.insertMessage(
@@ -431,6 +449,57 @@ class ChatRepository(private val chatDao: ChatDao) {
             }
             "$role: ${msg.text.replace(Regex("\\s+"), " ").trim().take(280)}"
         }
+    }
+
+    /**
+     * Returns strictly the active TASK session ID + chronological messages ONLY for that chat session.
+     * A brand-new empty chat returns (sessionId, "") so zero old-chat history loads into WebSocket.
+     */
+    suspend fun getActiveTaskSessionHistoryForLive(
+        maxMessages: Int = 120,
+        maxChars: Int = 16_000
+    ): Pair<Long, String> {
+        val sessionId = ensureActiveSessionForMode(ChatSessionEntity.MODE_TASK)
+        val recent = chatDao.getRecentMessagesForSession(sessionId, maxMessages)
+            .filter { it.text.isNotBlank() }
+            .reversed()
+        if (recent.isEmpty()) return sessionId to ""
+        val lines = recent.map { msg ->
+            val role = when (msg.sender) {
+                "USER" -> "User"
+                "PLAN" -> "Plan"
+                "STEP" -> "Step"
+                "ERROR" -> "Error"
+                "NORMAL_AI" -> "TapMind"
+                else -> msg.actionBadge?.takeIf { it.isNotBlank() }?.let { "System[$it]" } ?: "System"
+            }
+            "$role: ${msg.text.replace(Regex("\\s+"), " ").trim().take(420)}"
+        }
+        val sb = StringBuilder()
+        var total = 0
+        val selected = mutableListOf<String>()
+        for (line in lines.asReversed()) {
+            val needed = line.length + 1
+            if (total + needed > maxChars && selected.isNotEmpty()) break
+            selected.add(line)
+            total += needed
+        }
+        selected.asReversed().forEach { line ->
+            if (sb.isNotEmpty()) sb.append('\n')
+            sb.append(line)
+        }
+        return sessionId to sb.toString()
+    }
+
+    /**
+     * Returns the FULL chronological message history strictly from the active TASK chat session
+     * (never from other chats) so a fresh/reconnected WebSocket only sees this chat's messages.
+     */
+    suspend fun getFullTaskHistoryForGeminiLive(
+        maxMessages: Int = 120,
+        maxChars: Int = 16_000
+    ): String {
+        return getActiveTaskSessionHistoryForLive(maxMessages = maxMessages, maxChars = maxChars).second
     }
 
     /**

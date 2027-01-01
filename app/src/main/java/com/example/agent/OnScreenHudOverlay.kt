@@ -70,6 +70,9 @@ class OnScreenHudOverlay(
     private var pillPhaseText: TextView? = null
     private var pillCloseButton: TextView? = null
     private var pillDetailText: TextView? = null
+    private var micMuteTouchContainer: FrameLayout? = null
+    private var micMuteBadgeView: TextView? = null
+    private var micMuteBackgroundDrawable: GradientDrawable? = null
 
     private var replyBubbleCard: LinearLayout? = null
     private var replyBubbleTitle: TextView? = null
@@ -120,6 +123,12 @@ class OnScreenHudOverlay(
 
     @Volatile
     private var latestReplySeq: Long = 0L
+
+    @Volatile
+    private var latestShowTaskLiveMicControl: Boolean = false
+
+    @Volatile
+    private var latestTaskLiveMicMuted: Boolean = false
 
     private var lastAccentColor: Int = 0
     private var lastShouldPulse: Boolean = false
@@ -247,6 +256,9 @@ class OnScreenHudOverlay(
         pillPhaseText = null
         pillCloseButton = null
         pillDetailText = null
+        micMuteTouchContainer = null
+        micMuteBadgeView = null
+        micMuteBackgroundDrawable = null
         replyBubbleCard = null
         replyBubbleTitle = null
         replyBubbleClose = null
@@ -443,6 +455,7 @@ class OnScreenHudOverlay(
         val row = rowContainer ?: return
         val pill = pillContainer ?: return
         val orb = ballContainer ?: return
+        val micMute = micMuteTouchContainer
         val (screenW, _) = screenDimensionsPx()
         val centerApprox = windowX + (estimatedContainerWidthPx() / 2)
         val wantPillOnRight = centerApprox < (screenW / 2)
@@ -451,10 +464,12 @@ class OnScreenHudOverlay(
             row.removeAllViews()
             if (wantPillOnRight) {
                 row.addView(orb)
+                if (micMute != null) row.addView(micMute)
                 row.addView(pill)
                 rootColumn?.gravity = Gravity.START
             } else {
                 row.addView(pill)
+                if (micMute != null) row.addView(micMute)
                 row.addView(orb)
                 rootColumn?.gravity = Gravity.END
             }
@@ -619,6 +634,34 @@ class OnScreenHudOverlay(
             View.VISIBLE
         } else {
             View.GONE
+        }
+
+        val showMicBtn = latestShowTaskLiveMicControl
+        micMuteTouchContainer?.visibility = if (showMicBtn) View.VISIBLE else View.GONE
+        if (showMicBtn) {
+            val isMutedNow = latestTaskLiveMicMuted
+            val micBgColor = if (isMutedNow) Color.parseColor("#E67F1D1D") else Color.parseColor("#E6064E3B")
+            val micStrokeColor = if (isMutedNow) Color.parseColor("#FB7185") else Color.parseColor("#34D399")
+            val micLabel = if (isMutedNow) {
+                "🔇 ${context.getString(R.string.floating_orb_mic_muted)}"
+            } else {
+                "🎙️ ${context.getString(R.string.floating_orb_mic_live)}"
+            }
+            val bg = micMuteBackgroundDrawable ?: GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpToPx(14f)
+            }.also { micMuteBackgroundDrawable = it }
+            bg.setColor(micBgColor)
+            bg.setStroke(dpToPx(1.2f).roundToInt(), micStrokeColor)
+            micMuteBadgeView?.apply {
+                text = micLabel
+                background = bg
+            }
+            micMuteTouchContainer?.contentDescription = if (isMutedNow) {
+                "Microphone muted. Tap to unmute live voice."
+            } else {
+                "Microphone live. Tap to mute live voice."
+            }
         }
 
         updateTransparentTypewriterReply(latestReplyText.trim(), latestReplySeq)
@@ -880,7 +923,9 @@ class OnScreenHudOverlay(
         @Suppress("UNUSED_PARAMETER") onRefuseAndRetrySame: (() -> Unit)? = null,
         isFloatingSkydiveMode: Boolean = false,
         floatingReplyText: String = "",
-        floatingReplySeq: Long = 0L
+        floatingReplySeq: Long = 0L,
+        isTaskLiveMicControlVisible: Boolean = false,
+        isTaskLiveMicMuted: Boolean = false
     ) {
         if (userClosedLatch) {
             return
@@ -893,6 +938,8 @@ class OnScreenHudOverlay(
                 latestBadge = badge
                 latestStatusText = statusText
                 latestFloatingSkydiveMode = isFloatingSkydiveMode
+                latestShowTaskLiveMicControl = isTaskLiveMicControlVisible
+                latestTaskLiveMicMuted = isTaskLiveMicMuted
                 if (floatingReplySeq > 0L && floatingReplySeq <= globalLastDismissedReplySeq) {
                     latestReplyText = ""
                     latestReplySeq = 0L
@@ -1136,7 +1183,51 @@ class OnScreenHudOverlay(
         pill.addView(topRow)
         pill.addView(detailTv)
 
+        val minHitPx = dpToPx(48f).roundToInt()
+        val micMuteBadge = TextView(context).apply {
+            text = "🎙️ ${context.getString(R.string.floating_orb_mic_live)}"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setPadding(
+                dpToPx(9f).roundToInt(),
+                dpToPx(6f).roundToInt(),
+                dpToPx(9f).roundToInt(),
+                dpToPx(6f).roundToInt()
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        val micMuteHitContainer = FrameLayout(context).apply {
+            minimumWidth = minHitPx
+            minimumHeight = minHitPx
+            isClickable = true
+            isFocusable = false
+            visibility = View.GONE
+            contentDescription = context.getString(R.string.floating_orb_mic_toggle_desc)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                minHitPx
+            ).apply {
+                marginStart = dpToPx(4f).roundToInt()
+                marginEnd = dpToPx(4f).roundToInt()
+            }
+            addView(micMuteBadge)
+            setOnClickListener { v ->
+                if (!isTemporarilyHidden && !TapMindAccessibilityService.isSyntheticAiTouchWindowActive()) {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    TapMindAgentService.toggleTaskLiveMicMute(context)
+                }
+            }
+        }
+
         row.addView(pill)
+        row.addView(micMuteHitContainer)
         row.addView(orbFrame)
 
         // Transparent Live Typewriter Floating Text below the orb (zero black box/border, larger readable font, crisp shadow)
@@ -1305,6 +1396,8 @@ class OnScreenHudOverlay(
         pillPhaseText = phaseTv
         pillCloseButton = closeBtn
         pillDetailText = detailTv
+        micMuteTouchContainer = micMuteHitContainer
+        micMuteBadgeView = micMuteBadge
         replyBubbleCard = replyCard
         replyBubbleTitle = null
         replyBubbleClose = null

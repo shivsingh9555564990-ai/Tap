@@ -6,15 +6,19 @@ import android.util.Log
 import com.example.agent.TaskSubMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentLinkedQueue
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -120,10 +124,52 @@ class GeminiTaskLiveWebSocketEngine(
     @Volatile
     var onVirtualBrowserClose: (suspend () -> String)? = null
 
+    // Full-duplex Option A Live Audio callbacks (Task Mode live conversation + tool calling)
+    @Volatile
+    var isLiveAudioDuplexEnabled: Boolean = false
+        private set
+
+    @Volatile
+    var fullHistoryProvider: (suspend () -> String)? = null
+
+    @Volatile
+    var fullSessionHistoryProvider: (suspend () -> Pair<Long, String>)? = null
+
+    @Volatile
+    var onToolResponseDispatched: (() -> Unit)? = null
+
+    @Volatile
+    private var activeBoundSessionId: Long = -1L
+
+    @Volatile
+    var onServerAudioPcmChunk: ((pcmBytes: ByteArray, sampleRate: Int) -> Unit)? = null
+
+    @Volatile
+    var onServerAudioTurnComplete: ((userTranscript: String, aiText: String) -> Unit)? = null
+
+    @Volatile
+    var onServerAudioInterrupted: (() -> Unit)? = null
+
+    @Volatile
+    var onServerLivePartialText: ((userTranscript: String, aiPartialText: String) -> Unit)? = null
+
+    @Volatile
+    var onIdleVoiceTriggeredToolCalls: ((userTranscript: String, decision: LiveTurnDecision, pendingCalls: List<Pair<String, String>>) -> Unit)? = null
+
+    @Volatile
+    var onIdleSkillResultReady: ((skillName: String, resultSummary: String) -> Unit)? = null
+
+    @Volatile
+    var onSocketUnexpectedlyClosed: ((reason: String) -> Unit)? = null
+
+    private val duplexBgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val idleToolDispatchMutex = Mutex()
+    private val midTaskLiveGuidanceQueue = ConcurrentLinkedQueue<String>()
+
     val connectedModel: String = AiProviderConfig.GEMINI_TASK_LIVE_MODEL
 
     override val pipeLabel: String
-        get() = "Gemini 4 Live ⚡ (WS)"
+        get() = if (isLiveAudioDuplexEnabled) "Gemini 4 Live 🎙️⚡ (Duplex)" else "Gemini 4 Live ⚡ (WS)"
 
     @Volatile
     override var connectLatencyMs: Long = 0L
@@ -153,10 +199,22 @@ class GeminiTaskLiveWebSocketEngine(
     private var useExtendedLiveSetup: Boolean = true
 
     @Volatile
+    private var useLiveSpeechConfig: Boolean = true
+
+    @Volatile
+    private var useLiveInputTranscription: Boolean = true
+
+    @Volatile
     private var preferTextOnlyModality: Boolean = true
 
     @Volatile
     private var wsServerRejectedTextModality: Boolean = false
+
+    @Volatile
+    private var historySeededOnCurrentSocket: Boolean = false
+
+    @Volatile
+    private var isToolResponseInFlight: Boolean = false
 
     @Volatile
     var serverAudioBytesReceivedLastTurn: Long = 0L
@@ -171,7 +229,7 @@ class GeminiTaskLiveWebSocketEngine(
     private val planRestHistory = mutableListOf<JSONObject>()
 
     val isTextOnlyModalityActive: Boolean
-        get() = preferTextOnlyModality && !wsServerRejectedTextModality
+        get() = !isLiveAudioDuplexEnabled && preferTextOnlyModality && !wsServerRejectedTextModality
 
     @Volatile
     private var lastConnectUsedResumptionHandle: Boolean = false
@@ -185,6 +243,9 @@ class GeminiTaskLiveWebSocketEngine(
     private val turnTextLock = Any()
     private val turnAccumulatedText = StringBuilder()
     private val turnAccumulatedTranscript = StringBuilder()
+    private val idleInputTranscript = StringBuilder()
+    private val idleOutputText = StringBuilder()
+    private val idleOutputTranscript = StringBuilder()
 
     override val needsContextRehydrate: Boolean
         get() = _needsContextRehydrate
@@ -195,6 +256,133 @@ class GeminiTaskLiveWebSocketEngine(
 
     override fun setTaskSubMode(subMode: TaskSubMode) {
         activeTaskSubMode = subMode
+    }
+
+    suspend fun setLiveAudioDuplexMode(enabled: Boolean) = mutex.withLock {
+        val changed = isLiveAudioDuplexEnabled != enabled
+        isLiveAudioDuplexEnabled = enabled
+        preferTextOnlyModality = !enabled
+        if (changed && isConnected) {
+            // Re-open cleanly on next connect() in the requested modality while preserving active chat isolation
+            closeSocketOnlyLocked()
+            pendingActionFunctionCalls = emptyList()
+            isToolResponseInFlight = false
+            latestResumableHandle = null
+            historySeededOnCurrentSocket = false
+        }
+    }
+
+    /**
+     * Rotates/resets the persistent WebSocket context immediately when the user starts a New Chat
+     * or switches to a different Task chat session, ensuring zero cross-chat history leaks.
+     */
+    suspend fun notifyActiveTaskSessionChanged(newSessionId: Long): Boolean = mutex.withLock {
+        if (activeBoundSessionId == newSessionId) return@withLock false
+        activeBoundSessionId = newSessionId
+        latestResumableHandle = null
+        historySeededOnCurrentSocket = false
+        pendingActionFunctionCalls = emptyList()
+        isToolResponseInFlight = false
+        serverGoAwayRequested = false
+        currentSocketTurns = 0
+        _needsContextRehydrate = false
+        midTaskLiveGuidanceQueue.clear()
+        synchronized(turnTextLock) {
+            idleInputTranscript.clear()
+            idleOutputText.clear()
+            idleOutputTranscript.clear()
+            turnAccumulatedText.clear()
+            turnAccumulatedTranscript.clear()
+        }
+        val wasConnected = isConnected && webSocket != null
+        if (wasConnected) {
+            closeSocketOnlyLocked()
+        }
+        return@withLock wasConnected
+    }
+
+    fun canSendRealtimeAudioNow(): Boolean {
+        return isConnected &&
+            webSocket != null &&
+            isLiveAudioDuplexEnabled &&
+            !isToolResponseInFlight &&
+            activeTaskSubMode == TaskSubMode.EXECUTE_MODE
+    }
+
+    fun sendRealtimeAudioChunk(pcmBytes: ByteArray): Boolean {
+        if (!canSendRealtimeAudioNow() || pcmBytes.isEmpty()) return false
+        val ws = webSocket ?: return false
+        val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
+        val payload = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put(
+                "mediaChunks",
+                JSONArray().put(
+                    JSONObject()
+                        .put("mimeType", "audio/pcm;rate=16000")
+                        .put("data", b64)
+                )
+            )
+        )
+        return runCatching { ws.send(payload.toString()) }.getOrDefault(false)
+    }
+
+    fun enqueueMidTaskLiveMessage(text: String) {
+        val clean = text.trim()
+        if (clean.isNotBlank()) {
+            midTaskLiveGuidanceQueue.offer(clean)
+        }
+    }
+
+    fun drainMidTaskLiveMessages(): String {
+        if (midTaskLiveGuidanceQueue.isEmpty()) return ""
+        val items = mutableListOf<String>()
+        while (true) {
+            val next = midTaskLiveGuidanceQueue.poll() ?: break
+            items.add(next)
+        }
+        return items.joinToString("\n")
+    }
+
+    fun clearPendingToolCallAckFromIdleAdoption() {
+        pendingActionFunctionCalls = emptyList()
+        isToolResponseInFlight = false
+    }
+
+    /**
+     * Immediately sends a typed message over the open Option A live WebSocket when idle so
+     * Gemini 4 Live begins streaming voice + action response in real time.
+     */
+    suspend fun sendDirectLiveConversationText(text: String): Boolean = mutex.withLock {
+        val clean = text.trim()
+        if (clean.isBlank()) return@withLock false
+        if (isConnected && serverGoAwayRequested) {
+            closeSocketOnlyLocked()
+            pendingActionFunctionCalls = emptyList()
+            isToolResponseInFlight = false
+            serverGoAwayRequested = false
+            currentSocketTurns = 0
+        }
+        if (!isConnected || webSocket == null) {
+            connectLocked()
+        }
+        val ws = webSocket ?: return@withLock false
+        if (pendingActionFunctionCalls.isNotEmpty()) {
+            val flushResponses = JSONArray()
+            for ((callId, callName) in pendingActionFunctionCalls) {
+                flushResponses.put(
+                    JSONObject()
+                        .put("id", callId)
+                        .put("name", callName)
+                        .put("response", JSONObject().put("result", "Completed cleanly; user sent a new live message."))
+                )
+            }
+            ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", flushResponses)).toString())
+            pendingActionFunctionCalls = emptyList()
+            isToolResponseInFlight = false
+        }
+        seedFullHistoryIfNeededLocked(ws)
+        return@withLock sendClientContentText(ws, clean)
     }
 
     // In Demo Max Vision Streaming mode, continuous annotated JPEG frames stream over WebSocket;
@@ -274,12 +462,14 @@ class GeminiTaskLiveWebSocketEngine(
                     serverGoAwayRequested = false
                     lastConnectUsedResumptionHandle = attemptedResumeHandle
                     _needsContextRehydrate = !attemptedResumeHandle && totalLiveTurns > 0
+                    historySeededOnCurrentSocket = attemptedResumeHandle
                     isConnected = true
+                    webSocket?.let { seedFullHistoryIfNeededLocked(it) }
                     if (keyIdx != activeKeyIndex) {
                         activeKeyIndex = keyIdx
                         onActiveKeyRotated(keyIdx)
                     }
-                    Log.i(TAG, "Connected $connectedModel WebSocket via Key#${keyIdx + 1} in ${latency}ms (resumed=$attemptedResumeHandle)")
+                    Log.i(TAG, "Connected $connectedModel WebSocket via Key#${keyIdx + 1} in ${latency}ms (resumed=$attemptedResumeHandle, duplexAudio=$isLiveAudioDuplexEnabled)")
                     return latency
                 } catch (ce: CancellationException) {
                     closeSocketOnlyLocked()
@@ -306,7 +496,9 @@ class GeminiTaskLiveWebSocketEngine(
                             serverGoAwayRequested = false
                             lastConnectUsedResumptionHandle = false
                             _needsContextRehydrate = totalLiveTurns > 0
+                            historySeededOnCurrentSocket = false
                             isConnected = true
+                            webSocket?.let { seedFullHistoryIfNeededLocked(it) }
                             if (keyIdx != activeKeyIndex) {
                                 activeKeyIndex = keyIdx
                                 onActiveKeyRotated(keyIdx)
@@ -336,7 +528,9 @@ class GeminiTaskLiveWebSocketEngine(
                             serverGoAwayRequested = false
                             lastConnectUsedResumptionHandle = false
                             _needsContextRehydrate = totalLiveTurns > 0
+                            historySeededOnCurrentSocket = false
                             isConnected = true
+                            webSocket?.let { seedFullHistoryIfNeededLocked(it) }
                             if (keyIdx != activeKeyIndex) {
                                 activeKeyIndex = keyIdx
                                 onActiveKeyRotated(keyIdx)
@@ -347,13 +541,17 @@ class GeminiTaskLiveWebSocketEngine(
                             closeSocketOnlyLocked()
                         }
                     }
-                    if (useExtendedLiveSetup &&
+                    if ((useExtendedLiveSetup || useLiveSpeechConfig || useLiveInputTranscription) &&
                         (msg.contains("contextWindowCompression", ignoreCase = true) ||
                             msg.contains("sessionResumption", ignoreCase = true) ||
+                            msg.contains("speechConfig", ignoreCase = true) ||
+                            msg.contains("AudioTranscription", ignoreCase = true) ||
                             msg.contains("Unknown name", ignoreCase = true) ||
                             msg.contains("1007"))
                     ) {
                         useExtendedLiveSetup = false
+                        useLiveSpeechConfig = false
+                        useLiveInputTranscription = false
                         latestResumableHandle = null
                         runCatching {
                             openAndSetupSingleSocketLocked(wsBase = wsBase, apiKey = apiKey)
@@ -364,7 +562,9 @@ class GeminiTaskLiveWebSocketEngine(
                             serverGoAwayRequested = false
                             lastConnectUsedResumptionHandle = false
                             _needsContextRehydrate = totalLiveTurns > 0
+                            historySeededOnCurrentSocket = false
                             isConnected = true
+                            webSocket?.let { seedFullHistoryIfNeededLocked(it) }
                             if (keyIdx != activeKeyIndex) {
                                 activeKeyIndex = keyIdx
                                 onActiveKeyRotated(keyIdx)
@@ -422,19 +622,27 @@ class GeminiTaskLiveWebSocketEngine(
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
                 val msg = "WebSocket closing ($code): $reason"
                 isConnected = false
+                isToolResponseInFlight = false
                 if (!readyDeferred.isCompleted) {
                     readyDeferred.completeExceptionally(IllegalStateException(msg))
                 }
                 activeTurnDeferred?.complete(TurnSignal.SocketError(msg))
+                if (readyDeferred.isCompleted) {
+                    onSocketUnexpectedlyClosed?.invoke(msg)
+                }
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                 val msg = "WebSocket closed ($code): $reason"
                 isConnected = false
+                isToolResponseInFlight = false
                 if (!readyDeferred.isCompleted) {
                     readyDeferred.completeExceptionally(IllegalStateException(msg))
                 }
                 activeTurnDeferred?.complete(TurnSignal.SocketError(msg))
+                if (readyDeferred.isCompleted && code != 1000) {
+                    onSocketUnexpectedlyClosed?.invoke(msg)
+                }
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
@@ -444,10 +652,14 @@ class GeminiTaskLiveWebSocketEngine(
                     append(t.message ?: t.javaClass.simpleName)
                 }
                 isConnected = false
+                isToolResponseInFlight = false
                 if (!readyDeferred.isCompleted) {
                     readyDeferred.completeExceptionally(IllegalStateException(msg, t))
                 }
                 activeTurnDeferred?.complete(TurnSignal.SocketError(msg))
+                if (readyDeferred.isCompleted) {
+                    onSocketUnexpectedlyClosed?.invoke(msg)
+                }
             }
         }
 
@@ -517,13 +729,28 @@ class GeminiTaskLiveWebSocketEngine(
                 parsedCalls.add(IncomingFunctionCall(id = callId, name = callName, args = argsObj))
             }
             if (parsedCalls.isNotEmpty()) {
-                activeTurnDeferred?.complete(TurnSignal.ToolCalls(parsedCalls))
+                val turnDeferred = activeTurnDeferred
+                if (turnDeferred != null) {
+                    isToolResponseInFlight = true
+                    turnDeferred.complete(TurnSignal.ToolCalls(parsedCalls))
+                } else {
+                    handleIdleIncomingToolCalls(parsedCalls)
+                }
                 return
             }
         }
 
-        // 4. Accumulate text parts (zero audio playback), detect & reject unexpected server audio in PLAN_MODE
+        // 4. Accumulate text parts & transcriptions; stream Option A audio chunks live when duplex audio is enabled!
         val serverContent = root["serverContent"] as? JsonObject ?: return
+        val wasInterrupted = (serverContent["interrupted"] as? JsonPrimitive)?.contentOrNull
+            ?.equals("true", ignoreCase = true) == true
+        if (wasInterrupted) {
+            onServerAudioInterrupted?.invoke()
+        }
+
+        val inTranscriptChunk = ((serverContent["inputTranscription"] as? JsonObject)
+            ?.get("text") as? JsonPrimitive)?.contentOrNull.orEmpty()
+
         val modelTurn = serverContent["modelTurn"] as? JsonObject
         val parts = modelTurn?.get("parts") as? JsonArray
         val audioBytesInFrame = inspectServerAudioBytes(parts)
@@ -536,19 +763,37 @@ class GeminiTaskLiveWebSocketEngine(
                 activeTurnDeferred?.complete(TurnSignal.AudioRejectedInPlanMode(serverAudioBytesThisTurn))
                 return
             }
+            if (isLiveAudioDuplexEnabled) {
+                streamAudioPartsToBandCallback(parts)
+            }
         }
 
         val extractedTextChunk = extractModelTurnTextFromServerContent(serverContent)
         val outTranscriptChunk = ((serverContent["outputTranscription"] as? JsonObject)
             ?.get("text") as? JsonPrimitive)?.contentOrNull.orEmpty()
 
+        val activeDeferredNow = activeTurnDeferred
         synchronized(turnTextLock) {
+            if (inTranscriptChunk.isNotBlank()) {
+                idleInputTranscript.append(inTranscriptChunk)
+            }
             if (extractedTextChunk.isNotBlank()) {
                 turnAccumulatedText.append(extractedTextChunk)
+                if (activeDeferredNow == null) idleOutputText.append(extractedTextChunk)
             }
             if (outTranscriptChunk.isNotBlank()) {
                 turnAccumulatedTranscript.append(outTranscriptChunk)
+                if (activeDeferredNow == null) idleOutputTranscript.append(outTranscriptChunk)
             }
+        }
+        if ((inTranscriptChunk.isNotBlank() || outTranscriptChunk.isNotBlank() || extractedTextChunk.isNotBlank()) &&
+            isLiveAudioDuplexEnabled
+        ) {
+            val (uPreview, aPreview) = synchronized(turnTextLock) {
+                idleInputTranscript.toString().trim() to
+                    idleOutputTranscript.toString().ifBlank { idleOutputText.toString() }.trim()
+            }
+            onServerLivePartialText?.invoke(uPreview, aPreview)
         }
         if ((parts != null && parts.isNotEmpty()) || outTranscriptChunk.isNotBlank()) {
             receivedNonToolAudioOrTextThisTurn = true
@@ -558,11 +803,133 @@ class GeminiTaskLiveWebSocketEngine(
         val turnComplete = (serverContent["turnComplete"] as? JsonPrimitive)?.contentOrNull
             ?.equals("true", ignoreCase = true) == true
         if (turnComplete) {
-            val finalTurnText = synchronized(turnTextLock) {
-                turnAccumulatedText.toString().trim()
-                    .ifBlank { turnAccumulatedTranscript.toString().trim() }
+            if (activeDeferredNow != null) {
+                val (finalTurnText, userSpokenInTurn) = synchronized(turnTextLock) {
+                    val aiTxt = turnAccumulatedTranscript.toString().trim()
+                        .ifBlank { turnAccumulatedText.toString().trim() }
+                    val usrTxt = idleInputTranscript.toString().trim()
+                    idleInputTranscript.clear()
+                    idleOutputText.clear()
+                    idleOutputTranscript.clear()
+                    aiTxt to usrTxt
+                }
+                if (isLiveAudioDuplexEnabled && (serverAudioBytesThisTurn > 0L || finalTurnText.isNotBlank() || userSpokenInTurn.isNotBlank())) {
+                    onServerAudioTurnComplete?.invoke(userSpokenInTurn, finalTurnText)
+                }
+                activeDeferredNow.complete(TurnSignal.TurnEndedWithoutTool(finalTurnText))
+            } else {
+                val (spokenUser, spokenAi) = synchronized(turnTextLock) {
+                    val u = idleInputTranscript.toString().trim()
+                    val a = idleOutputTranscript.toString().trim().ifBlank { idleOutputText.toString().trim() }
+                    idleInputTranscript.clear()
+                    idleOutputText.clear()
+                    idleOutputTranscript.clear()
+                    turnAccumulatedText.clear()
+                    turnAccumulatedTranscript.clear()
+                    u to a
+                }
+                if (isLiveAudioDuplexEnabled) {
+                    onServerAudioTurnComplete?.invoke(spokenUser, spokenAi)
+                }
             }
-            activeTurnDeferred?.complete(TurnSignal.TurnEndedWithoutTool(finalTurnText))
+        }
+    }
+
+    private fun handleIdleIncomingToolCalls(calls: List<IncomingFunctionCall>) {
+        val ws = webSocket ?: return
+        duplexBgScope.launch {
+            idleToolDispatchMutex.withLock {
+                val skillCalls = calls.filter { it.name.lowercase() in MID_TURN_SKILL_NAMES }
+                val actionCalls = calls.filterNot { it.name.lowercase() in MID_TURN_SKILL_NAMES }
+
+                if (skillCalls.isNotEmpty() && actionCalls.isEmpty()) {
+                    val visionBitmaps = mutableListOf<Bitmap>()
+                    val responsesArr = JSONArray()
+                    val skillResults = coroutineScope {
+                        skillCalls.map { call -> async(Dispatchers.IO) { executeMidTurnSkill(call) } }.awaitAll()
+                    }
+                    for ((call, resultPair) in skillCalls.zip(skillResults)) {
+                        resultPair.second?.let { visionBitmaps.add(it) }
+                        onIdleSkillResultReady?.invoke(call.name, resultPair.first.take(300))
+                        responsesArr.put(
+                            JSONObject()
+                                .put("id", call.id)
+                                .put("name", call.name)
+                                .put("response", JSONObject().put("result", resultPair.first))
+                        )
+                    }
+                    for (bmp in visionBitmaps) {
+                        sendRealtimeJpegChunk(ws, bmp)
+                        runCatching { bmp.recycle() }
+                    }
+                    ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responsesArr)).toString())
+                    return@withLock
+                }
+
+                if (skillCalls.isNotEmpty()) {
+                    val visionBitmaps = mutableListOf<Bitmap>()
+                    val skillRespArr = JSONArray()
+                    val skillResults = coroutineScope {
+                        skillCalls.map { call -> async(Dispatchers.IO) { executeMidTurnSkill(call) } }.awaitAll()
+                    }
+                    for ((call, resultPair) in skillCalls.zip(skillResults)) {
+                        resultPair.second?.let { visionBitmaps.add(it) }
+                        skillRespArr.put(
+                            JSONObject()
+                                .put("id", call.id)
+                                .put("name", call.name)
+                                .put("response", JSONObject().put("result", resultPair.first))
+                        )
+                    }
+                    for (bmp in visionBitmaps) {
+                        sendRealtimeJpegChunk(ws, bmp)
+                        runCatching { bmp.recycle() }
+                    }
+                    ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", skillRespArr)).toString())
+                }
+
+                if (actionCalls.isNotEmpty()) {
+                    val primary = actionCalls.first()
+                    val pendingList = actionCalls.map { it.id to it.name }
+                    pendingActionFunctionCalls = pendingList
+                    isToolResponseInFlight = true
+                    totalLiveTurns++
+                    currentSocketTurns++
+                    val userTranscript = synchronized(turnTextLock) {
+                        val u = idleInputTranscript.toString().trim()
+                        idleInputTranscript.clear()
+                        u
+                    }
+                    val parsed = LivePipeProtocol.parseToolCallToLiveTurn(
+                        toolName = primary.name,
+                        args = primary.args,
+                        roundTripMs = 1L,
+                        stepNumber = 1,
+                        modelTag = pipeLabel,
+                        batchPrefix = "Gemini4LiveVoice"
+                    )
+                    onIdleVoiceTriggeredToolCalls?.invoke(userTranscript, parsed, pendingList)
+                }
+            }
+        }
+    }
+
+    private fun streamAudioPartsToBandCallback(parts: JsonArray?) {
+        if (parts == null || parts.isEmpty()) return
+        val cb = onServerAudioPcmChunk ?: return
+        for (el in parts) {
+            val partObj = el as? JsonObject ?: continue
+            val inlineObj = partObj["inlineData"] as? JsonObject ?: continue
+            val mime = (inlineObj["mimeType"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            val b64 = (inlineObj["data"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            if (b64.isBlank()) continue
+            if (mime.startsWith("audio/", ignoreCase = true) || mime.contains("pcm", ignoreCase = true)) {
+                val pcmBytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: continue
+                if (pcmBytes.isNotEmpty()) {
+                    val rate = parsePcmSampleRateFromMime(mime)
+                    cb.invoke(pcmBytes, rate)
+                }
+            }
         }
     }
 
@@ -636,19 +1003,29 @@ class GeminiTaskLiveWebSocketEngine(
         activeTaskSubMode = TaskSubMode.EXECUTE_MODE
         val compactApps = installedAppsSummary.take(MAX_APPS_CHARS)
         val compactUi = screenUiCompact.take(MAX_SCREEN_CHARS)
+        val liveGuidance = drainMidTaskLiveMessages()
         val initialText = buildString {
-            append("MODE: EXECUTE_MODE (SILENT TOOL-ONLY EXECUTION)\n")
+            if (isLiveAudioDuplexEnabled) {
+                append("MODE: EXECUTE_MODE (OPTION A FULL-DUPLEX LIVE VOICE + TOOL EXECUTION)\n")
+            } else {
+                append("MODE: EXECUTE_MODE (SILENT TOOL-ONLY EXECUTION)\n")
+            }
             append("NEW_TASK_GOAL: \"$goal\"\n")
             append("CURRENT_APP: $currentPackage | PLAY_STORE: $isPlayStoreInstalled\n")
             if (savedFieldsSummary.isNotBlank()) append("SAVED_USER_FIELDS:\n${savedFieldsSummary.take(6000)}\n")
-            if (recentChatContext.isNotBlank()) append("RECENT_CONVERSATION_AND_TASK_MEMORY (Top 10 latest messages — know what tasks/steps already happened):\n${recentChatContext.take(4500)}\n")
+            if (recentChatContext.isNotBlank()) append("RECENT_CONVERSATION_AND_TASK_MEMORY (Current chat session only):\n${recentChatContext.take(4500)}\n")
+            if (liveGuidance.isNotBlank()) append("[LIVE_USER_INTERJECTION_WHILE_TASK_RUNNING]:\n${liveGuidance.take(2000)}\n")
             if (liveOtpsAndNotifs.isNotBlank()) append("NOTIFS_OTP:\n${liveOtpsAndNotifs.take(3000)}\n")
             if (compactApps.isNotBlank()) append("INSTALLED_APPS:\n$compactApps\n")
             append("CURRENT_SCREEN_UI:\n$compactUi\n")
             if (supportsLiveVideoStream) {
                 append("DEMO_MAX_LIVE_VISION: ACTIVE — You are receiving continuous live annotated screenshots. Immediately form accurate `milestones` and adjust them anytime via `addMilestones`/`removeMilestoneIndices`, and use `mark_on_screen` whenever you want to visually highlight an item for the user.\n")
             }
-            append("SILENT TOOL-ONLY INSTRUCTION: Emit ZERO speech and ZERO text. Inspect CURRENT_SCREEN_UI and call tool(s) NOW (`execute_actions`, `mark_on_screen`, `check_installed_apps`, `inspect_screen_vision`, `inspect_app`, `web_search_live`, `request_upfront_inputs`, `place_call`, `send_sms_message`, `device_clipboard`, `wait_and_watch`, `pause_for_user`, or `finish_task`). Leave spokenHindi and summaryHindi EMPTY.")
+            if (isLiveAudioDuplexEnabled) {
+                append("OPTION A LIVE VOICE + ACTION: Inspect CURRENT_SCREEN_UI and call tool(s) NOW (`execute_actions`, `mark_on_screen`, `check_installed_apps`, `inspect_screen_vision`, `inspect_app`, `web_search_live`, `request_upfront_inputs`, `place_call`, `send_sms_message`, `device_clipboard`, `wait_and_watch`, `pause_for_user`, or `finish_task`). Keep any spoken voice reply concise and directly acknowledge user instructions.")
+            } else {
+                append("SILENT TOOL-ONLY INSTRUCTION: Emit ZERO speech and ZERO text. Inspect CURRENT_SCREEN_UI and call tool(s) NOW (`execute_actions`, `mark_on_screen`, `check_installed_apps`, `inspect_screen_vision`, `inspect_app`, `web_search_live`, `request_upfront_inputs`, `place_call`, `send_sms_message`, `device_clipboard`, `wait_and_watch`, `pause_for_user`, or `finish_task`). Leave spokenHindi and summaryHindi EMPTY.")
+            }
         }
 
         return@withLock executeTurnLocked(
@@ -676,11 +1053,19 @@ class GeminiTaskLiveWebSocketEngine(
         screenshotBitmap: Bitmap?
     ): LiveTurnDecision = mutex.withLock {
         activeTaskSubMode = TaskSubMode.EXECUTE_MODE
+        val liveGuidance = drainMidTaskLiveMessages()
         val updateText = buildString {
-            append("MODE: EXECUTE_MODE (SILENT TOOL-ONLY EXECUTION)\n")
+            if (isLiveAudioDuplexEnabled) {
+                append("MODE: EXECUTE_MODE (OPTION A FULL-DUPLEX LIVE VOICE + TOOL EXECUTION)\n")
+            } else {
+                append("MODE: EXECUTE_MODE (SILENT TOOL-ONLY EXECUTION)\n")
+            }
             append("ORIGINAL_USER_GOAL: \"$goal\"\n")
             append("STEP #$stepNumber | APP: $currentPackage | MECH_OK: $lastStepSucceeded\n")
             append("GROUND_TRUTH_DIFF: ${lastActionOutcome.take(3500)}\n")
+            if (liveGuidance.isNotBlank()) {
+                append("[LIVE_USER_INTERJECTION_WHILE_TASK_RUNNING]:\n${liveGuidance.take(2500)}\n")
+            }
             if (checklistProgress.isNotBlank()) append("LIVE_PLAN_CHECKLIST:\n${checklistProgress.take(4500)}\n")
             if (loopWarning.isNotBlank()) append("STUCK_ALERT: ${loopWarning.take(1200)}\n")
             if (failedElementsBlacklist.isNotEmpty()) {
@@ -694,7 +1079,11 @@ class GeminiTaskLiveWebSocketEngine(
             if (supportsLiveVideoStream) {
                 append("DEMO_MAX_LIVE_VISION: ACTIVE — Use the streamed live frames + annotated snapshot to adapt `addMilestones`/`removeMilestoneIndices` immediately as the screen updates, or call `mark_on_screen` to highlight anything for the user.\n")
             }
-            append("SILENT TOOL-ONLY: Verify GROUND_TRUTH_DIFF + LIVE_SCREEN_UI, then emit tool call(s) IMMEDIATELY with ZERO speech and EMPTY spokenHindi/summaryHindi.")
+            if (isLiveAudioDuplexEnabled) {
+                append("OPTION A LIVE VOICE + ACTION: Verify GROUND_TRUTH_DIFF + LIVE_SCREEN_UI (+ any live user guidance), then emit next tool call(s) NOW. Keep task running continuously.")
+            } else {
+                append("SILENT TOOL-ONLY: Verify GROUND_TRUTH_DIFF + LIVE_SCREEN_UI, then emit tool call(s) IMMEDIATELY with ZERO speech and EMPTY spokenHindi/summaryHindi.")
+            }
         }
 
         return@withLock executeTurnLocked(
@@ -747,6 +1136,7 @@ class GeminiTaskLiveWebSocketEngine(
                     }
                     ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", flushResponses)).toString())
                     pendingActionFunctionCalls = emptyList()
+                    isToolResponseInFlight = false
                 }
 
                 // Optional screenshot attachment if explicitly supplied
@@ -772,6 +1162,7 @@ class GeminiTaskLiveWebSocketEngine(
                     }
                     ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", flushResponses)).toString())
                     pendingActionFunctionCalls = emptyList()
+                    isToolResponseInFlight = false
                 }
 
                 if (canReplyAsToolResponse) {
@@ -787,9 +1178,13 @@ class GeminiTaskLiveWebSocketEngine(
                     pendingActionFunctionCalls = emptyList()
                     val ok = ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responsesArr)).toString())
                     if (!ok) throw IllegalStateException("Failed to transmit toolResponse on Gemini 4 Live WebSocket")
+                    isToolResponseInFlight = false
+                    onToolResponseDispatched?.invoke()
                 } else {
                     val ok = sendClientContentText(ws, turnPromptText)
                     if (!ok) throw IllegalStateException("Failed to transmit clientContent on Gemini 4 Live WebSocket")
+                    isToolResponseInFlight = false
+                    onToolResponseDispatched?.invoke()
                 }
 
                 // Notify live HUD that frame is sent and Gemini 4 Live is thinking
@@ -810,6 +1205,7 @@ class GeminiTaskLiveWebSocketEngine(
                 Log.w(TAG, "Gemini 4 Live turn attempt $attempt failed (step $stepNumber): ${err.message}")
                 closeSocketOnlyLocked()
                 pendingActionFunctionCalls = emptyList()
+                isToolResponseInFlight = false
                 if (attempt < 2) {
                     delay(250L)
                 }
@@ -845,6 +1241,24 @@ class GeminiTaskLiveWebSocketEngine(
 
                 is TurnSignal.TurnEndedWithoutTool -> {
                     val transcript = signal.transcript.trim()
+                    if (isLiveAudioDuplexEnabled && turnSubMode == TaskSubMode.EXECUTE_MODE) {
+                        val rtt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                        totalLiveTurns++
+                        currentSocketTurns++
+                        return LiveTurnDecision(
+                            decision = AgentActionDecision(
+                                thought = "Live duplex voice reply during active task",
+                                action = AgentActionType.WAIT,
+                                waitSeconds = 1,
+                                spokenHindi = transcript,
+                                modelUsed = "$pipeLabel (${rtt}ms)"
+                            ),
+                            roundTripMs = rtt,
+                            isConversationalChatOnly = true,
+                            chatReplyHindi = transcript,
+                            modelUsed = "$pipeLabel (${rtt}ms)"
+                        )
+                    }
                     if (turnSubMode == TaskSubMode.PLAN_MODE && transcript.isNotBlank()) {
                         val rtt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                         totalLiveTurns++
@@ -1021,7 +1435,7 @@ class GeminiTaskLiveWebSocketEngine(
                         modelTag = modelTag,
                         batchPrefix = "Gemini4Live"
                     ).copy(usedVisionTool = usedVisionToolThisTurn)
-                    return if (turnSubMode == TaskSubMode.PLAN_MODE) {
+                    return if (turnSubMode == TaskSubMode.PLAN_MODE || isLiveAudioDuplexEnabled) {
                         parsed
                     } else {
                         stripTaskSpeechFromDecision(parsed)
@@ -1051,8 +1465,9 @@ class GeminiTaskLiveWebSocketEngine(
                 if (now - startMs >= TURN_TIMEOUT_MS) {
                     return TurnSignal.SocketError("Gemini 4 Live turn timed out (${TURN_TIMEOUT_MS / 1000}s)")
                 }
-                // Anti-audio-drift guard (only when Execute Mode had to fall back to AUDIO): cut quickly if streaming drifts
-                if (!preferTextOnlyModality &&
+                // Anti-audio-drift guard (strictly disabled in Option A live duplex audio mode so AI finishes speaking naturally)
+                if (!isLiveAudioDuplexEnabled &&
+                    !preferTextOnlyModality &&
                     receivedNonToolAudioOrTextThisTurn &&
                     lastNonToolActivityAtMs > 0L &&
                     now - startMs >= AUDIO_DRIFT_CUTOFF_MS
@@ -1286,21 +1701,81 @@ class GeminiTaskLiveWebSocketEngine(
         return ws.send(inlinePayload.toString())
     }
 
+    /**
+     * Rehydrates strictly ONLY the currently active Task chat session's history into the freshly opened
+     * WebSocket (never mixing messages from other chat sessions). A New Chat with empty history skips
+     * sending any history payload altogether for instant, lightweight startup.
+     */
+    private suspend fun seedFullHistoryIfNeededLocked(ws: WebSocket) {
+        if (historySeededOnCurrentSocket) return
+        historySeededOnCurrentSocket = true
+        if (!isLiveAudioDuplexEnabled) return
+
+        val sessionPair = runCatching { fullSessionHistoryProvider?.invoke() }.getOrNull()
+        val sessionId = sessionPair?.first ?: activeBoundSessionId
+        val history = (sessionPair?.second ?: runCatching { fullHistoryProvider?.invoke() }.getOrNull()).orEmpty().trim()
+        if (sessionPair != null && activeBoundSessionId != sessionId) {
+            activeBoundSessionId = sessionId
+        }
+        if (history.isBlank()) {
+            // New/empty chat -> zero history payload sent ("bina history ke")
+            return
+        }
+
+        val contextPayload = JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put(
+                    "turns",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put(
+                                "parts",
+                                JSONArray().put(
+                                    JSONObject().put(
+                                        "text",
+                                        "ACTIVE_CHAT_HISTORY (Chat Session #$sessionId ONLY — remember every message in this chat without replying to this seed frame):\n$history"
+                                    )
+                                )
+                            )
+                    )
+                )
+                .put("turnComplete", false)
+        )
+        runCatching { ws.send(contextPayload.toString()) }
+    }
+
     internal fun buildSetupPayloadJson(): String {
+        val effectiveDuplexAudio = isLiveAudioDuplexEnabled && activeTaskSubMode != TaskSubMode.PLAN_MODE
+        val systemText = if (effectiveDuplexAudio) {
+            LIVE_DUPLEX_AUDIO_HEADER + "\n\n" + LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT
+        } else {
+            SILENT_TOOL_ONLY_HEADER + "\n\n" + LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT
+        }
         val systemInstruction = JSONObject().put(
             "parts",
             JSONArray().put(
-                JSONObject().put(
-                    "text",
-                    SILENT_TOOL_ONLY_HEADER + "\n\n" + LivePipeProtocol.FULL_AUTONOMY_SYSTEM_PROMPT
-                )
+                JSONObject().put("text", systemText)
             )
         )
 
-        val modalityName = if (preferTextOnlyModality) "TEXT" else "AUDIO"
+        val modalityName = if (effectiveDuplexAudio || !preferTextOnlyModality) "AUDIO" else "TEXT"
         val generationConfig = JSONObject()
             .put("responseModalities", JSONArray().put(modalityName))
-            .put("temperature", 0.15)
+            .put("temperature", if (effectiveDuplexAudio) 0.35 else 0.15)
+        if (effectiveDuplexAudio && useLiveSpeechConfig) {
+            generationConfig.put(
+                "speechConfig",
+                JSONObject().put(
+                    "voiceConfig",
+                    JSONObject().put(
+                        "prebuiltVoiceConfig",
+                        JSONObject().put("voiceName", "Charon")
+                    )
+                )
+            )
+        }
 
         val tools = JSONArray().put(
             JSONObject().put("functionDeclarations", buildGeminiTaskFunctionDeclarations())
@@ -1311,8 +1786,11 @@ class GeminiTaskLiveWebSocketEngine(
             .put("generationConfig", generationConfig)
             .put("systemInstruction", systemInstruction)
             .put("tools", tools)
-        if (!preferTextOnlyModality) {
+        if (modalityName == "AUDIO") {
             setupObj.put("outputAudioTranscription", JSONObject())
+            if (effectiveDuplexAudio && useLiveInputTranscription) {
+                setupObj.put("inputAudioTranscription", JSONObject())
+            }
         }
 
         if (useExtendedLiveSetup) {
@@ -1360,6 +1838,7 @@ class GeminiTaskLiveWebSocketEngine(
         val ws = webSocket
         webSocket = null
         isConnected = false
+        isToolResponseInFlight = false
         setupDeferred?.cancel()
         setupDeferred = null
         activeTurnDeferred?.cancel()
@@ -1371,12 +1850,22 @@ class GeminiTaskLiveWebSocketEngine(
 
     override suspend fun close() = mutex.withLock {
         pendingActionFunctionCalls = emptyList()
+        isToolResponseInFlight = false
+        historySeededOnCurrentSocket = false
         latestResumableHandle = null
         serverGoAwayRequested = false
         wsServerRejectedTextModality = false
         serverAudioBytesThisTurn = 0L
         serverAudioBytesReceivedLastTurn = 0L
         planRestHistory.clear()
+        midTaskLiveGuidanceQueue.clear()
+        synchronized(turnTextLock) {
+            idleInputTranscript.clear()
+            idleOutputText.clear()
+            idleOutputTranscript.clear()
+            turnAccumulatedText.clear()
+            turnAccumulatedTranscript.clear()
+        }
         currentSocketTurns = 0
         _needsContextRehydrate = false
         closeSocketOnlyLocked()
@@ -2609,6 +3098,28 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
             }
             return sb.toString()
         }
+
+        internal fun parsePcmSampleRateFromMime(mime: String): Int {
+            val rateMatch = Regex("""rate=(\d{4,6})""", RegexOption.IGNORE_CASE).find(mime)
+            val parsed = rateMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+            return if (parsed != null && parsed in 8_000..48_000) parsed else 24_000
+        }
+
+        const val LIVE_DUPLEX_AUDIO_HEADER = """
+GEMINI 4 LIVE TASK + OPTION A FULL-DUPLEX VOICE PROTOCOL:
+0. DUAL CAPABILITY (REAL-TIME CONVERSATION + DEVICE TOOL EXECUTION):
+   - You are TapMind running in Task Mode with real-time full-duplex audio (speaking + listening simultaneously over WebSocket) AND full Android phone automation tools.
+   - Speak naturally and concisely in friendly Hindi/Hinglish whenever the user talks to you, asks questions, or chats casually.
+   - Whenever the user asks you to perform a phone action or screen task, IMMEDIATELY invoke the execution tools (`execute_actions`, `mark_on_screen`, `check_installed_apps`, `inspect_screen_vision`, `inspect_app`, `web_search_live`, `music_control`, `place_call`, `send_sms_message`, `device_clipboard`, `virtual_browser_*`, `wait_and_watch`, `pause_for_user`, `finish_task`) cleanly without stopping the live conversation.
+1. MID-TASK INTERRUPTION & CONTINUITY RULE (CRITICAL):
+   - If the user speaks or types while a task is ALREADY running (`[LIVE_USER_INTERJECTION_WHILE_TASK_RUNNING]`):
+     * NEVER abandon or stop the running task unless the user explicitly asks to stop/cancel/pause it!
+     * Keep executing the current task smoothly AND answer the user concisely or dynamically adjust steps (`updatedMilestones`, `addMilestones`, `removeMilestoneIndices`) to incorporate their guidance on the exact live screen!
+2. DIRECT PACKAGE APP LAUNCH & SEQUENTIAL VERIFICATION:
+   - Open apps via `OPEN_APP` with exact package name FIRST (`check_installed_apps` if unsure).
+   - Trust `CURRENT_SCREEN_UI` / `LIVE_SCREEN_UI` JSON mid-task; use `inspect_screen_vision` strictly for verification — never guess completion!
+   - Never open `com.android.settings`; use `SYSTEM_SETTINGS`/`DEVICE_UTILITY` Direct APIs or `KEY_PRESS("QUICK_SETTINGS")`.
+        """
 
         const val SILENT_TOOL_ONLY_HEADER = """
 GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER AUDIO):

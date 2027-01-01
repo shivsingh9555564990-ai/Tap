@@ -217,6 +217,10 @@ class TapMindVoiceController(private val context: Context) {
         bandAudioEngine.stopAllAudioImmediately()
     }
 
+    fun getBandAudioEngine(): TapMindBandAudioEngine = bandAudioEngine
+
+    fun getBandManager(): TapMindBluetoothBandManager = bandManager
+
     /**
      * Plays a synthesized cue chime strictly on the connected Bluetooth device (never phone speaker).
      */

@@ -94,4 +94,9 @@
     <string name="task_testing_bypass_active_banner">Task Testing Bypass ON • Band-Free</string>
     <string name="hub_testing_bypass_section_title">Testing Bypass (Band-Free Mode)</string>
     <string name="hub_testing_bypass_section_desc">Quickly bypass the Mini boost 4 hardware lock separately for Normal Mode or Task Mode testing.</string>
+    <string name="floating_orb_mic_live">LIVE</string>
+    <string name="floating_orb_mic_muted">MUTED</string>
+    <string name="floating_orb_mic_toggle_desc">Toggle live task microphone mute</string>
+    <string name="task_live_mic_chip_live">Mic Live</string>
+    <string name="task_live_mic_chip_muted">Mic Muted</string>
 </resources>

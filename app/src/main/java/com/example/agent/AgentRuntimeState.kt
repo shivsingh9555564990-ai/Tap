@@ -191,6 +191,10 @@ data class AgentLiveState(
     val isTaskLiveWsConnected: Boolean = false,
     val isTaskLiveWsConnecting: Boolean = false,
     val isTaskLiveVoiceLoopActive: Boolean = false,
+    val isTaskLiveDuplexAudioActive: Boolean = false,
+    val isTaskLiveMicMuted: Boolean = false,
+    val isTaskLiveAiStreamingAudio: Boolean = false,
+    val taskLivePartialTranscript: String = "",
     val taskLiveWsModel: String = "",
     val taskLiveWsLatencyMs: Long = 0L,
     val liveGoogleSearchStatus: String = "",
@@ -1251,6 +1255,34 @@ object AgentRuntimeState {
         val nextMuted = !_state.value.isVoiceMuted
         _state.value = _state.value.copy(isVoiceMuted = nextMuted)
         return nextMuted
+    }
+
+    fun setTaskLiveMicMuted(muted: Boolean) {
+        _state.value = _state.value.copy(
+            isTaskLiveMicMuted = muted,
+            isFloatingListeningGlow = if (muted) false else _state.value.isFloatingListeningGlow
+        )
+    }
+
+    fun toggleTaskLiveMicMuted(): Boolean {
+        val nextMuted = !_state.value.isTaskLiveMicMuted
+        setTaskLiveMicMuted(nextMuted)
+        return nextMuted
+    }
+
+    fun setTaskLiveAiStreamingAudio(streaming: Boolean) {
+        _state.value = _state.value.copy(
+            isTaskLiveAiStreamingAudio = streaming,
+            isSpeaking = streaming || _state.value.isSpeaking
+        )
+    }
+
+    fun setTaskLiveDuplexAudioActive(active: Boolean) {
+        _state.value = _state.value.copy(
+            isTaskLiveDuplexAudioActive = active,
+            isTaskLiveAiStreamingAudio = if (!active) false else _state.value.isTaskLiveAiStreamingAudio,
+            taskLivePartialTranscript = if (!active) "" else _state.value.taskLivePartialTranscript
+        )
     }
 
     fun resetToIdle(

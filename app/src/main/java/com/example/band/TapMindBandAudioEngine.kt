@@ -93,6 +93,18 @@ class TapMindBandAudioEngine(
     private var activeAudioTrack: AudioTrack? = null
 
     @Volatile
+    private var liveStreamTrack: AudioTrack? = null
+
+    @Volatile
+    private var liveStreamSampleRate: Int = 24_000
+
+    @Volatile
+    private var liveStreamFramesWritten: Long = 0L
+
+    private val liveStreamLock = Any()
+    private val liveStreamEpoch = AtomicInteger(0)
+
+    @Volatile
     private var lastQueuedText: String = ""
 
     @Volatile
@@ -411,8 +423,213 @@ class TapMindBandAudioEngine(
         }
     }
 
+    fun stopLiveAudioStreamImmediately() {
+        liveStreamEpoch.incrementAndGet()
+        val trackToRelease = synchronized(liveStreamLock) {
+            val t = liveStreamTrack
+            liveStreamTrack = null
+            liveStreamFramesWritten = 0L
+            t
+        }
+        releaseTrackSafely(trackToRelease)
+        if (activeAudioTrack == null) {
+            isCurrentlyPlaying.set(false)
+            AgentRuntimeState.update {
+                it.copy(
+                    isSpeaking = false,
+                    isTaskLiveAiStreamingAudio = false
+                )
+            }
+        }
+    }
+
+    /**
+     * Streams a real-time PCM-16 mono audio chunk from Gemini 4 Live Option A WebSocket
+     * strictly through the connected Bluetooth Smart Band speaker (`setPreferredDevice`).
+     * Never plays via the phone speaker.
+     */
+    fun writeLiveStreamPcmChunk(pcmBytes: ByteArray, sampleRate: Int = 24_000): Boolean {
+        if (pcmBytes.isEmpty() || AgentRuntimeState.state.value.isVoiceMuted) {
+            return false
+        }
+        val btDevice = bandManager.findAuthorizedBluetoothOutputDevice() ?: run {
+            stopLiveAudioStreamImmediately()
+            AgentRuntimeState.update {
+                it.copy(
+                    isSpeaking = false,
+                    isTaskLiveAiStreamingAudio = false,
+                    lastBandAudioBlockedNotice = "🔇 स्मार्ट बैंड कनेक्ट नहीं है — फ़ोन स्पीकर से आवाज़ बंद है।"
+                )
+            }
+            return false
+        }
+
+        val safeRate = sampleRate.coerceIn(8_000, 48_000)
+        val startEpoch = liveStreamEpoch.get()
+        val track = synchronized(liveStreamLock) {
+            var existing = liveStreamTrack
+            if (existing != null &&
+                (existing.state != AudioTrack.STATE_INITIALIZED || liveStreamSampleRate != safeRate)
+            ) {
+                releaseTrackSafely(existing)
+                liveStreamTrack = null
+                liveStreamFramesWritten = 0L
+                existing = null
+            }
+            if (existing == null) {
+                bandManager.stopBandScoMic()
+                val minBuf = AudioTrack.getMinBufferSize(
+                    safeRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(4096)
+                val built = runCatching {
+                    AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setSampleRate(safeRate)
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build()
+                        )
+                        .setBufferSizeInBytes((minBuf * 3).coerceAtLeast(16_384))
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+                }.getOrNull()
+                if (built == null) return false
+                val routeAccepted = runCatching { built.setPreferredDevice(btDevice) }.getOrDefault(false)
+                if (!routeAccepted) {
+                    Log.w(TAG, "Live stream AudioTrack refused Bluetooth preferred device — aborting!")
+                    releaseTrackSafely(built)
+                    return false
+                }
+                if (bandManager.findAuthorizedBluetoothOutputDevice() == null ||
+                    liveStreamEpoch.get() != startEpoch ||
+                    AgentRuntimeState.state.value.isVoiceMuted
+                ) {
+                    releaseTrackSafely(built)
+                    return false
+                }
+                runCatching { built.play() }.onFailure {
+                    releaseTrackSafely(built)
+                    return false
+                }
+                liveStreamTrack = built
+                liveStreamSampleRate = safeRate
+                liveStreamFramesWritten = 0L
+                built
+            } else {
+                // Keep route locked strictly to authorized BT device while streaming
+                runCatching { existing.setPreferredDevice(btDevice) }
+                if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    runCatching { existing.play() }
+                }
+                existing
+            }
+        }
+
+        isCurrentlyPlaying.set(true)
+        AgentRuntimeState.update {
+            it.copy(
+                isSpeaking = true,
+                isTaskLiveAiStreamingAudio = true,
+                lastBandAudioBlockedNotice = ""
+            )
+        }
+
+        var cursor = 0
+        val subChunk = 3200
+        while (cursor < pcmBytes.size) {
+            if (liveStreamEpoch.get() != startEpoch ||
+                AgentRuntimeState.state.value.isVoiceMuted ||
+                bandManager.findAuthorizedBluetoothOutputDevice() == null
+            ) {
+                stopLiveAudioStreamImmediately()
+                return false
+            }
+            val toWrite = minOf(subChunk, pcmBytes.size - cursor)
+            val written = runCatching { track.write(pcmBytes, cursor, toWrite) }.getOrDefault(-1)
+            if (written <= 0) {
+                stopLiveAudioStreamImmediately()
+                return false
+            }
+            synchronized(liveStreamLock) {
+                liveStreamFramesWritten += (written / 2L)
+            }
+            cursor += written
+        }
+        return true
+    }
+
+    /**
+     * Waits for all streamed PCM frames in the current live audio turn to finish playing
+     * on the Bluetooth Smart Band before releasing the AudioTrack and reopening the mic.
+     */
+    fun finishLiveStreamTurnAndDrain(maxWaitMs: Long = 35_000L): Boolean {
+        val startEpoch = liveStreamEpoch.get()
+        val track = synchronized(liveStreamLock) { liveStreamTrack } ?: run {
+            AgentRuntimeState.setTaskLiveAiStreamingAudio(false)
+            return false
+        }
+        val totalFrames = synchronized(liveStreamLock) { liveStreamFramesWritten }
+        val sampleRate = liveStreamSampleRate.coerceAtLeast(8_000)
+        val startMs = android.os.SystemClock.uptimeMillis()
+        val estimatedWait = ((totalFrames * 1000L) / sampleRate + 1_400L).coerceIn(300L, maxWaitMs)
+        var aborted = false
+        try {
+            while (liveStreamEpoch.get() == startEpoch &&
+                !AgentRuntimeState.state.value.isVoiceMuted &&
+                bandManager.findAuthorizedBluetoothOutputDevice() != null &&
+                (android.os.SystemClock.uptimeMillis() - startMs) < estimatedWait
+            ) {
+                val played = runCatching {
+                    track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                }.getOrDefault(totalFrames)
+                if (played >= totalFrames) {
+                    break
+                }
+                Thread.sleep(25L)
+            }
+            if (liveStreamEpoch.get() != startEpoch ||
+                AgentRuntimeState.state.value.isVoiceMuted ||
+                bandManager.findAuthorizedBluetoothOutputDevice() == null
+            ) {
+                aborted = true
+            } else {
+                Thread.sleep(140L)
+            }
+        } catch (_: Throwable) {
+            aborted = true
+        } finally {
+            synchronized(liveStreamLock) {
+                if (liveStreamTrack === track) {
+                    liveStreamTrack = null
+                    liveStreamFramesWritten = 0L
+                }
+            }
+            releaseTrackSafely(track)
+            if (activeAudioTrack == null) {
+                isCurrentlyPlaying.set(false)
+                AgentRuntimeState.update {
+                    it.copy(
+                        isSpeaking = false,
+                        isTaskLiveAiStreamingAudio = false
+                    )
+                }
+            }
+        }
+        return !aborted
+    }
+
     fun stopAllAudioImmediately() {
         cancelEpoch.incrementAndGet()
+        stopLiveAudioStreamImmediately()
         // Drain pending queue items
         while (true) {
             val drained = speechQueue.tryReceive().getOrNull() ?: break
@@ -424,7 +641,7 @@ class TapMindBandAudioEngine(
         releaseTrackSafely(activeAudioTrack)
         activeAudioTrack = null
         isCurrentlyPlaying.set(false)
-        AgentRuntimeState.update { it.copy(isSpeaking = false) }
+        AgentRuntimeState.update { it.copy(isSpeaking = false, isTaskLiveAiStreamingAudio = false) }
         if (!AgentRuntimeState.state.value.isListeningVoice) {
             runCatching {
                 com.example.music.TapMindMusicPlayerManager
