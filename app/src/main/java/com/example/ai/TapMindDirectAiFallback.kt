@@ -17,7 +17,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
+import okhttp3.Call
+import okhttp3.Connection
 import okhttp3.ConnectionPool
+import okhttp3.EventListener
+import okhttp3.Handshake
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -25,11 +29,15 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class GroqFetchModelsResult(
     val models: List<String>,
@@ -1052,11 +1060,68 @@ object TapMindDirectAiFallback {
         }
     }
 
+    private fun buildNetworkTrackingClient(
+        baseClient: OkHttpClient,
+        onNetworkEvent: ((String) -> Unit)?
+    ): OkHttpClient {
+        if (onNetworkEvent == null) return baseClient
+        return baseClient.newBuilder()
+            .eventListenerFactory {
+                val firedConnecting = AtomicBoolean(false)
+                val firedConnected = AtomicBoolean(false)
+                val firedRequestSent = AtomicBoolean(false)
+                val firedReceiving = AtomicBoolean(false)
+                object : EventListener() {
+                    override fun connectStart(
+                        call: Call,
+                        inetSocketAddress: InetSocketAddress,
+                        proxy: Proxy
+                    ) {
+                        if (firedConnecting.compareAndSet(false, true)) {
+                            runCatching { onNetworkEvent("CONNECTING_SERVER") }
+                        }
+                    }
+
+                    override fun secureConnectEnd(call: Call, handshake: Handshake?) {
+                        if (firedConnected.compareAndSet(false, true)) {
+                            runCatching { onNetworkEvent("CONNECTED") }
+                        }
+                    }
+
+                    override fun connectionAcquired(call: Call, connection: Connection) {
+                        if (firedConnected.compareAndSet(false, true)) {
+                            runCatching { onNetworkEvent("CONNECTED") }
+                        }
+                    }
+
+                    override fun requestBodyEnd(call: Call, byteCount: Long) {
+                        if (firedRequestSent.compareAndSet(false, true)) {
+                            runCatching { onNetworkEvent("REQUEST_SENT") }
+                        }
+                    }
+
+                    override fun requestHeadersEnd(call: Call, request: Request) {
+                        if (request.body == null && firedRequestSent.compareAndSet(false, true)) {
+                            runCatching { onNetworkEvent("REQUEST_SENT") }
+                        }
+                    }
+
+                    override fun responseHeadersStart(call: Call) {
+                        if (firedReceiving.compareAndSet(false, true)) {
+                            runCatching { onNetworkEvent("RECEIVING") }
+                        }
+                    }
+                }
+            }
+            .build()
+    }
+
     internal fun executeGroqChatCompletion(
         client: OkHttpClient,
         apiKey: String,
         requestBodyJson: String,
-        baseUrl: String = AiProviderConfig.GROQ_BASE_URL
+        baseUrl: String = AiProviderConfig.GROQ_BASE_URL,
+        onNetworkEvent: ((String) -> Unit)? = null
     ): JSONObject {
         val reqBuilder = Request.Builder()
             .url(buildChatCompletionsUrl(baseUrl))
@@ -1068,7 +1133,8 @@ object TapMindDirectAiFallback {
             reqBuilder.header("Authorization", "Bearer $cleanKey")
         }
 
-        client.newCall(reqBuilder.build()).execute().use { resp ->
+        val effectiveClient = buildNetworkTrackingClient(client, onNetworkEvent)
+        effectiveClient.newCall(reqBuilder.build()).execute().use { resp ->
             val rawBody = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val errMsg = extractGroqErrorMessage(rawBody)
@@ -1182,7 +1248,8 @@ object TapMindDirectAiFallback {
         client: OkHttpClient,
         apiKey: String,
         modelId: String,
-        requestBodyJson: String
+        requestBodyJson: String,
+        onNetworkEvent: ((String) -> Unit)? = null
     ): JSONObject {
         val url = buildGeminiGenerateContentUrl(modelId = modelId, apiKey = apiKey)
         val req = Request.Builder()
@@ -1190,7 +1257,8 @@ object TapMindDirectAiFallback {
             .header("Content-Type", "application/json")
             .post(requestBodyJson.toRequestBody(JSON_MEDIA_TYPE))
             .build()
-        client.newCall(req).execute().use { resp ->
+        val effectiveClient = buildNetworkTrackingClient(client, onNetworkEvent)
+        effectiveClient.newCall(req).execute().use { resp ->
             val rawBody = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val errMsg = extractGroqErrorMessage(rawBody)

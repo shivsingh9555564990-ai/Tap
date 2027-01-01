@@ -103,6 +103,9 @@ class GeminiTaskLiveWebSocketEngine(
     var onMusicControl: (suspend (action: String, query: String) -> String)? = null
 
     @Volatile
+    var onMusicControlDetailed: (suspend (action: String, paramsJson: String) -> String)? = null
+
+    @Volatile
     var onVirtualBrowserOpen: (suspend (url: String) -> String)? = null
 
     @Volatile
@@ -892,7 +895,9 @@ class GeminiTaskLiveWebSocketEngine(
                             val (resultText, maybeBmp) = resultPair
                             if (maybeBmp != null) {
                                 visionBitmaps.add(maybeBmp)
-                                if (call.name.equals("inspect_screen_vision", ignoreCase = true)) {
+                                if (call.name.equals("inspect_screen_vision", ignoreCase = true) ||
+                                    call.name.equals("virtual_browser_screenshot", ignoreCase = true)
+                                ) {
                                     usedVisionToolThisTurn = true
                                 }
                             }
@@ -931,7 +936,9 @@ class GeminiTaskLiveWebSocketEngine(
                         for ((call, resultPair) in skillCalls.zip(skillResults)) {
                             resultPair.second?.let { bmp ->
                                 visionBitmaps.add(bmp)
-                                if (call.name.equals("inspect_screen_vision", ignoreCase = true)) {
+                                if (call.name.equals("inspect_screen_vision", ignoreCase = true) ||
+                                    call.name.equals("virtual_browser_screenshot", ignoreCase = true)
+                                ) {
                                     usedVisionToolThisTurn = true
                                 }
                             }
@@ -1089,16 +1096,19 @@ class GeminiTaskLiveWebSocketEngine(
             }
 
             "inspect_screen_vision" -> {
-                if (!com.example.agent.AgentRuntimeState.state.value.isVisionPowerEnabled) {
-                    "Vision Power is currently OFF in Settings for maximum speed. Rely on the UI JSON tree, DOM snapshot, or web_search_live instead." to null
+                val reason = (call.args["reason"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                val visionOn = com.example.agent.AgentRuntimeState.state.value.isVisionPowerEnabled
+                val badge = if (visionOn) "VERIFY • VISION" else "FINAL VERIFY • VISION"
+                onSkillStatus?.invoke(badge, reason.ifBlank { "Verifying task completion..." })
+                val pair = runCatching { onInspectScreenVision?.invoke(reason) }.getOrNull()
+                val bmp = pair?.first
+                val summary = pair?.second.orEmpty().ifBlank { "Verification screenshot captured." }
+                val policyNote = if (visionOn) {
+                    "Use strictly to verify task/step completion — never guess.\n"
                 } else {
-                    val reason = (call.args["reason"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-                    onSkillStatus?.invoke("SKILL • VISION", reason.ifBlank { "Inspecting live screen..." })
-                    val pair = runCatching { onInspectScreenVision?.invoke(reason) }.getOrNull()
-                    val bmp = pair?.first
-                    val summary = pair?.second.orEmpty().ifBlank { "Live screenshot captured and attached." }
-                    summary.take(4000) to bmp
+                    "END-OF-TASK verification snapshot (Vision Power is OFF mid-task). Never guess completion — confirm strictly from this screen.\n"
                 }
+                (policyNote + summary).take(4000) to bmp
             }
 
             "set_thinking_level" -> {
@@ -1134,10 +1144,26 @@ class GeminiTaskLiveWebSocketEngine(
                     .distinct()
                     .joinToString(" ")
                 onSkillStatus?.invoke("SKILL • MUSIC", "${action.ifBlank { "music" }} $combinedQuery".trim())
-                val res = runCatching { onMusicControl?.invoke(action, combinedQuery) }.getOrNull()
+                val paramsJson = JSONObject().apply {
+                    call.args.forEach { (k, v) ->
+                        val p = v as? JsonPrimitive
+                        if (p != null) {
+                            when {
+                                p.isString -> put(k, p.content)
+                                p.content == "true" || p.content == "false" -> put(k, p.content.toBoolean())
+                                p.content.toIntOrNull() != null -> put(k, p.content.toInt())
+                                else -> put(k, p.content)
+                            }
+                        }
+                    }
+                }.toString()
+                val res = runCatching {
+                    onMusicControlDetailed?.invoke(action, paramsJson)
+                        ?: onMusicControl?.invoke(action, combinedQuery)
+                }.getOrNull()
                     ?.takeIf { it.isNotBlank() }
                     ?: "Music handler unavailable."
-                res.take(4000) to null
+                res.take(4500) to null
             }
 
             "virtual_browser_open" -> {
@@ -1173,15 +1199,11 @@ class GeminiTaskLiveWebSocketEngine(
             }
 
             "virtual_browser_screenshot" -> {
-                if (!com.example.agent.AgentRuntimeState.state.value.isVisionPowerEnabled) {
-                    "Vision Power is OFF in Settings. Use virtual_browser_inspect to read the page DOM and elements." to null
-                } else {
-                    onSkillStatus?.invoke("VIRTUAL BROWSER", "Capturing browser view...")
-                    val pair = runCatching { onVirtualBrowserScreenshot?.invoke() }.getOrNull()
-                    val bmp = pair?.first
-                    val summary = pair?.second.orEmpty().ifBlank { "Virtual Browser screenshot captured." }
-                    summary.take(4500) to bmp
-                }
+                onSkillStatus?.invoke("VIRTUAL BROWSER", "Verifying browser view...")
+                val pair = runCatching { onVirtualBrowserScreenshot?.invoke() }.getOrNull()
+                val bmp = pair?.first
+                val summary = pair?.second.orEmpty().ifBlank { "Virtual Browser verification screenshot captured." }
+                summary.take(4500) to bmp
             }
 
             "virtual_browser_close" -> {
@@ -2600,11 +2622,13 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER
    - DIRECT PACKAGE APP LAUNCH PRIORITY: ALWAYS open apps via `OPEN_APP` with the exact package name FIRST for instant launch (`check_installed_apps` if unsure). Use UI icon tapping on launcher ONLY as fallback if direct package launch fails!
    - DYNAMIC PLAN ADAPTATION: If any step is wrong/missing/blocked on the live screen, dynamically adapt/add/remove milestones (`addMilestones`, `removeMilestoneIndices`, `updatedMilestones`, `planChangeReason`) to finish the user's real goal cleanly!
    - DYNAMIC THINKING POWER (NO HARDCODING): Call `set_thinking_level(level="default"|"medium"|"max", reason)` anytime to raise or lower your reasoning depth based on task complexity. Use `default` for fast direct actions, `medium` for multi-step navigation/recovery, and `max` for complex tasks or debugging failures.
-   - VISION POWER (ON-DEMAND ONLY): Vision is OFF by default for maximum speed. Rely on `CURRENT_SCREEN_UI` / `LIVE_SCREEN_UI` JSON first. Call `inspect_screen_vision` ONLY if that tool is available (user enabled Vision Power in Settings) AND text UI genuinely lacks clarity.
+   - VISION VERIFICATION POLICY (STRICT — NO GUESSING, NO HARDCODE):
+     * If Vision Power is ON in Settings: call `inspect_screen_vision` (or `virtual_browser_screenshot`) ONLY for **task verification** (confirming whether an action/task actually completed — NEVER guess!).
+     * If Vision Power is OFF (default): rely strictly on `CURRENT_SCREEN_UI` / `LIVE_SCREEN_UI` JSON during intermediate steps for max speed, and call `inspect_screen_vision` **STRICTLY AT THE END of the task** when you believe the task is done to verify 100% completion — NEVER guess completion!
    - VIRTUAL BROWSER (ON-DEMAND): When the user asks to browse, read, search, or do web work in TapMind's own Virtual Browser (or silent background web work helps), call `virtual_browser_open(url)`, `virtual_browser_inspect()`, `virtual_browser_action(...)`, and `virtual_browser_close()`. Never use it for banking/UPI/login flows.
-   - STRICT SEQUENTIAL COMPLETION: NEVER move to the next task or call `finish_task` until 100% of the current task is visibly verified complete! Never tick on mere scrolling.
+   - STRICT SEQUENTIAL COMPLETION: NEVER move to the next task or call `finish_task` until 100% of the current task is visibly verified complete! Never tick on mere scrolling or guess completion.
    - ANTI-LOOP & PERSISTENT ERROR MEMORY (NO HARDCODING): NEVER bounce back and forth (`App A -> B -> A`) when clicks fail! Try `TAP_XY`, `SCROLL`, Search, or alternate elements; escalate `set_thinking_level("medium"/"max")`; if genuinely blocked, switch cleanly to an alternate option (`check_installed_apps`, Virtual Browser/URL, `web_search_live`, SMS/Share/Direct APIs) and respect `[PERSISTENT_ERROR_MEMORY]`!
-   - CRITICAL-ONLY HUMAN-ASSIST WAIT MODE: If stuck critically after exhausting retries (or on biometric/CAPTCHA/UPI PIN), call `pause_for_user(pauseReasonHindi, thought)` so Android TTS speaks the step on speaker and waits live until the user clicks!
+   - CRITICAL-ONLY HUMAN-ASSIST WAIT MODE (NEVER PAUSE, INSTANT RESUME): Solve the task yourself whenever possible! Call `pause_for_user(pauseReasonHindi, thought)` ONLY if genuinely stuck on the same step after multiple serious attempts OR if it is something only the user can do (biometric, CAPTCHA, login/password, OTP, UPI PIN, manual security confirmation). Clearly tell the user in Hindi/Hinglish exactly what to do and where. TapMind will NOT pause itself — it will WAIT live, detect the user's completed action immediately with zero delay, verify the updated screen without hallucinating, and resume normally!
    - Leave `spokenHindi`, `summaryHindi`, and `reasonHindi` EMPTY `""` on every normal tool call in `EXECUTE_MODE`!
    - NEVER open the Android Settings app (`com.android.settings`) — use `SYSTEM_SETTINGS`/`DEVICE_UTILITY` Direct API JSON or `KEY_PRESS("QUICK_SETTINGS")`.
         """
@@ -2768,7 +2792,7 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER
             arr.put(
                 fnDecl(
                     name = "pause_for_user",
-                    description = "CRITICAL-ONLY HUMAN-ASSIST WAIT MODE: Use ONLY when genuinely blocked after trying all retries & alternate options (repeated unclickable control, critical error, biometric lock, visual CAPTCHA, login password, or final UPI PIN). Provide clear Hindi/Hinglish instruction in `pauseReasonHindi` (spoken via local Android TTS on speaker) and enter live Wait Mode that auto-resumes immediately when the user clicks on screen.",
+                    description = "CRITICAL-ONLY HUMAN-ASSIST WAIT MODE (NEVER PAUSES, INSTANT AUTO-RESUME): Use ONLY when genuinely stuck on a step after multiple serious attempts OR for human-only gates (biometric, CAPTCHA, password/login, OTP, final UPI PIN). Tell the user clearly in Hindi/Hinglish (`pauseReasonHindi`) exactly what to do/enter and where. TapMind stays live in Wait Mode, detects the user's completed action immediately with zero delay, and resumes the task without hallucinating.",
                     parameters = JSONObject()
                         .put("type", "OBJECT")
                         .put(
@@ -2858,19 +2882,21 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER
                 )
             )
 
-            // 11. inspect_screen_vision (strictly gated behind Vision Power setting — default OFF)
-            if (includeVisionTools) {
-                arr.put(
-                    fnDecl(
-                        name = "inspect_screen_vision",
-                        description = "Capture and visually inspect a live annotated screenshot ONLY when truly needed (images/icons/canvas/verification when text UI alone isn't enough).",
-                        parameters = JSONObject()
-                            .put("type", "OBJECT")
-                            .put("properties", JSONObject().put("reason", JSONObject().put("type", "STRING")))
-                            .put("required", JSONArray().put("reason"))
-                    )
+            // 11. inspect_screen_vision (strictly for task verification — never guessing!)
+            arr.put(
+                fnDecl(
+                    name = "inspect_screen_vision",
+                    description = if (includeVisionTools) {
+                        "VERIFICATION ONLY: Capture and inspect a live annotated screenshot strictly to verify whether the task or step is truly complete on screen. Never guess completion."
+                    } else {
+                        "END-OF-TASK VERIFICATION ONLY: Vision Power is OFF mid-task for speed. Do NOT call mid-task — call strictly at the END when you believe the task is done to visually verify 100% completion. Never guess completion."
+                    },
+                    parameters = JSONObject()
+                        .put("type", "OBJECT")
+                        .put("properties", JSONObject().put("reason", JSONObject().put("type", "STRING")))
+                        .put("required", JSONArray().put("reason"))
                 )
-            }
+            )
 
             // 11b. set_thinking_level (dynamic AI-controlled thinking depth — no hardcoding)
             arr.put(
@@ -3033,20 +3059,27 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER
                 )
             )
 
-            // 19. music_control (in-app background music + offline downloads)
+            // 19. music_control (in-app background music + offline downloads + full playback telemetry)
             arr.put(
                 fnDecl(
                     name = "music_control",
-                    description = "Play, search, download offline, pause, resume, skip, stop, or list music directly inside TapMind in the background (without opening YouTube/Spotify externally). Always pass clean Romanized song title, artist, and mood/genre criteria.",
+                    description = "Play, search, download offline, seek, queue, shuffle, repeat, pause, resume, skip, stop, or inspect full live status inside TapMind's built-in music player (never open YouTube/Spotify externally).",
                     parameters = JSONObject()
                         .put("type", "OBJECT")
                         .put(
                             "properties",
                             JSONObject()
-                                .put("action", JSONObject().put("type", "STRING").put("description", "One of: play_music, search_music, download_music, pause_music, resume_music, stop_music, next_track, previous_track, list_offline_music, delete_offline_music, music_status"))
-                                .put("query", JSONObject().put("type", "STRING").put("description", "Clean Romanized song title or keywords (optional for transport actions)."))
-                                .put("artist", JSONObject().put("type", "STRING").put("description", "Optional singer/artist name for exact or same-artist match."))
-                                .put("criteria", JSONObject().put("type", "STRING").put("description", "Optional mood/genre/language/era criteria e.g. 'hindi sad', 'punjabi', 'bhajan', '90s romantic', 'lofi'."))
+                                .put("action", JSONObject().put("type", "STRING").put("description", "One of: play_music, play_track_at, search_music, download_music, pause_music, resume_music, stop_music, next_track, previous_track, seek_music, seek_forward, seek_backward, set_shuffle, toggle_shuffle, set_repeat, cycle_repeat, list_queue, list_offline_music, delete_offline_music, music_status"))
+                                .put("query", JSONObject().put("type", "STRING").put("description", "Clean Romanized song title or keywords."))
+                                .put("artist", JSONObject().put("type", "STRING").put("description", "Optional singer/artist name."))
+                                .put("criteria", JSONObject().put("type", "STRING").put("description", "Optional mood/genre/language/era."))
+                                .put("index", JSONObject().put("type", "INTEGER"))
+                                .put("track_id", JSONObject().put("type", "STRING"))
+                                .put("position_sec", JSONObject().put("type", "INTEGER"))
+                                .put("delta_sec", JSONObject().put("type", "INTEGER"))
+                                .put("enabled", JSONObject().put("type", "BOOLEAN"))
+                                .put("repeat_mode", JSONObject().put("type", "STRING"))
+                                .put("offline_only", JSONObject().put("type", "BOOLEAN"))
                         )
                         .put("required", JSONArray().put("action"))
                 )
@@ -3101,18 +3134,20 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER
                 )
             )
 
-            // 23. virtual_browser_screenshot (gated behind Vision Power setting)
-            if (includeVisionTools) {
-                arr.put(
-                    fnDecl(
-                        name = "virtual_browser_screenshot",
-                        description = "Capture a visual bitmap screenshot of the active background Virtual Browser page ONLY when visual inspection genuinely helps.",
-                        parameters = JSONObject()
-                            .put("type", "OBJECT")
-                            .put("properties", JSONObject())
-                    )
+            // 23. virtual_browser_screenshot (verification-only in both modes)
+            arr.put(
+                fnDecl(
+                    name = "virtual_browser_screenshot",
+                    description = if (includeVisionTools) {
+                        "VERIFICATION ONLY: Capture a screenshot of the active Virtual Browser page strictly to verify task completion."
+                    } else {
+                        "END-OF-TASK VERIFICATION ONLY: Capture a screenshot of the active Virtual Browser page strictly when you believe the task is complete to verify completion."
+                    },
+                    parameters = JSONObject()
+                        .put("type", "OBJECT")
+                        .put("properties", JSONObject())
                 )
-            }
+            )
 
             // 24. virtual_browser_close
             arr.put(

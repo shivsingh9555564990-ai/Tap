@@ -361,6 +361,8 @@ class TapMindVirtualBrowserManager private constructor(context: Context) {
         }
     }
 
+    fun isSessionActive(): Boolean = _uiState.value.isActive
+
     fun closeSession() {
         mainHandler.post {
             activeLoadWaiter?.complete(false)

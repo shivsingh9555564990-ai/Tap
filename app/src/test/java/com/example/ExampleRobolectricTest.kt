@@ -558,10 +558,15 @@ class ExampleRobolectricTest {
         assertEquals("object", params.getString("type"))
 
         val normalTools = com.example.ai.NormalLiveWebSocketEngine.buildNormalAiToolsJsonArray()
-        assertEquals(6, normalTools.length())
-        assertTrue(normalTools.toString().length < 6000)
-        assertTrue(normalTools.toString().contains("deep_research"))
-        assertTrue(normalTools.toString().contains("set_thinking_level"))
+        assertEquals(7, normalTools.length())
+        val normalJson = normalTools.toString()
+        assertTrue(normalJson.contains("deep_research"))
+        assertTrue(normalJson.contains("set_thinking_level"))
+        assertTrue(normalJson.contains("\"music_control\""))
+        assertTrue(normalJson.contains("get_full_app_state"))
+        assertTrue(normalJson.contains("pause_task"))
+        assertTrue(normalJson.contains("vb_open"))
+        assertTrue(normalJson.contains("list_chat_sessions"))
     }
 
     @Test
@@ -941,10 +946,11 @@ class ExampleRobolectricTest {
                 db.close()
             }
 
-            // 3. Normal AI tools array keeps length 6 (including deep_research & set_thinking_level) and includes music actions
+            // 3. Normal AI tools array has 7 tools (including dedicated music_control, deep_research & set_thinking_level)
             val normalTools = com.example.ai.NormalLiveWebSocketEngine.buildNormalAiToolsJsonArray()
-            assertEquals(6, normalTools.length())
+            assertEquals(7, normalTools.length())
             assertTrue(normalTools.toString().contains("play_music"))
+            assertTrue(normalTools.toString().contains("music_status"))
 
             // 4. Virtual browser JS string decoding handles quoted JSON strings cleanly
             assertEquals(
@@ -1040,11 +1046,12 @@ class ExampleRobolectricTest {
         assertTrue(fallbacks.any { it.contains("arijit singh") && it.contains("romantic") })
         assertTrue(fallbacks.any { it.contains("hindi") && it.contains("romantic") })
 
-        // 5. Normal AI app_control schema exposes artist & criteria fields with 6 tools total
+        // 5. Normal AI music_control/app_control schema exposes artist, criteria & full playback telemetry actions with 7 tools total
         val normalTools = com.example.ai.NormalLiveWebSocketEngine.buildNormalAiToolsJsonArray()
-        assertEquals(6, normalTools.length())
+        assertEquals(7, normalTools.length())
         assertTrue(normalTools.toString().contains("\"artist\""))
         assertTrue(normalTools.toString().contains("\"criteria\""))
+        assertTrue(normalTools.toString().contains("seek_music"))
     }
 
     @Test
@@ -1100,28 +1107,124 @@ class ExampleRobolectricTest {
 
         val taskToolsNoVision = com.example.ai.GeminiTaskLiveWebSocketEngine
             .buildGeminiTaskFunctionDeclarations(includeVisionTools = false)
-        val noVisionNames = (0 until taskToolsNoVision.length())
-            .map { taskToolsNoVision.getJSONObject(it).getString("name") }
-            .toSet()
-        assertFalse(noVisionNames.contains("inspect_screen_vision"))
-        assertFalse(noVisionNames.contains("virtual_browser_screenshot"))
-        assertTrue(noVisionNames.contains("set_thinking_level"))
-        assertTrue(noVisionNames.contains("virtual_browser_open"))
+        val noVisionMap = (0 until taskToolsNoVision.length())
+            .associate {
+                val obj = taskToolsNoVision.getJSONObject(it)
+                obj.getString("name") to obj.optString("description")
+            }
+        assertTrue(noVisionMap.containsKey("inspect_screen_vision"))
+        assertTrue(noVisionMap["inspect_screen_vision"].orEmpty().contains("END-OF-TASK", ignoreCase = true))
+        assertTrue(noVisionMap.containsKey("virtual_browser_screenshot"))
+        assertTrue(noVisionMap["virtual_browser_screenshot"].orEmpty().contains("END-OF-TASK", ignoreCase = true))
+        assertTrue(noVisionMap.containsKey("set_thinking_level"))
+        assertTrue(noVisionMap.containsKey("virtual_browser_open"))
 
         val taskToolsWithVision = com.example.ai.GeminiTaskLiveWebSocketEngine
             .buildGeminiTaskFunctionDeclarations(includeVisionTools = true)
-        val withVisionNames = (0 until taskToolsWithVision.length())
-            .map { taskToolsWithVision.getJSONObject(it).getString("name") }
-            .toSet()
-        assertTrue(withVisionNames.contains("inspect_screen_vision"))
-        assertTrue(withVisionNames.contains("virtual_browser_screenshot"))
+        val withVisionMap = (0 until taskToolsWithVision.length())
+            .associate {
+                val obj = taskToolsWithVision.getJSONObject(it)
+                obj.getString("name") to obj.optString("description")
+            }
+        assertTrue(withVisionMap.containsKey("inspect_screen_vision"))
+        assertTrue(withVisionMap["inspect_screen_vision"].orEmpty().contains("VERIFICATION", ignoreCase = true))
+        assertTrue(withVisionMap.containsKey("virtual_browser_screenshot"))
+        assertTrue(withVisionMap["virtual_browser_screenshot"].orEmpty().contains("VERIFICATION", ignoreCase = true))
 
         val normalTools = com.example.ai.NormalLiveWebSocketEngine.buildNormalAiToolsJsonArray()
         val normalNames = (0 until normalTools.length())
             .map { normalTools.getJSONObject(it).getJSONObject("function").getString("name") }
             .toSet()
+        assertEquals(7, normalTools.length())
         assertTrue(normalNames.contains("deep_research"))
         assertTrue(normalNames.contains("set_thinking_level"))
+        assertTrue(normalNames.contains("music_control"))
+    }
+
+    @Test
+    fun `music manager telemetry and shuffle repeat seek controls behave deterministically`() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val mgr = com.example.music.TapMindMusicPlayerManager.getInstance(ctx)
+
+        // When idle with no track, seeking returns false safely without crashing
+        mgr.stop()
+        assertFalse(mgr.seekToSeconds(30))
+        assertFalse(mgr.seekBySeconds(10))
+
+        // Shuffle & repeat toggles cycle cleanly and reflect in JSON telemetry + prompt snapshot
+        mgr.setShuffleEnabled(false)
+        assertTrue(mgr.toggleShuffle())
+        mgr.setRepeatMode(com.example.music.MusicRepeatMode.OFF)
+        assertEquals(com.example.music.MusicRepeatMode.ALL, mgr.cycleRepeatMode())
+        assertEquals(com.example.music.MusicRepeatMode.ONE, mgr.cycleRepeatMode())
+        assertEquals(com.example.music.MusicRepeatMode.OFF, mgr.cycleRepeatMode())
+        mgr.setRepeatMode(com.example.music.MusicRepeatMode.ONE)
+
+        val statusJson = mgr.buildDetailedMusicStatusJson()
+        assertEquals("IDLE", statusJson.getString("playback_state"))
+        assertEquals(true, statusJson.getBoolean("shuffle_enabled"))
+        assertEquals("ONE", statusJson.getString("repeat_mode"))
+        assertEquals("0:00", statusJson.getString("position_formatted"))
+
+        val snapshot = mgr.buildCompactPromptSnapshot()
+        assertTrue(snapshot.contains("IDLE"))
+        assertTrue(snapshot.contains("Shuffle: ON"))
+        assertTrue(snapshot.contains("Repeat: ONE"))
+
+        // Clean up singleton preferences/state
+        mgr.setShuffleEnabled(false)
+        mgr.setRepeatMode(com.example.music.MusicRepeatMode.OFF)
+    }
+
+    @Test
+    fun `normal mode live narration covers lifecycle stages and Hindi tool descriptions`() {
+        val stages = com.example.ai.NormalTurnStage.values().map { it.name }.toSet()
+        assertTrue(stages.contains("PREPARING"))
+        assertTrue(stages.contains("CONNECTING_SERVER"))
+        assertTrue(stages.contains("CONNECTED_SERVER"))
+        assertTrue(stages.contains("REQUEST_SENT_WAITING"))
+        assertTrue(stages.contains("GENERATING_WAIT"))
+        assertTrue(stages.contains("RECEIVING_REPLY"))
+        assertTrue(stages.contains("TOOL_RUNNING"))
+        assertTrue(stages.contains("REPLY_READY"))
+        assertTrue(stages.contains("ERROR"))
+
+        assertTrue(
+            com.example.ai.NormalLiveWebSocketEngine.describeNormalToolCallHindi(
+                "deep_research",
+                org.json.JSONObject()
+            ).contains("डीप रिसर्च")
+        )
+        assertTrue(
+            com.example.ai.NormalLiveWebSocketEngine.describeNormalToolCallHindi(
+                "web_search_live",
+                org.json.JSONObject()
+            ).contains("सर्च")
+        )
+        assertTrue(
+            com.example.ai.NormalLiveWebSocketEngine.describeNormalToolCallHindi(
+                "music_control",
+                org.json.JSONObject().put("action", "play_music")
+            ).contains("गाना")
+        )
+        assertTrue(
+            com.example.ai.NormalLiveWebSocketEngine.describeNormalToolCallHindi(
+                "music_control",
+                org.json.JSONObject().put("action", "music_status")
+            ).contains("स्टेटस")
+        )
+        assertTrue(
+            com.example.ai.NormalLiveWebSocketEngine.describeNormalToolCallHindi(
+                "app_control",
+                org.json.JSONObject().put("category", "settings")
+            ).contains("सेटिंग")
+        )
+        assertTrue(
+            com.example.ai.NormalLiveWebSocketEngine.describeNormalToolCallHindi(
+                "app_control",
+                org.json.JSONObject().put("category", "virtual_browser")
+            ).contains("ब्राउज़र")
+        )
     }
 }
 

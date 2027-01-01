@@ -18,6 +18,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -30,6 +32,7 @@ import java.io.File
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 data class MaleVoicePlaybackState(
@@ -79,6 +82,13 @@ class GeminiMaleVoiceTtsEngine private constructor(
 
     private val playbackEpoch = AtomicInteger(0)
     private val utteranceWaiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val isNarrationPlaying = AtomicBoolean(false)
+    private val narrationQueue = Channel<Pair<String, Boolean>>(
+        capacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    @Volatile
+    private var narrationWorkerJob: Job? = null
 
     private val disconnectListener: () -> Unit = {
         if (bandManager.state.value.hardwareLockEnabled) {
@@ -487,7 +497,100 @@ class GeminiMaleVoiceTtsEngine private constructor(
         return playedAnyChunk
     }
 
+    /**
+     * Queues a short, sequential live status narration sentence so consecutive milestones
+     * play smoothly without clipping each other. Cleared instantly when the real AI reply arrives.
+     */
+    fun enqueueStatusNarration(
+        rawText: String,
+        allowPhoneSpeakerFallback: Boolean = true
+    ) {
+        val cleaned = cleanTextForNaturalSpeech(rawText)
+        if (cleaned.isBlank()) return
+        val bandSnapshot = bandManager.refreshState()
+        val preferredBtDevice = bandManager.findAuthorizedBluetoothOutputDevice()
+        if (!allowPhoneSpeakerFallback && bandSnapshot.hardwareLockEnabled && preferredBtDevice == null) {
+            return
+        }
+        ensureNarrationWorkerRunning()
+        narrationQueue.trySend(cleaned to allowPhoneSpeakerFallback)
+    }
+
+    fun clearStatusNarrationQueue(stopIfNarrating: Boolean = false) {
+        while (narrationQueue.tryReceive().isSuccess) {
+            // Drain stale queued status prompts immediately
+        }
+        if (stopIfNarrating && isNarrationPlaying.get()) {
+            playbackEpoch.incrementAndGet()
+            utteranceWaiters.values.forEach { it.complete(false) }
+            utteranceWaiters.clear()
+            runCatching { tts?.stop() }
+            releaseTrackSafely(activeTrack)
+            activeTrack = null
+            isNarrationPlaying.set(false)
+        }
+    }
+
+    private fun ensureNarrationWorkerRunning() {
+        if (narrationWorkerJob?.isActive == true) return
+        narrationWorkerJob = engineScope.launch {
+            for ((text, allowFallback) in narrationQueue) {
+                if (!isActiveOrReadyForNarration()) continue
+                val myEpoch = playbackEpoch.get()
+                try {
+                    isNarrationPlaying.set(true)
+                    var ticks = 0
+                    while (!isTtsReady && ticks < 25 && playbackEpoch.get() == myEpoch) {
+                        delay(80L)
+                        ticks++
+                    }
+                    val engine = tts ?: continue
+                    if (!isTtsReady || playbackEpoch.get() != myEpoch) continue
+
+                    val preferredBt = bandManager.findAuthorizedBluetoothOutputDevice()
+                    if (preferredBt != null) {
+                        bandManager.stopBandScoMic()
+                        speakChunkViaBandAudioTrack(
+                            engine = engine,
+                            messageId = -3L,
+                            chunkText = text,
+                            btDevice = preferredBt,
+                            hardwareLocked = false,
+                            myEpoch = myEpoch
+                        )
+                    } else if (allowFallback) {
+                        speakChunkViaPhoneAndroidTts(
+                            engine = engine,
+                            messageId = -3L,
+                            chunkText = text,
+                            myEpoch = myEpoch,
+                            allowDefaultFallbackVoice = true
+                        )
+                    }
+                } catch (_: CancellationException) {
+                    throw CancellationException()
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Status narration warning: ${e.message}")
+                } finally {
+                    isNarrationPlaying.set(false)
+                    releaseTrackSafely(activeTrack)
+                    activeTrack = null
+                    if (playbackEpoch.get() == myEpoch && _state.value.activeMessageId == -3L) {
+                        _state.value = MaleVoicePlaybackState()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isActiveOrReadyForNarration(): Boolean {
+        // Don't talk over a real AI message already playing
+        return playbackJob?.isActive != true
+    }
+
     fun stopSpeaking() {
+        clearStatusNarrationQueue(stopIfNarrating = false)
+        isNarrationPlaying.set(false)
         playbackEpoch.incrementAndGet()
         playbackJob?.cancel()
         playbackJob = null

@@ -407,7 +407,20 @@ class TapMindAccessibilityService : AccessibilityService() {
     var lastUserAssistEventSummary: String = ""
         private set
 
+    @Volatile
+    var lastUserAssistEventKind: String = ""
+        private set
+
+    @Volatile
+    private var humanAssistWakeDeferred: CompletableDeferred<String> = CompletableDeferred()
+
     fun captureUserAssistInteractionSeq(): Long = userAssistSeqCounter.get()
+
+    fun resetHumanAssistWakeSignal(): CompletableDeferred<String> {
+        val next = CompletableDeferred<String>()
+        humanAssistWakeDeferred = next
+        return next
+    }
 
     private fun recordHumanAssistInteractionIfWaiting(pkg: String, event: AccessibilityEvent, kind: String) {
         if (!isHumanAssistWaitActive) return
@@ -416,13 +429,19 @@ class TapMindAccessibilityService : AccessibilityService() {
             ?: event.contentDescription?.toString()?.trim()?.take(40))
             .orEmpty()
         val appShort = pkg.substringAfterLast('.').takeIf { it.isNotBlank() } ?: "screen"
-        lastUserAssistEventSummary = if (label.isNotBlank()) {
+        val summary = if (label.isNotBlank()) {
             "$kind '$label' ($appShort)"
         } else {
             "$kind ($appShort)"
         }
+        lastUserAssistEventSummary = summary
+        lastUserAssistEventKind = kind
         lastUserInteractionTimestamp = System.currentTimeMillis()
         userAssistSeqCounter.incrementAndGet()
+        // Wake Wait Mode immediately on completed user interaction (ignore bare TOUCH_START so we don't fire before release)
+        if (kind != "TouchStart") {
+            humanAssistWakeDeferred.complete(summary)
+        }
     }
 
     private fun markUiEventArrived() {
@@ -466,7 +485,10 @@ class TapMindAccessibilityService : AccessibilityService() {
                 lastUserInteractionTimestamp = System.currentTimeMillis()
                 recordHumanAssistInteractionIfWaiting(pkg, event, "Scrolled")
             }
-            AccessibilityEvent.TYPE_TOUCH_INTERACTION_START,
+            AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> {
+                lastUserInteractionTimestamp = System.currentTimeMillis()
+                recordHumanAssistInteractionIfWaiting(pkg, event, "TouchStart")
+            }
             AccessibilityEvent.TYPE_TOUCH_INTERACTION_END -> {
                 lastUserInteractionTimestamp = System.currentTimeMillis()
                 recordHumanAssistInteractionIfWaiting(pkg, event, "Touched")

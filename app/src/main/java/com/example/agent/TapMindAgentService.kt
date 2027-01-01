@@ -45,11 +45,13 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 import android.app.AlarmManager
 import android.app.KeyguardManager
@@ -284,10 +286,71 @@ class TapMindAgentService : Service() {
     private val bandManager by lazy { TapMindBluetoothBandManager.getInstance(applicationContext) }
     private val musicPlayer by lazy { com.example.music.TapMindMusicPlayerManager.getInstance(applicationContext) }
     private val virtualBrowser by lazy { com.example.browser.TapMindVirtualBrowserManager.getInstance(applicationContext) }
+    @Volatile
+    private var lastNormalNarrationText: String = ""
+    @Volatile
+    private var lastNormalNarrationAtMs: Long = 0L
+    @Volatile
+    private var isNormalTurnFloatingOverlayActive: Boolean = false
+
+    private fun narrateNormalLifecycleStatus(
+        stage: com.example.ai.NormalTurnStage,
+        displayLine: String,
+        spokenHindi: String
+    ) {
+        val floatingActive = isNormalTurnFloatingOverlayActive
+        AgentRuntimeState.update { st ->
+            st.copy(
+                liveStatusLine = if (displayLine.isNotBlank()) displayLine else st.liveStatusLine,
+                floatingStatusSummary = if (floatingActive && displayLine.isNotBlank()) {
+                    displayLine
+                } else {
+                    st.floatingStatusSummary
+                }
+            )
+        }
+        val ttsEngine = GeminiMaleVoiceTtsEngine.getInstance(applicationContext)
+        if (stage == com.example.ai.NormalTurnStage.REPLY_READY) {
+            ttsEngine.clearStatusNarrationQueue(stopIfNarrating = true)
+            return
+        }
+        if (stage == com.example.ai.NormalTurnStage.ERROR) {
+            ttsEngine.clearStatusNarrationQueue(stopIfNarrating = true)
+            return
+        }
+        val cleanSpoken = spokenHindi.trim()
+        if (cleanSpoken.isBlank()) return
+        val st = AgentRuntimeState.state.value
+        if (st.isVoiceMuted) return
+
+        val now = System.currentTimeMillis()
+        if (cleanSpoken == lastNormalNarrationText && now - lastNormalNarrationAtMs < 3_500L) {
+            return
+        }
+        lastNormalNarrationText = cleanSpoken
+        lastNormalNarrationAtMs = now
+
+        val hasAuthorizedBandOut = bandManager.findAuthorizedBluetoothOutputDevice() != null
+        if (hasAuthorizedBandOut) {
+            voiceController.speakDevanagariNonBlocking(cleanSpoken, flushQueue = false)
+        } else if (st.isNormalModeTestingBypassEnabled || !bandManager.state.value.hardwareLockEnabled) {
+            ttsEngine.enqueueStatusNarration(
+                rawText = cleanSpoken,
+                allowPhoneSpeakerFallback = true
+            )
+        }
+    }
+
     private val normalLiveWsEngine by lazy {
         NormalLiveWebSocketEngine(applicationContext, chatRepository).apply {
             onLiveSearchStatus = { status ->
                 AgentRuntimeState.update { it.copy(liveGoogleSearchStatus = status) }
+            }
+            onLifecycleStatus = { stage, displayLine, spokenHindi ->
+                narrateNormalLifecycleStatus(stage, displayLine, spokenHindi)
+            }
+            onGetMusicStatusSnapshot = {
+                musicPlayer.buildCompactPromptSnapshot()
             }
             onSaveMemoryCall = { key, value ->
                 chatRepository.savePersonalMemory(factKey = key, factValue = value, category = "Live AI")
@@ -491,39 +554,58 @@ class TapMindAgentService : Service() {
                 AppLauncherHelper.getDeepAppXRayInfo(applicationContext, listOf(appNameOrPkg))
             }
             onInspectScreenVision = { reason ->
-                if (!AgentRuntimeState.state.value.isVisionPowerEnabled) {
-                    null to "Vision Power is OFF in Settings for maximum speed."
+                val a11y = TapMindAccessibilityService.instance.value
+                if (a11y == null) {
+                    null to "Accessibility service unavailable."
                 } else {
-                    val a11y = TapMindAccessibilityService.instance.value
-                    if (a11y == null) {
-                        null to "Accessibility service unavailable."
+                    val snap = runCatching { a11y.captureScreenSnapshot() }.getOrNull()
+                    val banner = if (reason.isNotBlank()) "VERIFY: ${reason.take(36)}" else "TASK VERIFICATION"
+                    val rawBmp = a11y.captureScreenBitmap(
+                        maxDimPx = 720,
+                        hideHudDuringCapture = true,
+                        waitForCooldownIfNeeded = true
+                    )
+                    val annotated = if (rawBmp != null && snap != null) {
+                        a11y.createAnnotatedElementsBitmap(
+                            rawScreenshot = rawBmp,
+                            snapshot = snap,
+                            sliceBannerText = banner
+                        ) ?: rawBmp
                     } else {
-                        val snap = runCatching { a11y.captureScreenSnapshot() }.getOrNull()
-                        val banner = if (reason.isNotBlank()) "VISION: ${reason.take(36)}" else "ON-DEMAND VISION"
-                        val rawBmp = a11y.captureScreenBitmap(
-                            maxDimPx = 720,
-                            hideHudDuringCapture = true,
-                            waitForCooldownIfNeeded = true
-                        )
-                        val annotated = if (rawBmp != null && snap != null) {
-                            a11y.createAnnotatedElementsBitmap(
-                                rawScreenshot = rawBmp,
-                                snapshot = snap,
-                                sliceBannerText = banner
-                            ) ?: rawBmp
-                        } else {
-                            rawBmp
-                        }
-                        if (annotated != null && annotated !== rawBmp) {
-                            runCatching { rawBmp?.recycle() }
-                        }
-                        val summary = snap?.toFormattedPrompt().orEmpty().ifBlank { "Live screenshot captured." }
-                        annotated to summary
+                        rawBmp
                     }
+                    if (annotated != null && annotated !== rawBmp) {
+                        runCatching { rawBmp?.recycle() }
+                    }
+                    val summary = snap?.toFormattedPrompt().orEmpty().ifBlank { "Verification screenshot captured." }
+                    annotated to summary
                 }
             }
             onMusicControl = { action, query ->
                 executeMusicControlAction(actionRaw = action, queryRaw = query)
+            }
+            onMusicControlDetailed = { action, paramsJsonStr ->
+                val p = runCatching { org.json.JSONObject(paramsJsonStr) }.getOrNull() ?: org.json.JSONObject()
+                val textOutcome = executeMusicControlAction(
+                    actionRaw = action,
+                    queryRaw = p.optString("query").ifBlank { p.optString("song") }.ifBlank { p.optString("title") }.trim(),
+                    artistRaw = p.optString("artist").ifBlank { p.optString("singer") }.trim(),
+                    criteriaRaw = p.optString("criteria").trim(),
+                    offlineOnly = p.optBoolean("offline_only", false) || p.optBoolean("offline", false),
+                    trackIdRaw = p.optString("track_id").ifBlank { p.optString("id") }.trim(),
+                    indexOneBased = p.optInt("index", -1).takeIf { it > 0 } ?: p.optInt("track_number", -1).takeIf { it > 0 },
+                    positionSec = p.takeIf { it.has("position_sec") && !it.isNull("position_sec") }?.optInt("position_sec")
+                        ?: p.takeIf { it.has("seconds") && !it.isNull("seconds") }?.optInt("seconds"),
+                    deltaSec = p.takeIf { it.has("delta_sec") && !it.isNull("delta_sec") }?.optInt("delta_sec"),
+                    enabledParam = p.takeIf { it.has("enabled") && !it.isNull("enabled") }?.optBoolean("enabled"),
+                    repeatModeRaw = p.optString("repeat_mode").ifBlank { p.optString("mode") }.trim()
+                )
+                org.json.JSONObject()
+                    .put("status", "ok")
+                    .put("action", action)
+                    .put("result", textOutcome)
+                    .put("music_state", musicPlayer.buildDetailedMusicStatusJson())
+                    .toString()
             }
             onVirtualBrowserOpen = { url ->
                 virtualBrowser.openUrl(url).summaryJson
@@ -543,11 +625,7 @@ class TapMindAgentService : Service() {
                 ).summaryJson
             }
             onVirtualBrowserScreenshot = {
-                if (!AgentRuntimeState.state.value.isVisionPowerEnabled) {
-                    null to "Vision Power is OFF in Settings. Use virtual_browser_inspect for DOM text."
-                } else {
-                    virtualBrowser.captureScreenshotBitmap()
-                }
+                virtualBrowser.captureScreenshotBitmap()
             }
             onVirtualBrowserClose = {
                 virtualBrowser.closeSession()
@@ -2399,7 +2477,12 @@ class TapMindAgentService : Service() {
 
         normalAiJob?.cancel()
         normalAiJob = serviceScope.launch {
+            isNormalTurnFloatingOverlayActive = false
+            lastNormalNarrationText = ""
+            lastNormalNarrationAtMs = 0L
             if (fromVoice && !skipDispatchVoiceAck) {
+                lastNormalNarrationText = "रिक्वेस्ट तैयार करके एआई को भेज रहा हूँ।"
+                lastNormalNarrationAtMs = System.currentTimeMillis()
                 voiceController.playToneAndSpeakNonBlocking(
                     tone = BandCueTone.SENT_CLICK_TONE,
                     devanagariText = "मैंने भेज दिया है, आपका काम चल रहा है।",
@@ -2484,9 +2567,12 @@ class TapMindAgentService : Service() {
                     )
                 }
             } catch (e: CancellationException) {
+                GeminiMaleVoiceTtsEngine.getInstance(applicationContext).clearStatusNarrationQueue(stopIfNarrating = true)
                 throw e
             } catch (e: Throwable) {
                 Log.e(TAG, "Normal AI turn error: ${e.message}", e)
+                val ttsEngine = GeminiMaleVoiceTtsEngine.getInstance(applicationContext)
+                ttsEngine.clearStatusNarrationQueue(stopIfNarrating = true)
                 val errHindi = "अभी सर्वर से जुड़ने में दिक्कत आ रही है। कृपया दुबारा पूछें।"
                 chatRepository.addNormalErrorMessage("Normal AI Error: ${e.message?.take(140) ?: "Unknown"}")
                 AgentRuntimeState.update {
@@ -2497,7 +2583,19 @@ class TapMindAgentService : Service() {
                         activeActionBadge = "RETRY"
                     )
                 }
-                voiceController.speakDevanagariNonBlocking(errHindi, flushQueue = true)
+                val stErr = AgentRuntimeState.state.value
+                val hasBtErr = bandManager.findAuthorizedBluetoothOutputDevice() != null
+                if (!stErr.isVoiceMuted) {
+                    if (hasBtErr) {
+                        voiceController.speakDevanagariNonBlocking(errHindi, flushQueue = true)
+                    } else if (stErr.isNormalModeTestingBypassEnabled || !bandManager.state.value.hardwareLockEnabled) {
+                        ttsEngine.speakMessage(
+                            messageId = System.currentTimeMillis(),
+                            rawText = errHindi,
+                            allowPhoneSpeakerFallback = true
+                        )
+                    }
+                }
             } finally {
                 AgentRuntimeState.update {
                     it.copy(
@@ -2794,6 +2892,7 @@ class TapMindAgentService : Service() {
                 }
 
                 val translatorDir = AgentRuntimeState.state.value.translatorMode
+                isNormalTurnFloatingOverlayActive = true
                 val result = normalLiveWsEngine.sendTurnAndAwaitReply(
                     userMessage = userText,
                     translatorDirection = translatorDir,
@@ -4882,6 +4981,312 @@ class TapMindAgentService : Service() {
                 okJson("Switched to silent Task Execute Mode.")
             }
 
+            // ===== COMPLETE APP SETTINGS & CONFIG CONTROL =====
+            "get_full_app_state" -> {
+                AgentRuntimeState.ensureVaultLoaded(applicationContext)
+                val st = AgentRuntimeState.state.value
+                val bandSt = bandManager.refreshState()
+                val notesCount = runCatching { chatRepository.getAllLectureNotesList().size }.getOrDefault(0)
+                val sosCount = runCatching { TapMindUtilityEngine.getSosContacts(applicationContext).size }.getOrDefault(0)
+                val memCount = runCatching { chatRepository.getAllMemoriesList(100).size }.getOrDefault(0)
+                okJson("Complete live TapMind app state fetched.") {
+                    put("activeAppMode", st.activeAppMode.name)
+                    put("taskSubMode", st.taskSubMode.name)
+                    put("taskStatus", st.status.name)
+                    put("activeGoal", st.activeGoal)
+                    put("currentStep", st.currentStep)
+                    put("maxSteps", st.maxSteps)
+                    put("taskPlanCount", st.taskPlanItems.size)
+                    put("queuedPlanBatchesCount", st.queuedPlanBatchesCount)
+                    put("isVisionPowerEnabled", st.isVisionPowerEnabled)
+                    put("isDemoMaxStreamingEnabled", st.isDemoMaxStreamingEnabled)
+                    put("isScreenHighlighterEnabled", st.isScreenHighlighterEnabled)
+                    put("isFloatingSkydiveActive", st.isFloatingSkydiveActive)
+                    put("isFloatingTtsModeEnabled", st.isFloatingTtsModeEnabled)
+                    put("isVoiceMuted", st.isVoiceMuted)
+                    put("isHeyMindWakeWordEnabled", st.isHeyMindWakeWordEnabled)
+                    put("activationMode", st.activationMode.name)
+                    put("translatorMode", st.translatorMode.name)
+                    put("lectureMicSource", st.lectureMicSource.name)
+                    put("isRecordingLecture", st.isRecordingLecture)
+                    put("lectureRecordingSeconds", st.lectureRecordingSeconds)
+                    put("isProcessingLecturePdf", st.isProcessingLecturePdf)
+                    put("activeTimerLabel", st.activeTimerLabel)
+                    put("activeTimerRemainingSec", st.activeTimerRemainingSec)
+                    put("isAlarmRinging", st.isAlarmRinging)
+                    put("thinkingLevel", st.currentAiThinkingLevel.label)
+                    put("offlineVoiceLanguage", st.offlineSpeechActiveLang.name)
+                    put("offlineVoiceStatus", st.offlineSpeechStatus.name)
+                    put("isBandConnected", bandSt.isAuthorizedBandConnected)
+                    put("hardwareLockEnabled", bandSt.hardwareLockEnabled)
+                    put("notesCount", notesCount)
+                    put("sosCount", sosCount)
+                    put("documentsCount", st.savedDocuments.size)
+                    put("memoriesCount", memCount)
+                    put("savedFieldsCount", st.savedUserFields.size)
+                    put("virtualBrowserActive", virtualBrowser.isSessionActive())
+                    put("music_state", musicPlayer.buildDetailedMusicStatusJson())
+                }
+            }
+
+            "set_vision_power" -> {
+                val enabled = params.optBoolean("enabled", false)
+                AgentRuntimeState.setVisionPowerEnabled(applicationContext, enabled)
+                okJson("Vision Power ${if (enabled) "ON" else "OFF"} kar diya gaya hai.")
+            }
+
+            "set_demo_max_streaming" -> {
+                val enabled = params.optBoolean("enabled", false)
+                if (enabled && !AgentRuntimeState.state.value.isVisionPowerEnabled) {
+                    AgentRuntimeState.setVisionPowerEnabled(applicationContext, true)
+                }
+                AgentRuntimeState.setDemoMaxStreamingEnabled(applicationContext, enabled)
+                okJson("Demo Max Live Vision ${if (enabled) "ON" else "OFF"} kar diya gaya hai.")
+            }
+
+            "set_screen_highlighter" -> {
+                val enabled = params.optBoolean("enabled", true)
+                AgentRuntimeState.setScreenHighlighterEnabled(applicationContext, enabled)
+                okJson("Screen Highlighter ${if (enabled) "ON" else "OFF"} kar diya gaya hai.")
+            }
+
+            "set_floating_tts_mode" -> {
+                val enabled = params.optBoolean("enabled", false)
+                AgentRuntimeState.setFloatingTtsModeEnabled(applicationContext, enabled)
+                okJson("Floating Orb TTS mode ${if (enabled) "ON" else "OFF"} kar diya gaya hai.")
+            }
+
+            "set_floating_skydive" -> {
+                val enabled = params.optBoolean("enabled", true)
+                withContext(Dispatchers.Main) {
+                    if (enabled) {
+                        enterFloatingSkydiveSession()
+                    } else {
+                        AgentRuntimeState.update {
+                            it.copy(
+                                isFloatingSkydiveActive = false,
+                                isFloatingListeningGlow = false
+                            )
+                        }
+                        runCatching {
+                            TapMindAccessibilityService.instance.value?.closeHudPreservingPermissions(explicitUserClose = true)
+                            serviceFallbackHudOverlay.hide(explicitUserClose = true)
+                        }
+                    }
+                }
+                okJson("Floating Orb mode ${if (enabled) "ON" else "OFF"} kar diya gaya hai.")
+            }
+
+            "set_auto_intent_routing" -> {
+                val enabled = params.optBoolean("enabled", false)
+                AgentRuntimeState.setAutoIntentRoutingEnabled(applicationContext, enabled)
+                okJson("Auto Intent Routing setting updated.")
+            }
+
+            "set_offline_voice_language" -> {
+                val rawLang = params.optString("language")
+                    .ifBlank { params.optString("mode") }
+                    .ifBlank { query }
+                    .trim()
+                    .lowercase()
+                val lang = if (rawLang.contains("en")) {
+                    OfflineVoiceLanguage.ENGLISH_IN
+                } else {
+                    OfflineVoiceLanguage.HINDI
+                }
+                AgentRuntimeState.setOfflineVoiceLanguage(applicationContext, lang)
+                okJson("Offline voice language set to ${lang.label}.")
+            }
+
+            "set_thinking_level" -> {
+                val rawLevel = params.optString("mode")
+                    .ifBlank { params.optString("level") }
+                    .ifBlank { query }
+                    .trim()
+                val lvl = AiThinkingLevel.fromRaw(rawLevel)
+                AgentRuntimeState.setCurrentAiThinkingLevel(lvl)
+                okJson("Thinking power level set to ${lvl.label}.")
+            }
+
+            "set_task_sub_mode" -> {
+                val rawSub = params.optString("mode").ifBlank { query }.trim().uppercase()
+                val sub = if (rawSub.contains("PLAN")) TaskSubMode.PLAN_MODE else TaskSubMode.EXECUTE_MODE
+                AgentRuntimeState.setTaskSubMode(applicationContext, sub)
+                okJson("Task sub-mode set to ${sub.title}.")
+            }
+
+            "download_offline_voice" -> {
+                provisionOfflineVoiceModelsInBackground(forceRetryDownload = true)
+                okJson("Offline voice model download background me start ho gaya hai.")
+            }
+
+            // ===== TASK LIFECYCLE & PLAN CONTROL =====
+            "get_task_status" -> {
+                val st = AgentRuntimeState.state.value
+                okJson("Task status fetched: ${st.status.name}") {
+                    put("status", st.status.name)
+                    put("activeGoal", st.activeGoal)
+                    put("currentStep", st.currentStep)
+                    put("maxSteps", st.maxSteps)
+                    put("liveStatusLine", st.liveStatusLine)
+                    put("lastTaskError", st.lastTaskError)
+                    put("planItemsCount", st.taskPlanItems.size)
+                    put("queuedPlanBatchesCount", st.queuedPlanBatchesCount)
+                }
+            }
+
+            "pause_task" -> {
+                withContext(Dispatchers.Main) {
+                    pauseExecution(reason = "Normal Mode se user ne task pause kiya.", speakAloud = false)
+                }
+                okJson("Active Task pause kar diya gaya hai.")
+            }
+
+            "resume_task" -> {
+                withContext(Dispatchers.Main) {
+                    resumeExecution()
+                }
+                okJson("Task resume kar diya gaya hai.")
+            }
+
+            "stop_task" -> {
+                withContext(Dispatchers.Main) {
+                    stopExecution("Normal Mode se task stop kar diya gaya hai.")
+                }
+                okJson("Active Task band kar diya gaya hai.")
+            }
+
+            "list_task_plan" -> {
+                val st = AgentRuntimeState.state.value
+                val arr = org.json.JSONArray()
+                st.taskPlanItems.forEachIndexed { idx, item ->
+                    arr.put(
+                        org.json.JSONObject()
+                            .put("index", idx + 1)
+                            .put("heading", item.heading)
+                            .put("status", item.status.name)
+                            .put("subTasksCount", item.subTasks.size)
+                    )
+                }
+                okJson("Task plan has ${st.taskPlanItems.size} item(s).") {
+                    put("overview", st.taskPlanOverview)
+                    put("items", arr)
+                }
+            }
+
+            "clear_task_plan" -> {
+                AgentRuntimeState.clearTaskPlanItems()
+                okJson("Saved task plan clear kar diya gaya hai.")
+            }
+
+            "delete_task_plan_item" -> {
+                val idxOneBased = params.optInt("index", -1)
+                val currentItems = AgentRuntimeState.state.value.taskPlanItems
+                val zeroIdx = idxOneBased - 1
+                if (zeroIdx !in currentItems.indices) {
+                    return errJson("Valid plan item index (1..${currentItems.size}) dein.")
+                }
+                val removed = currentItems[zeroIdx]
+                val remaining = currentItems.filterIndexed { i, _ -> i != zeroIdx }
+                AgentRuntimeState.setTaskPlanItems(AgentRuntimeState.state.value.taskPlanOverview, remaining)
+                okJson("Plan item hata diya gaya hai: ${removed.heading}")
+            }
+
+            "run_saved_plan" -> {
+                if (AgentRuntimeState.state.value.taskPlanItems.isEmpty()) {
+                    return errJson("Koi saved task plan maujood nahi hai.")
+                }
+                withContext(Dispatchers.Main) {
+                    startPlannedExecutionBatch()
+                }
+                okJson("Saved task plan execution shuru ho gaya hai.")
+            }
+
+            // ===== CHAT HISTORY MANAGEMENT =====
+            "list_chat_sessions" -> {
+                val modeFilter = params.optString("mode").ifBlank { query }.trim().uppercase()
+                val normalList = if (modeFilter == "TASK") emptyList() else chatRepository.normalSessions.first()
+                val taskList = if (modeFilter == "NORMAL") emptyList() else chatRepository.taskSessions.first()
+                val arr = org.json.JSONArray()
+                (normalList + taskList).take(30).forEach { s ->
+                    arr.put(
+                        org.json.JSONObject()
+                            .put("id", s.id)
+                            .put("title", s.title)
+                            .put("mode", s.modeType)
+                            .put("completed", s.isTaskCompleted)
+                    )
+                }
+                okJson("Found ${arr.length()} saved chat session(s).") {
+                    put("sessions", arr)
+                }
+            }
+
+            "switch_chat_session" -> {
+                val reqId = params.optLong("id", -1L).takeIf { it > 0L }
+                val all = chatRepository.normalSessions.first() + chatRepository.taskSessions.first()
+                val target = if (reqId != null) {
+                    all.firstOrNull { it.id == reqId }
+                } else {
+                    all.firstOrNull { query.isNotBlank() && it.title.contains(query, ignoreCase = true) }
+                } ?: return errJson("Matching chat session nahi mila.")
+                chatRepository.switchToChatSession(target.id)
+                okJson("Switched to chat '${target.title}' (${target.modeType}).")
+            }
+
+            "delete_chat_session" -> {
+                val reqId = params.optLong("id", -1L).takeIf { it > 0L }
+                val all = chatRepository.normalSessions.first() + chatRepository.taskSessions.first()
+                val target = if (reqId != null) {
+                    all.firstOrNull { it.id == reqId }
+                } else {
+                    all.firstOrNull { query.isNotBlank() && it.title.contains(query, ignoreCase = true) }
+                } ?: return errJson("Delete karne ke liye matching chat session nahi mila.")
+                chatRepository.deleteChatSession(target.id)
+                okJson("Chat session delete kar diya gaya hai: ${target.title}")
+            }
+
+            "new_task_chat" -> {
+                chatRepository.startNewChatSession("New Task Chat")
+                okJson("Naya Task Mode chat session start ho gaya hai.")
+            }
+
+            // ===== VIRTUAL BROWSER =====
+            "vb_open" -> {
+                val url = params.optString("content").ifBlank { query }.trim()
+                if (url.isBlank()) return errJson("Open karne ke liye URL ya search query dein.")
+                val res = virtualBrowser.openUrl(url)
+                okJson(res.summaryJson)
+            }
+
+            "vb_inspect" -> {
+                val res = virtualBrowser.inspectDomSnapshot()
+                okJson(res.summaryJson)
+            }
+
+            "vb_action" -> {
+                val vbAct = params.optString("mode").ifBlank { params.optString("key") }.ifBlank { "click" }.trim()
+                val idx = params.takeIf { it.has("index") && !it.isNull("index") }?.optInt("index")
+                val sel = params.optString("label").trim().takeIf { it.isNotBlank() }
+                val txt = params.optString("content").ifBlank { query }.takeIf { it.isNotBlank() }
+                val enter = params.optBoolean("enabled", false)
+                val dir = params.optString("direction").trim().ifBlank { "DOWN" }
+                val res = virtualBrowser.performAction(
+                    action = vbAct,
+                    elementIndex = idx,
+                    cssSelector = sel,
+                    text = txt,
+                    pressEnter = enter,
+                    direction = dir
+                )
+                okJson(res.summaryJson)
+            }
+
+            "vb_close" -> {
+                virtualBrowser.closeSession()
+                okJson("Virtual Browser session close kar diya gaya hai.")
+            }
+
             "play_music",
             "search_music",
             "download_music",
@@ -4890,6 +5295,15 @@ class TapMindAgentService : Service() {
             "stop_music",
             "next_track",
             "previous_track",
+            "seek_music",
+            "seek_forward",
+            "seek_backward",
+            "set_shuffle",
+            "toggle_shuffle",
+            "set_repeat",
+            "cycle_repeat",
+            "play_track_at",
+            "list_queue",
             "list_offline_music",
             "delete_offline_music",
             "music_status" -> {
@@ -4917,17 +5331,54 @@ class TapMindAgentService : Service() {
                     .trim()
                 val offlineOnlyFlag = params.optBoolean("offline_only", false) ||
                     params.optBoolean("offline", false)
+                val trackIdParam = params.optString("track_id")
+                    .ifBlank { params.optString("id") }
+                    .trim()
+                val indexOneBasedParam = params.optInt("index", -1).takeIf { it > 0 }
+                    ?: params.optInt("track_number", -1).takeIf { it > 0 }
+                val positionSecParam = params.takeIf { it.has("position_sec") && !it.isNull("position_sec") }
+                    ?.optInt("position_sec")
+                    ?: params.takeIf { it.has("seconds") && !it.isNull("seconds") }?.optInt("seconds")
+                val deltaSecParam = params.takeIf { it.has("delta_sec") && !it.isNull("delta_sec") }
+                    ?.optInt("delta_sec")
+                val enabledParam = params.takeIf { it.has("enabled") && !it.isNull("enabled") }
+                    ?.optBoolean("enabled")
+                val repeatModeParam = params.optString("repeat_mode")
+                    .ifBlank { params.optString("mode") }
+                    .trim()
                 val msg = executeMusicControlAction(
                     actionRaw = action,
                     queryRaw = musicQuery,
                     artistRaw = artistParam,
                     criteriaRaw = criteriaParam,
-                    offlineOnly = offlineOnlyFlag
+                    offlineOnly = offlineOnlyFlag,
+                    trackIdRaw = trackIdParam,
+                    indexOneBased = indexOneBasedParam,
+                    positionSec = positionSecParam,
+                    deltaSec = deltaSecParam,
+                    enabledParam = enabledParam,
+                    repeatModeRaw = repeatModeParam
                 )
-                okJson(msg)
+                org.json.JSONObject()
+                    .put("status", "ok")
+                    .put("category", "music")
+                    .put("action", action)
+                    .put("result", msg)
+                    .put("music_state", musicPlayer.buildDetailedMusicStatusJson())
+                    .toString()
             }
 
             else -> errJson("Unknown app_control action: $action (category=$category)")
+        }
+    }
+
+    private suspend fun awaitBriefMusicPlaybackSettle() {
+        for (i in 0 until 14) {
+            val st = musicPlayer.uiState.value
+            if (st.isPlaying || !st.isBuffering || !st.errorMessage.isNullOrBlank()) {
+                break
+            }
+            delay(100L)
         }
     }
 
@@ -4936,7 +5387,13 @@ class TapMindAgentService : Service() {
         queryRaw: String = "",
         artistRaw: String = "",
         criteriaRaw: String = "",
-        offlineOnly: Boolean = false
+        offlineOnly: Boolean = false,
+        trackIdRaw: String = "",
+        indexOneBased: Int? = null,
+        positionSec: Int? = null,
+        deltaSec: Int? = null,
+        enabledParam: Boolean? = null,
+        repeatModeRaw: String = ""
     ): String {
         val action = actionRaw.trim().lowercase()
         val query = queryRaw.trim()
@@ -4956,27 +5413,49 @@ class TapMindAgentService : Service() {
                 )
                 res.fold(
                     onSuccess = { playRes ->
-                        val track = playRes.track
-                        when (playRes.matchType) {
-                            com.example.music.MusicMatchType.EXACT_MATCH -> {
-                                if (playRes.isOffline) {
-                                    "TapMind ke andar offline gaana chal raha hai: ${track.title} — ${track.artist}."
-                                } else {
-                                    "TapMind ke andar exact matching gaana chal raha hai: ${track.title} — ${track.artist}."
+                        awaitBriefMusicPlaybackSettle()
+                        val stNow = musicPlayer.uiState.value
+                        val track = stNow.currentTrack ?: playRes.track
+                        val durLabel = if (stNow.durationMs > 0L) {
+                            " [${com.example.music.TapMindMusicPlayerManager.formatDurationMs(stNow.durationMs)}]"
+                        } else ""
+                        val errNote = stNow.errorMessage?.takeIf { it.isNotBlank() }
+                        if (errNote != null && !stNow.isPlaying && !stNow.isBuffering) {
+                            "Track mila (${track.title} — ${track.artist}) par stream error aaya: $errNote"
+                        } else {
+                            when (playRes.matchType) {
+                                com.example.music.MusicMatchType.EXACT_MATCH -> {
+                                    if (playRes.isOffline) {
+                                        "TapMind music player me offline gaana chal raha hai: ${track.title} — ${track.artist}$durLabel."
+                                    } else {
+                                        "TapMind music player me exact song chal raha hai: ${track.title} — ${track.artist}$durLabel."
+                                    }
                                 }
-                            }
-                            com.example.music.MusicMatchType.CRITERIA_MATCH -> {
-                                val src = if (playRes.isOffline) "offline " else ""
-                                "TapMind ke andar ${playRes.criteriaSummary} criteria ka ${src}gaana chal raha hai: ${track.title} — ${track.artist}."
-                            }
-                            com.example.music.MusicMatchType.SAME_CRITERIA_FALLBACK -> {
-                                val src = if (playRes.isOffline) "offline " else ""
-                                "Requested song \"${playRes.requestedQuery}\" open catalog me exact nahi mila, isliye usi same criteria (${playRes.criteriaSummary}) ka ${src}gaana chalaya hai: ${track.title} — ${track.artist}."
+                                com.example.music.MusicMatchType.CRITERIA_MATCH -> {
+                                    val src = if (playRes.isOffline) "offline " else ""
+                                    "TapMind music player me ${playRes.criteriaSummary} criteria ka ${src}gaana chal raha hai: ${track.title} — ${track.artist}$durLabel."
+                                }
+                                com.example.music.MusicMatchType.SAME_CRITERIA_FALLBACK -> {
+                                    val src = if (playRes.isOffline) "offline " else ""
+                                    "Exact song \"${playRes.requestedQuery}\" open catalog me uplabdh nahi tha, isliye TapMind me usi criteria (${playRes.criteriaSummary}) ka ${src}gaana chalaya hai: ${track.title} — ${track.artist}$durLabel."
+                                }
                             }
                         }
                     },
                     onFailure = { err ->
-                        err.message ?: "Koi playable track nahi mila."
+                        err.message ?: "TapMind catalog me playable track nahi mila."
+                    }
+                )
+            }
+            "play_track_at" -> {
+                val res = musicPlayer.playTrackByIdOrIndex(trackId = trackIdRaw, indexOneBased = indexOneBased)
+                res.fold(
+                    onSuccess = { track ->
+                        awaitBriefMusicPlaybackSettle()
+                        "TapMind music player me track chal raha hai: ${track.title} — ${track.artist}."
+                    },
+                    onFailure = { err ->
+                        err.message ?: "Diye gaye index ya track_id se track nahi mila."
                     }
                 )
             }
@@ -4988,11 +5467,12 @@ class TapMindAgentService : Service() {
                     criteriaHint = criteria
                 )
                 if (found.isEmpty()) {
-                    "\"${combinedSearch.ifBlank { query }}\" ke liye koi gaana nahi mila."
+                    "\"${combinedSearch.ifBlank { query }}\" ke liye TapMind catalog me koi gaana nahi mila."
                 } else {
-                    found.take(6).mapIndexed { i, t ->
+                    found.take(8).mapIndexed { i, t ->
                         val tag = if (t.isOfflineAvailable) "[Offline]" else "[Online]"
-                        "${i + 1}. ${t.title} — ${t.artist} $tag"
+                        val dur = if (t.durationSec > 0) " (${com.example.music.TapMindMusicPlayerManager.formatDurationMs(t.durationSec * 1000L)})" else ""
+                        "${i + 1}. ${t.title} — ${t.artist}$dur $tag"
                     }.joinToString("\n")
                 }
             }
@@ -5000,7 +5480,7 @@ class TapMindAgentService : Service() {
                 val res = musicPlayer.downloadByQuery(combinedSearch)
                 res.fold(
                     onSuccess = { track ->
-                        "Gaana offline save ho gaya: ${track.title} — ${track.artist}. Ab bina internet bhi chalega."
+                        "Gaana TapMind me offline save ho gaya: ${track.title} — ${track.artist}. Ab bina internet bhi chalega."
                     },
                     onFailure = { err ->
                         "Download nahi ho saka: ${err.message}"
@@ -5009,41 +5489,109 @@ class TapMindAgentService : Service() {
             }
             "pause_music", "pause" -> {
                 musicPlayer.pause()
-                "Music pause kar diya hai."
+                "TapMind music pause kar diya hai."
             }
             "resume_music", "resume" -> {
                 musicPlayer.resume()
-                val title = musicPlayer.uiState.value.currentTrack?.title ?: "Music"
-                "Music dubara chal raha hai: $title."
+                awaitBriefMusicPlaybackSettle()
+                val cur = musicPlayer.uiState.value.currentTrack
+                if (cur != null) {
+                    "TapMind me dubara chal raha hai: ${cur.title} — ${cur.artist}."
+                } else {
+                    "Play karne ke liye abhi koi gaana queued nahi hai."
+                }
             }
             "stop_music", "stop" -> {
                 musicPlayer.stop()
-                "Music band kar diya hai."
+                "TapMind music band kar diya hai."
             }
             "next_track", "next" -> {
                 val moved = musicPlayer.nextTrack(fromAutoAdvance = false)
-                val title = musicPlayer.uiState.value.currentTrack?.title
-                if (moved && !title.isNullOrBlank()) {
-                    "Agla gaana chal raha hai: $title."
+                awaitBriefMusicPlaybackSettle()
+                val cur = musicPlayer.uiState.value.currentTrack
+                if (moved && cur != null) {
+                    "Agla gaana chal raha hai: ${cur.title} — ${cur.artist}."
                 } else {
                     "Queue me agla track uplabdh nahi hai."
                 }
             }
             "previous_track", "previous", "prev" -> {
                 val moved = musicPlayer.previousTrack()
-                val title = musicPlayer.uiState.value.currentTrack?.title
-                if (moved && !title.isNullOrBlank()) {
-                    "Pichhla gaana chal raha hai: $title."
+                awaitBriefMusicPlaybackSettle()
+                val cur = musicPlayer.uiState.value.currentTrack
+                if (moved && cur != null) {
+                    "Pichhla gaana chal raha hai: ${cur.title} — ${cur.artist}."
                 } else {
                     "Queue me pichhla track uplabdh nahi hai."
+                }
+            }
+            "seek_music" -> {
+                val sec = positionSec ?: 0
+                if (musicPlayer.seekToSeconds(sec)) {
+                    val stNow = musicPlayer.uiState.value
+                    "Gaana ${com.example.music.TapMindMusicPlayerManager.formatDurationMs(stNow.positionMs)} / ${com.example.music.TapMindMusicPlayerManager.formatDurationMs(stNow.durationMs)} par seek kar diya hai."
+                } else {
+                    "Seek karne ke liye abhi koi track active nahi hai."
+                }
+            }
+            "seek_forward" -> {
+                val step = (deltaSec ?: positionSec ?: 15).coerceAtLeast(1)
+                if (musicPlayer.seekBySeconds(step)) {
+                    val stNow = musicPlayer.uiState.value
+                    "${step}s aage badhaya — ab ${com.example.music.TapMindMusicPlayerManager.formatDurationMs(stNow.positionMs)} / ${com.example.music.TapMindMusicPlayerManager.formatDurationMs(stNow.durationMs)} par hai."
+                } else {
+                    "Abhi koi active track nahi hai."
+                }
+            }
+            "seek_backward" -> {
+                val step = (deltaSec ?: positionSec ?: 15).coerceAtLeast(1)
+                if (musicPlayer.seekBySeconds(-step)) {
+                    val stNow = musicPlayer.uiState.value
+                    "${step}s pichhe kiya — ab ${com.example.music.TapMindMusicPlayerManager.formatDurationMs(stNow.positionMs)} / ${com.example.music.TapMindMusicPlayerManager.formatDurationMs(stNow.durationMs)} par hai."
+                } else {
+                    "Abhi koi active track nahi hai."
+                }
+            }
+            "set_shuffle" -> {
+                val target = enabledParam ?: !musicPlayer.uiState.value.shuffleEnabled
+                musicPlayer.setShuffleEnabled(target)
+                "Shuffle ${if (target) "ON" else "OFF"} kar diya hai."
+            }
+            "toggle_shuffle" -> {
+                val now = musicPlayer.toggleShuffle()
+                "Shuffle ${if (now) "ON" else "OFF"} kar diya hai."
+            }
+            "set_repeat" -> {
+                val parsed = when (repeatModeRaw.uppercase()) {
+                    "ONE", "SINGLE", "TRACK" -> com.example.music.MusicRepeatMode.ONE
+                    "ALL", "QUEUE", "ON" -> com.example.music.MusicRepeatMode.ALL
+                    else -> com.example.music.MusicRepeatMode.OFF
+                }
+                musicPlayer.setRepeatMode(parsed)
+                "Repeat mode ${parsed.name} set kar diya hai."
+            }
+            "cycle_repeat" -> {
+                val nextMode = musicPlayer.cycleRepeatMode()
+                "Repeat mode ab ${nextMode.name} hai."
+            }
+            "list_queue" -> {
+                val stNow = musicPlayer.uiState.value
+                if (stNow.queue.isEmpty()) {
+                    "Abhi TapMind music queue khali hai."
+                } else {
+                    stNow.queue.take(12).mapIndexed { i, t ->
+                        val curTag = if (i == stNow.queueIndex) " [NOW]" else ""
+                        val offTag = if (t.isOfflineAvailable) " [Offline]" else ""
+                        "${i + 1}. ${t.title} — ${t.artist}$curTag$offTag"
+                    }.joinToString("\n")
                 }
             }
             "list_offline_music", "list_offline" -> {
                 val list = musicPlayer.uiState.value.offlineTracks
                 if (list.isEmpty()) {
-                    "Abhi koi offline downloaded gaana nahi hai."
+                    "Abhi TapMind me koi offline downloaded gaana nahi hai."
                 } else {
-                    list.take(10).mapIndexed { i, t ->
+                    list.take(12).mapIndexed { i, t ->
                         "${i + 1}. ${t.title} — ${t.artist}"
                     }.joinToString("\n")
                 }
@@ -5061,14 +5609,7 @@ class TapMindAgentService : Service() {
                 }
             }
             "music_status", "status" -> {
-                val st = musicPlayer.uiState.value
-                val cur = st.currentTrack
-                if (cur == null) {
-                    "Abhi koi gaana play nahi ho raha hai. Offline tracks: ${st.offlineTracks.size}."
-                } else {
-                    val stateLabel = if (st.isPlaying) "Chal raha hai" else "Paused hai"
-                    "${cur.title} (${cur.artist}) abhi $stateLabel. Offline tracks: ${st.offlineTracks.size}."
-                }
+                musicPlayer.buildCompactPromptSnapshot()
             }
             else -> "Unknown music action: $action"
         }
@@ -5427,6 +5968,7 @@ class TapMindAgentService : Service() {
         var liveVideoStreamJob: Job? = null,
         var rejectedLazyPauseCountOnScreen: Int = 0,
         var forceVisualAuditNextTurn: Boolean = false,
+        var isEndOfTaskVerificationPending: Boolean = false,
         var lastTurnHadVisualInspection: Boolean = false,
         var finalVerificationAuditCount: Int = 0,
         var checklistExhaustedAuditDoneAtCount: Int = -1,
@@ -6264,6 +6806,7 @@ class TapMindAgentService : Service() {
         val isOwnOrLauncher = snapshot.isOwnTapMindAppScreen ||
             snapshot.packageName.contains("launcher", ignoreCase = true)
         if (decision.action == AgentActionType.DONE &&
+            !virtualBrowser.isSessionActive() &&
             (session.stepNum <= 1 || (isOwnOrLauncher && !goalAsksHomeOrClose))
         ) {
             session.lastStepVerificationSummary =
@@ -6545,17 +7088,21 @@ class TapMindAgentService : Service() {
         }
 
         val forceVisualNow = session.forceVisualAuditNextTurn
+        val endOfTaskVerifyNow = session.isEndOfTaskVerificationPending
         session.forceVisualAuditNextTurn = false
+        session.isEndOfTaskVerificationPending = false
         val isVisionPowerOn = AgentRuntimeState.state.value.isVisionPowerEnabled
         val isDemoMaxStreaming = isVisionPowerOn && AgentRuntimeState.state.value.isDemoMaxStreamingEnabled
-        // Vision is strictly gated behind Vision Power setting (default OFF) for max speed!
-        // Even when ON, attach screenshots only when genuinely needed (audit, 0 elements, stuck screen, or Demo Max).
-        val attachVisionScreenshot = isVisionPowerOn && (
+        // Vision Policy (zero hardcode):
+        // - Vision Power OFF (default): zero automatic screenshots mid-task for speed; attach screenshot STRICTLY
+        //   at the end of the task (`endOfTaskVerifyNow`) to verify completion without guessing.
+        // - Vision Power ON: attach verification/audit screenshots whenever needed or Demo Max is active.
+        val attachVisionScreenshot = endOfTaskVerifyNow || (isVisionPowerOn && (
             forceVisualNow ||
                 snapshot.elements.isEmpty() ||
                 session.identicalScreenCount >= 2 ||
                 (isDemoMaxStreaming && !snapshot.isOwnTapMindAppScreen)
-            )
+            ))
         val fullPageSliceScreenshots: List<Pair<String, Bitmap>> = if (attachVisionScreenshot) {
             val rawBmp = liveA11y.captureScreenBitmap(
                 maxDimPx = 720,
@@ -6563,7 +7110,8 @@ class TapMindAgentService : Service() {
                 waitForCooldownIfNeeded = true
             )
             val sliceBanner = when {
-                forceVisualNow -> "STATUS & VERIFICATION AUDIT"
+                endOfTaskVerifyNow -> "END-OF-TASK VERIFICATION AUDIT"
+                forceVisualNow -> "TASK VERIFICATION AUDIT"
                 isDemoMaxStreaming -> "DEMO MAX LIVE • STEP ${session.stepNum}"
                 else -> "LIVE VIEWPORT"
             }
@@ -7108,6 +7656,7 @@ class TapMindAgentService : Service() {
                 session.activeUserCommand.contains("close", ignoreCase = true)
             if (session.stepNum <= 1 &&
                 freshCheckSnap.isOwnTapMindAppScreen &&
+                !virtualBrowser.isSessionActive() &&
                 !goalAsksHome &&
                 !com.example.ai.LivePipeProtocol.isLikelyPureConversationalGoal(session.activeUserCommand) &&
                 session.finalVerificationAuditCount == 0
@@ -7116,13 +7665,13 @@ class TapMindAgentService : Service() {
                 session.lastStepConfirmedSuccess = false
                 session.forceVisualAuditNextTurn = true
                 session.lastStepVerificationSummary =
-                    "You are still on TapMind's own screen on Step 1 before performing any action for '${session.activeUserCommand}'. Execute the requested task first, then call `finish_task` once complete."
+                    "You are still on TapMind's own screen on Step 1 before performing any action for '${session.activeUserCommand}'. Execute the requested task first, then verify completion visually before calling `finish_task`."
                 session.stepNum++
                 return false
             }
 
             // 2) Strict Anti-Premature-Completion Gate:
-            // Reject `finish_task` if planned milestones are still incomplete OR last action failed OR screen lacks real proof!
+            // Reject `finish_task` if planned milestones are still incomplete OR last action failed OR visual verification wasn't done!
             val uncompletedMilestones = session.milestones.indices.filter { it !in session.completedMilestones }
             val onlyLastTargetRemainingAndVerifiedNow = uncompletedMilestones.size == 1 &&
                 decision.completedMilestoneIndex == uncompletedMilestones.first() &&
@@ -7139,7 +7688,7 @@ class TapMindAgentService : Service() {
                 }
                 session.lastStepVerificationSummary =
                     "🚫 PREMATURE COMPLETION REJECTED (#${session.finalVerificationAuditCount}): Planned milestones [$pendingPreview] are STILL NOT verified complete! " +
-                    "NEVER move to the next task or call `finish_task` until ALL current steps are verified complete. Inspect LIVE_SCREEN_UI + Screenshot against ORIGINAL_USER_GOAL and finish remaining steps now."
+                    "NEVER move to the next task or call `finish_task` until ALL current steps are verified complete. Inspect LIVE_SCREEN_UI against ORIGINAL_USER_GOAL and finish remaining steps now."
                 chatRepository.addStepMessage(
                     stepNumber = stepNum,
                     thought = "🛡️ Verification Gate: अभी $pendingPreview स्टेप बाकी हैं — जब तक वर्तमान टास्क 100% वेरीफाई न हो, अगले टास्क पर नहीं बढ़ेंगे।",
@@ -7156,11 +7705,12 @@ class TapMindAgentService : Service() {
                 session.finalVerificationAuditCount++
                 session.lastStepConfirmedSuccess = false
                 session.forceVisualAuditNextTurn = true
+                session.isEndOfTaskVerificationPending = true
                 session.lastStepVerificationSummary =
-                    "🚫 COMPLETION BLOCKED: Previous step was NOT confirmed successful on screen (`lastStepConfirmedSuccess=${session.lastStepConfirmedSuccess}`, `lastStepVerified=${decision.lastStepVerified}`). Verify the live screenshot/UI and fix or complete any missing action before calling `finish_task`!"
+                    "🚫 COMPLETION BLOCKED: Previous step was NOT confirmed successful (`lastStepConfirmedSuccess=${session.lastStepConfirmedSuccess}`, `lastStepVerified=${decision.lastStepVerified}`). Verify visually and complete any missing action before calling `finish_task`!"
                 chatRepository.addStepMessage(
                     stepNumber = stepNum,
-                    thought = "🛡️ Verification Audit: पिछला स्टेप कन्फर्म नहीं हुआ — AI लाइव स्क्रीन चेक करके टास्क पूरा कर रहा है।",
+                    thought = "🛡️ Verification Audit: पिछला स्टेप कन्फर्म नहीं हुआ — AI लाइव स्क्रीन वेरीफाई करके टास्क पूरा कर रहा है।",
                     actionBadge = "AUDIT SCREEN 🛡️"
                 )
                 session.actionHistory.add("Step $stepNum [UNVERIFIED_FINISH_BLOCKED]: Last step unconfirmed")
@@ -7168,27 +7718,37 @@ class TapMindAgentService : Service() {
                 return false
             }
 
+            val needsFinalVisualVerification = (!freshCheckSnap.isOwnTapMindAppScreen || virtualBrowser.isSessionActive()) &&
+                !session.lastTurnHadVisualInspection
             val hasStrictTextProof = verifyEvidenceAgainstLiveScreenStrict(
                 evidenceText = decision.verificationEvidence,
                 snapshot = freshCheckSnap,
                 alreadySearchedQuery = session.plannedSearchKeywords
             )
             val missingProofNeedsAudit = decision.verificationEvidence.isBlank() ||
-                (!hasStrictTextProof && (!session.lastTurnHadVisualInspection || session.finalVerificationAuditCount == 0))
+                needsFinalVisualVerification ||
+                (!hasStrictTextProof && session.finalVerificationAuditCount == 0)
             if (missingProofNeedsAudit && session.finalVerificationAuditCount < 3) {
                 session.finalVerificationAuditCount++
                 session.forceVisualAuditNextTurn = true
-                session.lastStepVerificationSummary =
-                    "🔍 STRICT SCREEN PROOF REQUIRED (#${session.finalVerificationAuditCount}): Your `verificationEvidence` ('${decision.verificationEvidence.take(120)}') was NOT verified in LIVE_SCREEN_UI non-input elements! " +
-                    "Look closely at the attached annotated screenshot & LIVE_SCREEN_UI vs ORIGINAL_USER_GOAL (and call `inspect_screen_vision` if needed). " +
-                    "If the actual target result is NOT visibly completed yet (e.g. search results/item not clicked, video not playing, message not sent, setting not toggled), DO NOT call `finish_task` — continue executing immediately! " +
-                    "Call `finish_task` again ONLY once 100% completion is genuinely visible on screen with specific `verificationEvidence`."
+                session.isEndOfTaskVerificationPending = true
+                session.lastStepVerificationSummary = if (needsFinalVisualVerification) {
+                    "🔍 FINAL TASK VERIFICATION REQUIRED (#${session.finalVerificationAuditCount}): NEVER guess completion! " +
+                        (if (virtualBrowser.isSessionActive()) {
+                            "Inspect the Virtual Browser page visually (`virtual_browser_screenshot`) against ORIGINAL_USER_GOAL and verify 100% completion before calling `finish_task`."
+                        } else {
+                            "Inspect the live verification screenshot (or call `inspect_screen_vision`) against ORIGINAL_USER_GOAL. Verify — never guess — whether the requested task is genuinely 100% complete on screen. If incomplete, execute the missing steps; if 100% verified complete on screen, call `finish_task` with exact `verificationEvidence`."
+                        })
+                } else {
+                    "🔍 STRICT SCREEN PROOF REQUIRED (#${session.finalVerificationAuditCount}): Your `verificationEvidence` ('${decision.verificationEvidence.take(120)}') was NOT verified in LIVE_SCREEN_UI! " +
+                        "Inspect the attached verification screenshot (or call `inspect_screen_vision`) vs ORIGINAL_USER_GOAL and never guess completion. Call `finish_task` again ONLY once 100% completion is genuinely verified."
+                }
                 chatRepository.addStepMessage(
                     stepNumber = stepNum,
-                    thought = "🔍 Completion Audit: स्क्रीन पर टास्क पूरा होने का पक्का सबूत चेक किया जा रहा है...",
-                    actionBadge = "VERIFY PROOF 🔍"
+                    thought = "🔍 Final Verification: स्क्रीन विज़न से टास्क पूरा हुआ या नहीं पक्का चेक किया जा रहा है (बिना अंदाज़े के)...",
+                    actionBadge = "VERIFY VISION 🔍"
                 )
-                session.actionHistory.add("Step $stepNum [PROOF_AUDIT]: Verifying screen evidence before finish")
+                session.actionHistory.add("Step $stepNum [PROOF_AUDIT]: Visual verification required before finish")
                 session.stepNum++
                 return false
             }
@@ -7213,17 +7773,18 @@ class TapMindAgentService : Service() {
                 session.sameTargetClickRepeatCount >= 2 ||
                 session.identicalScreenCount >= 2 ||
                 session.failedApproachesInSession.isNotEmpty() ||
-                session.rejectedLazyPauseCountOnScreen >= 1
+                session.rejectedLazyPauseCountOnScreen >= 2 ||
+                (session.stepNum >= 6 && session.lastStepConfirmedSuccess.not())
 
             if (!isGenuineSecurityGate && !hasTriedAndHitCriticalBlocker && session.rejectedLazyPauseCountOnScreen < 2) {
                 session.rejectedLazyPauseCountOnScreen++
                 session.forceVisualAuditNextTurn = true
                 session.lastStepVerificationSummary =
-                    "🛡️ SOLVE IT YOURSELF FIRST (NOT CRITICAL YET): Do NOT ask the user unless genuinely impossible after trying! " +
-                    "Inspect the screenshot + LIVE_SCREEN_UI (`inspect_screen_vision`), try `TAP_XY(x,y)`, `SCROLL(text=...)`, `BACK`, Search, or an intelligent alternate option/source first!"
+                    "🛡️ SOLVE IT YOURSELF FIRST (NOT CRITICAL YET): Do NOT ask the user unless genuinely impossible or stuck after trying seriously! " +
+                    "Try alternate `#id`, `TAP_XY(x,y)`, `SCROLL(text=...)`, `BACK`, Search, or an alternate source first!"
                 chatRepository.addStepMessage(
                     stepNumber = stepNum,
-                    thought = "🛡️ खुद कोशिश जारी: अभी AI खुद स्क्रीन चेक करके व अल्टरनेट ऑप्शन से काम पूरा करने की कोशिश कर रहा है।",
+                    thought = "🛡️ खुद कोशिश जारी: अभी AI खुद काम पूरा करने की कोशिश कर रहा है (बहुत ज़रूरी होने पर ही आपसे मदद माँगेगा)।",
                     actionBadge = "SELF SOLVE 🛡️"
                 )
                 session.actionHistory.add("Step $stepNum [SELF_SOLVE_ENFORCED]: Forced AI retry before human assist")
@@ -7424,7 +7985,7 @@ class TapMindAgentService : Service() {
         var detectReason = ""
         val waitStartedAtMs = System.currentTimeMillis()
         var lastWakeRefreshAtMs = waitStartedAtMs
-        var tick = 0
+        var wakeSignal = liveA11y.resetHumanAssistWakeSignal()
         liveA11y.isHumanAssistWaitActive = true
         try {
             while (serviceScope.isActive) {
@@ -7438,40 +7999,48 @@ class TapMindAgentService : Service() {
                     break
                 }
                 val currentSeq = liveA11y.captureUserAssistInteractionSeq()
-                if (currentSeq != initialInteractSeq) {
-                    val summary = liveA11y.lastUserAssistEventSummary.ifBlank { "Screen touch/click" }
-                    delay(480L)
+                if (currentSeq != initialInteractSeq && liveA11y.lastUserAssistEventKind != "TouchStart") {
+                    detectReason = liveA11y.lastUserAssistEventSummary.ifBlank { "User completed action" }
+                    break
+                }
+                // Zero-delay wake on real accessibility interaction (no 160ms/480ms blind sleep!)
+                val instantEvent = withTimeoutOrNull(180L) { wakeSignal.await() }
+                if (instantEvent != null) {
+                    if (liveA11y.lastUserAssistEventKind == "Typed") {
+                        // Brief typing debounce so AI doesn't cut off user mid-password/input
+                        delay(650L)
+                    } else {
+                        delay(60L)
+                    }
                     val settleCheck = liveA11y.captureScreenSnapshot()
                     if (!settleCheck.isOwnTapMindAppScreen && liveA11y.isScreenStillLoading(settleCheck)) {
                         liveA11y.awaitChromeOrAppLoadSettled(
-                            maxWaitMs = 1800L,
+                            maxWaitMs = 1500L,
                             shouldAbort = { AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING }
                         )
                     }
-                    detectReason = summary
+                    detectReason = instantEvent
                     break
                 }
-                tick++
-                if (tick % 2 == 0) {
-                    val freshSnap = liveA11y.captureScreenSnapshot()
-                    val freshSig = computeUiSignature(freshSnap)
-                    if (freshSnap.packageName != initialPkg || freshSig != initialSig) {
-                        if (!freshSnap.isOwnTapMindAppScreen && liveA11y.isScreenStillLoading(freshSnap)) {
-                            liveA11y.awaitChromeOrAppLoadSettled(
-                                maxWaitMs = 1800L,
-                                shouldAbort = { AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING }
-                            )
-                        }
-                        detectReason = "Screen updated (${freshSnap.packageName.substringAfterLast('.')})"
-                        break
+                // Check direct UI signature transition (e.g. biometric/system unlock/toggle without click event)
+                val freshSnap = liveA11y.captureScreenSnapshot()
+                val freshSig = computeUiSignature(freshSnap)
+                if (freshSnap.packageName != initialPkg || freshSig != initialSig) {
+                    if (!freshSnap.isOwnTapMindAppScreen && liveA11y.isScreenStillLoading(freshSnap)) {
+                        liveA11y.awaitChromeOrAppLoadSettled(
+                            maxWaitMs = 1500L,
+                            shouldAbort = { AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING }
+                        )
                     }
+                    detectReason = "Screen updated (${freshSnap.packageName.substringAfterLast('.')})"
+                    break
                 }
+                wakeSignal = liveA11y.resetHumanAssistWakeSignal()
                 val now = System.currentTimeMillis()
                 if (now - lastWakeRefreshAtMs >= 45_000L) {
                     lastWakeRefreshAtMs = now
                     acquireLongTaskWakeLock(forceRefresh = true)
                 }
-                delay(160L)
             }
         } finally {
             liveA11y.isHumanAssistWaitActive = false
@@ -7486,14 +8055,15 @@ class TapMindAgentService : Service() {
             session.consecutiveScrollCount = 0
             session.blockedScrollLoopOnScreenCount = 0
             session.rejectedLazyPauseCountOnScreen = 0
-            session.lastStepConfirmedSuccess = true
+            // Anti-hallucination: never blindly assume the step succeeded; inspect the live screen right now!
+            session.lastStepConfirmedSuccess = false
             session.forceVisualAuditNextTurn = true
             session.lastStepVerificationSummary =
-                "USER COMPLETED CRITICAL ASSIST IN WAIT MODE ($detectReason) ✓. Wait Mode ended immediately — inspect the updated LIVE_SCREEN_UI + Screenshot and continue the task right now!"
-            session.actionHistory.add("Step $stepNum [WAIT_MODE_RESUMED]: $detectReason")
+                "USER INTERACTION DETECTED IMMEDIATELY ($detectReason). Wait Mode ended with zero delay — NEVER assume or hallucinate completion! Inspect the fresh LIVE_SCREEN_UI now, verify what actually changed on screen, and immediately continue executing the original task normally."
+            session.actionHistory.add("Step $stepNum [WAIT_MODE_INSTANT_RESUME]: $detectReason")
             chatRepository.addStepMessage(
                 stepNumber = stepNum,
-                thought = "⚡ यूज़र एक्शन डिटेक्ट हुआ ($detectReason) — Wait Mode समाप्त, TapMind तुरंत आगे बढ़ रहा है!",
+                thought = "⚡ यूज़र एक्शन तुरंत डिटेक्ट हुआ ($detectReason) — बिना किसी देरी के आगे का काम चालू!",
                 actionBadge = "AUTO RESUMED ⚡"
             )
         }

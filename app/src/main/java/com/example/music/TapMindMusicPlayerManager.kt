@@ -24,6 +24,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
@@ -618,11 +620,57 @@ class TapMindMusicPlayerManager private constructor(context: Context) {
 
     fun seekTo(positionMs: Long) {
         synchronized(playerLock) {
+            val stNow = _uiState.value
+            val maxDur = stNow.durationMs.takeIf { it > 0L }
+            val bounded = if (maxDur != null) positionMs.coerceIn(0L, maxDur) else positionMs.coerceAtLeast(0L)
             val mp = mediaPlayer ?: return
-            val clamped = positionMs.coerceAtLeast(0L).toInt()
+            val clamped = bounded.toInt()
             runCatching { mp.seekTo(clamped) }
             _uiState.update { it.copy(positionMs = clamped.toLong()) }
         }
+    }
+
+    fun seekToSeconds(targetSec: Int): Boolean {
+        val st = _uiState.value
+        if (st.currentTrack == null) return false
+        seekTo(targetSec.coerceAtLeast(0) * 1000L)
+        return true
+    }
+
+    fun seekBySeconds(deltaSec: Int): Boolean {
+        val st = _uiState.value
+        if (st.currentTrack == null) return false
+        seekTo(st.positionMs + deltaSec * 1000L)
+        return true
+    }
+
+    suspend fun playTrackByIdOrIndex(trackId: String = "", indexOneBased: Int? = null): Result<TapMindMusicTrack> {
+        val st = _uiState.value
+        if (trackId.isNotBlank()) {
+            val matched = (st.queue + st.searchResults + st.offlineTracks)
+                .firstOrNull { it.trackId.equals(trackId.trim(), ignoreCase = true) }
+            if (matched != null) {
+                val targetQueue = when {
+                    st.queue.any { it.trackId == matched.trackId } -> st.queue
+                    st.searchResults.any { it.trackId == matched.trackId } -> st.searchResults
+                    else -> st.offlineTracks
+                }
+                streamErrorRetriesRemaining = 2
+                playTrack(matched, targetQueue)
+                return Result.success(matched)
+            }
+        }
+        if (indexOneBased != null && indexOneBased >= 1) {
+            val listToUse = st.searchResults.ifEmpty { st.queue.ifEmpty { st.offlineTracks } }
+            val zeroIdx = indexOneBased - 1
+            if (zeroIdx in listToUse.indices) {
+                val chosen = listToUse[zeroIdx]
+                streamErrorRetriesRemaining = 2
+                playTrack(chosen, listToUse)
+                return Result.success(chosen)
+            }
+        }
+        return Result.failure(IllegalStateException("Diye gaye index/trackId se koi track nahi mila."))
     }
 
     suspend fun nextTrack(fromAutoAdvance: Boolean = false): Boolean {
@@ -655,18 +703,147 @@ class TapMindMusicPlayerManager private constructor(context: Context) {
         return true
     }
 
-    fun toggleShuffle() {
-        _uiState.update { it.copy(shuffleEnabled = !it.shuffleEnabled) }
+    fun toggleShuffle(): Boolean {
+        var nowEnabled = false
+        _uiState.update {
+            nowEnabled = !it.shuffleEnabled
+            it.copy(shuffleEnabled = nowEnabled)
+        }
+        return nowEnabled
     }
 
-    fun cycleRepeatMode() {
+    fun setShuffleEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(shuffleEnabled = enabled) }
+    }
+
+    fun cycleRepeatMode(): MusicRepeatMode {
+        var nextMode = MusicRepeatMode.OFF
         _uiState.update {
-            val next = when (it.repeatMode) {
+            nextMode = when (it.repeatMode) {
                 MusicRepeatMode.OFF -> MusicRepeatMode.ALL
                 MusicRepeatMode.ALL -> MusicRepeatMode.ONE
                 MusicRepeatMode.ONE -> MusicRepeatMode.OFF
             }
-            it.copy(repeatMode = next)
+            it.copy(repeatMode = nextMode)
+        }
+        return nextMode
+    }
+
+    fun setRepeatMode(mode: MusicRepeatMode) {
+        _uiState.update { it.copy(repeatMode = mode) }
+    }
+
+    fun buildDetailedMusicStatusJson(): JSONObject {
+        val st = _uiState.value
+        val cur = st.currentTrack
+        val playbackState = when {
+            cur == null && !st.isBuffering -> "IDLE"
+            st.isBuffering -> "BUFFERING"
+            st.isPlaying -> "PLAYING"
+            else -> "PAUSED"
+        }
+        val posMs = st.positionMs.coerceAtLeast(0L)
+        val durMs = st.durationMs.coerceAtLeast(0L)
+        val remainingMs = if (durMs > posMs) durMs - posMs else 0L
+        val progressPct = if (durMs > 0L) ((posMs * 100L) / durMs).toInt().coerceIn(0, 100) else 0
+
+        val queueArr = JSONArray()
+        st.queue.take(15).forEachIndexed { idx, t ->
+            queueArr.put(
+                JSONObject()
+                    .put("index", idx + 1)
+                    .put("track_id", t.trackId)
+                    .put("title", t.title)
+                    .put("artist", t.artist)
+                    .put("duration_sec", t.durationSec)
+                    .put("is_offline", t.isOfflineAvailable)
+                    .put("is_current", idx == st.queueIndex || t.trackId == cur?.trackId)
+            )
+        }
+
+        val searchArr = JSONArray()
+        st.searchResults.take(10).forEachIndexed { idx, t ->
+            searchArr.put(
+                JSONObject()
+                    .put("index", idx + 1)
+                    .put("track_id", t.trackId)
+                    .put("title", t.title)
+                    .put("artist", t.artist)
+                    .put("duration_sec", t.durationSec)
+                    .put("is_offline", t.isOfflineAvailable)
+                    .put("source", t.sourceProvider)
+            )
+        }
+
+        val offlineArr = JSONArray()
+        st.offlineTracks.take(15).forEachIndexed { idx, t ->
+            offlineArr.put(
+                JSONObject()
+                    .put("index", idx + 1)
+                    .put("track_id", t.trackId)
+                    .put("title", t.title)
+                    .put("artist", t.artist)
+                    .put("duration_sec", t.durationSec)
+            )
+        }
+
+        return JSONObject().apply {
+            put("playback_state", playbackState)
+            put("is_playing", st.isPlaying)
+            put("is_buffering", st.isBuffering)
+            put("auto_paused_for_voice", st.autoPausedForVoice)
+            if (cur != null) {
+                put(
+                    "current_track",
+                    JSONObject()
+                        .put("track_id", cur.trackId)
+                        .put("title", cur.title)
+                        .put("artist", cur.artist)
+                        .put("source_provider", cur.sourceProvider)
+                        .put("is_offline", cur.isOfflineAvailable)
+                )
+            } else {
+                put("current_track", JSONObject.NULL)
+            }
+            put("position_ms", posMs)
+            put("position_sec", posMs / 1000L)
+            put("position_formatted", formatDurationMs(posMs))
+            put("duration_ms", durMs)
+            put("duration_sec", durMs / 1000L)
+            put("duration_formatted", formatDurationMs(durMs))
+            put("remaining_sec", remainingMs / 1000L)
+            put("remaining_formatted", formatDurationMs(remainingMs))
+            put("progress_percent", progressPct)
+            put("shuffle_enabled", st.shuffleEnabled)
+            put("repeat_mode", st.repeatMode.name)
+            put("queue_index", if (st.queueIndex >= 0) st.queueIndex + 1 else 0)
+            put("queue_count", st.queue.size)
+            put("queue_tracks", queueArr)
+            put("last_search_query", st.searchQuery)
+            put("search_results_count", st.searchResults.size)
+            put("search_results", searchArr)
+            put("offline_tracks_count", st.offlineTracks.size)
+            put("offline_tracks", offlineArr)
+            put("active_downloads_count", st.downloadProgressMap.size)
+            put("status_notice", st.statusNotice)
+            put("error_message", st.errorMessage)
+        }
+    }
+
+    fun buildCompactPromptSnapshot(): String {
+        val st = _uiState.value
+        val cur = st.currentTrack
+        val stateLabel = when {
+            cur == null && !st.isBuffering -> "IDLE"
+            st.isBuffering -> "BUFFERING"
+            st.isPlaying -> "PLAYING"
+            else -> "PAUSED"
+        }
+        return if (cur == null) {
+            "State: $stateLabel | Track: none | Queue: ${st.queue.size} | Offline saved: ${st.offlineTracks.size} | Shuffle: ${if (st.shuffleEnabled) "ON" else "OFF"} | Repeat: ${st.repeatMode.name}"
+        } else {
+            val pct = if (st.durationMs > 0L) ((st.positionMs * 100L) / st.durationMs).toInt().coerceIn(0, 100) else 0
+            "State: $stateLabel | Track: \"${cur.title}\" by ${cur.artist} (${if (cur.isOfflineAvailable) "Offline" else "Online"}) | Time: ${formatDurationMs(st.positionMs)} / ${formatDurationMs(st.durationMs)} ($pct%) | Queue: ${st.queueIndex + 1}/${st.queue.size} | Shuffle: ${if (st.shuffleEnabled) "ON" else "OFF"} | Repeat: ${st.repeatMode.name} | Offline saved: ${st.offlineTracks.size}"
         }
     }
 

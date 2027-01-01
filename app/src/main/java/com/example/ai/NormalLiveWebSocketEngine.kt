@@ -6,6 +6,9 @@ import com.example.agent.TranslatorDirection
 import com.example.data.ChatRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -13,6 +16,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class NormalLiveConnectInfo(
     val connected: Boolean,
@@ -21,6 +25,20 @@ data class NormalLiveConnectInfo(
     val googleSearchEnabled: Boolean,
     val fallbackNote: String = ""
 )
+
+enum class NormalTurnStage {
+    PREPARING,
+    CONNECTING_SERVER,
+    CONNECTED_SERVER,
+    REQUEST_SENT_WAITING,
+    GENERATING_WAIT,
+    RECEIVING_REPLY,
+    TOOL_RUNNING,
+    RETRYING,
+    SWITCHING_KEY,
+    REPLY_READY,
+    ERROR
+}
 
 /**
  * Dedicated Non-Streaming Groq REST Engine for **Normal AI Mode**.
@@ -68,6 +86,113 @@ class NormalLiveWebSocketEngine(
     @Volatile
     var onSaveMemoryCall: (suspend (key: String, value: String) -> Unit)? = null
 
+    @Volatile
+    var onGetMusicStatusSnapshot: (() -> String)? = null
+
+    @Volatile
+    var onLifecycleStatus: ((stage: NormalTurnStage, displayLine: String, spokenHindi: String) -> Unit)? = null
+
+    private fun emitLifecycle(
+        stage: NormalTurnStage,
+        displayLine: String,
+        spokenHindi: String
+    ) {
+        runCatching { onLifecycleStatus?.invoke(stage, displayLine, spokenHindi) }
+    }
+
+    private suspend fun <T> withNetworkAndWaitNarration(
+        providerLabel: String,
+        isFollowUpRound: Boolean,
+        block: (onNetworkEvent: (String) -> Unit) -> T
+    ): T = coroutineScope {
+        val receivedHeaders = AtomicBoolean(false)
+        val emittedConnecting = AtomicBoolean(false)
+        val emittedConnected = AtomicBoolean(false)
+        val emittedSent = AtomicBoolean(false)
+
+        val heartbeatJob = launch {
+            delay(6_500L)
+            if (!receivedHeaders.get()) {
+                emitLifecycle(
+                    stage = NormalTurnStage.GENERATING_WAIT,
+                    displayLine = "⏳ $providerLabel जवाब जनरेट कर रहा है...",
+                    spokenHindi = "एआई अभी जवाब बना रहा है, थोड़ा इंतज़ार कीजिए।"
+                )
+            }
+            delay(10_000L)
+            if (!receivedHeaders.get()) {
+                emitLifecycle(
+                    stage = NormalTurnStage.GENERATING_WAIT,
+                    displayLine = "⏳ $providerLabel अभी प्रोसेस कर रहा है...",
+                    spokenHindi = "सर्वर अभी भी प्रोसेस कर रहा है, बस कुछ देर और।"
+                )
+            }
+            delay(12_000L)
+            if (!receivedHeaders.get()) {
+                emitLifecycle(
+                    stage = NormalTurnStage.GENERATING_WAIT,
+                    displayLine = "⏳ सर्वर से जवाब का इंतज़ार जारी है...",
+                    spokenHindi = "जवाब आने में समय लग रहा है, मैं इंतज़ार कर रहा हूँ।"
+                )
+            }
+        }
+
+        val networkCallback: (String) -> Unit = { event ->
+            when (event) {
+                "CONNECTING_SERVER" -> {
+                    if (emittedConnecting.compareAndSet(false, true)) {
+                        emitLifecycle(
+                            stage = NormalTurnStage.CONNECTING_SERVER,
+                            displayLine = "🔌 $providerLabel सर्वर से कनेक्ट हो रहा है...",
+                            spokenHindi = "एआई सर्वर से कनेक्ट हो रहा है।"
+                        )
+                    }
+                }
+                "CONNECTED" -> {
+                    if (emittedConnected.compareAndSet(false, true)) {
+                        emitLifecycle(
+                            stage = NormalTurnStage.CONNECTED_SERVER,
+                            displayLine = "✅ $providerLabel सर्वर से कनेक्ट हो गया",
+                            spokenHindi = "सर्वर से कनेक्ट हो गया।"
+                        )
+                    }
+                }
+                "REQUEST_SENT" -> {
+                    if (emittedSent.compareAndSet(false, true)) {
+                        emitLifecycle(
+                            stage = NormalTurnStage.REQUEST_SENT_WAITING,
+                            displayLine = if (isFollowUpRound) {
+                                "📨 टूल रिजल्ट $providerLabel को मिल गया, फाइनल जवाब बन रहा है..."
+                            } else {
+                                "📨 रिक्वेस्ट $providerLabel तक पहुँच गई, जवाब बन रहा है..."
+                            },
+                            spokenHindi = if (isFollowUpRound) {
+                                "टूल का रिजल्ट एआई को भेज दिया है, अब फाइनल जवाब बन रहा है।"
+                            } else {
+                                "रिक्वेस्ट एआई तक पहुँच गई है, अब जवाब बन रहा है।"
+                            }
+                        )
+                    }
+                }
+                "RECEIVING" -> {
+                    if (receivedHeaders.compareAndSet(false, true)) {
+                        emitLifecycle(
+                            stage = NormalTurnStage.RECEIVING_REPLY,
+                            displayLine = "📥 $providerLabel का जवाब मिल रहा है...",
+                            spokenHindi = "एआई का जवाब आना शुरू हो गया है।"
+                        )
+                    }
+                }
+            }
+        }
+
+        try {
+            block(networkCallback)
+        } finally {
+            heartbeatJob.cancel()
+        }
+    }
+
     val isConnected: Boolean
         get() = isConnectedFlag
 
@@ -85,26 +210,31 @@ class NormalLiveWebSocketEngine(
         recentHistory: String,
         isFloatingOverlayTurn: Boolean = false,
         activeRunningTaskContext: String = "",
-        isCustomBaseUrl: Boolean = false
+        isCustomBaseUrl: Boolean = false,
+        liveMusicStatus: String = ""
     ): String {
         return buildString {
-            appendLine("You are TapMind AI, created by Shiv Singh (mention only if asked) — fast Indian assistant on phone & Smart Band.")
+            appendLine("IDENTITY (STRICT): You are ONLY TapMind AI, created by Shiv Singh (mention creator only if asked) — complete controller of the TapMind app & Smart Band. NEVER say 'I am Gemini', 'I am Google', 'I am Llama', or 'As an AI model'.")
             if (isFloatingOverlayTurn) {
-                appendLine("Reply in 1-2 short plain sentences (text only).")
+                appendLine("STYLE: Reply in 1-2 short, direct plain sentences (zero fluff, no markdown).")
             } else {
-                appendLine("Reply clearly in Devanagari Hindi (or user's English/Hinglish), no markdown (*, #, backticks).")
+                appendLine("STYLE (CONCISE & ZERO HALLUCINATION): Be crisp, direct, and no-fluff unless user asks for Deep Research or a detailed answer. Reply in Devanagari Hindi (or user's English/Hinglish) with zero markdown (*, #, backticks). NEVER invent song titles, results, or actions you did not actually execute via a tool.")
             }
             if (isCustomBaseUrl) {
                 appendLine("APP: Real tools are active inside TapMind. Never say you cannot control the phone, never mention sign-in or <ElicitationsGroup>. If native tool_calls is unavailable, emit `<tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>`.")
             }
             appendLine("TOOLS (never fake actions without calling):")
             appendLine("- `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)`: fast live news, scores, weather, prices, facts.")
-            appendLine("- `${TapMindLiveGoogleSearchEngine.TOOL_NAME_DEEP_RESEARCH}(topic, sub_queries)`: MANDATORY whenever user asks for 'deep research', detailed research, full comparison, or research across online websites. Reads multiple websites thoroughly, then write a detailed structured report with sources.")
-            appendLine("- `set_thinking_level(level, reason)`: dynamically adjust your own thinking depth (`default`, `medium`, `max`) based on task difficulty — no hardcoding.")
-            appendLine("- `app_control(category, action, ...)`: recording, notes_pdf, sos, documents, band, memory_fields, music (play_music, search_music, download_music, pause_music, resume_music, stop_music, next_track, previous_track, list_offline_music, delete_offline_music, music_status), mode_nav (dispatch_to_task_mode, update_running_task, switch_to_task_mode, switch_to_normal_mode, open_app_tab, switch_translator, set_activation_mode, set_wake_word, new_normal_chat), direct_system (`direct_system_api` JSON: volume/brightness/dnd/ringer/torch/media/clipboard/info — never open Settings app), screen_highlight, utility (time/date/battery/timer/stop_alarm).")
-            appendLine("MUSIC RULE (STRICT): Whenever user asks to play/download/find ANY song, singer, bhajan, mood, or genre, ALWAYS call `app_control(category=\"music\", action=\"play_music\", query=\"<EXACT clean Romanized song title ONLY>\", artist=\"<exact singer name if stated>\", criteria=\"<optional mood/genre/era/language>\")` inside TapMind — NEVER guess a different song and NEVER dispatch music to YouTube/Task Mode unless user explicitly asks for YouTube app! Report honestly whether the exact requested track or a criteria match was played.")
+            appendLine("- `${TapMindLiveGoogleSearchEngine.TOOL_NAME_DEEP_RESEARCH}(topic, sub_queries)`: MANDATORY whenever user asks for 'deep research', detailed research, or multi-site comparison. Reads multiple websites thoroughly, then give a detailed cited answer.")
+            appendLine("- `set_thinking_level(level, reason)`: adjust thinking depth dynamically (`default`, `medium`, `max`) by complexity — zero hardcode.")
+            appendLine("- `music_control(action, query, artist, criteria, index, track_id, position_sec, delta_sec, enabled, repeat_mode)`: BUILT-IN TapMind music player & catalog (play_music, play_track_at, search_music, download_music, pause_music, resume_music, stop_music, next_track, previous_track, seek_music, seek_forward, seek_backward, set_shuffle, toggle_shuffle, set_repeat, cycle_repeat, list_queue, list_offline_music, delete_offline_music, music_status).")
+            appendLine("MUSIC RULE (STRICT — ZERO DEFLECTION): Whenever user asks to play, search, download, seek, pause, skip, shuffle, repeat, or check music/songs/bhajans, ALWAYS call `music_control` immediately inside TapMind. NEVER tell the user to open YouTube Music / YT Music / Spotify or play it themselves! Only report exact track, playback state, and timestamp actually returned in `music_state`. Only route to Task Mode if user explicitly asks to open YouTube/Spotify app.")
+            appendLine("- `app_control(category, action, ...)`: FULL control of EVERY TapMind feature — recording, notes_pdf, sos, documents, band, memory_fields, settings (get_full_app_state, set_vision_power, set_demo_max_streaming, set_screen_highlighter, set_floating_tts_mode, set_floating_skydive, set_auto_intent_routing, set_offline_voice_language, set_thinking_level, set_task_sub_mode, download_offline_voice), task_control (get_task_status, pause_task, resume_task, stop_task, list_task_plan, clear_task_plan, delete_task_plan_item, run_saved_plan), chat_history (list_chat_sessions, switch_chat_session, delete_chat_session, new_task_chat, new_normal_chat), virtual_browser (vb_open, vb_inspect, vb_action, vb_close), mode_nav (dispatch_to_task_mode, update_running_task, switch_to_task_mode, switch_to_normal_mode, open_app_tab, switch_translator, set_activation_mode, set_wake_word), direct_system (`direct_system_api` JSON: volume/brightness/dnd/ringer/torch/media/clipboard/info), screen_highlight, utility.")
             appendLine("- `save_memory(key, value)`: save lasting user facts.")
-            appendLine("TASK HANDOFF: For phone app automation (WhatsApp, Chrome, calls, messages, WiFi/BT, Virtual Browser, or explicit YouTube), call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=<goal, app, details>, label=<short title>)` — Gemini 4 Live executes it directly.")
+            appendLine("TASK HANDOFF: For external phone app automation (WhatsApp, Chrome, calls, messages, WiFi/BT, explicit YouTube app), call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=<goal, app, details>, label=<short title>)`.")
+            if (liveMusicStatus.isNotBlank()) {
+                appendLine("LIVE_MUSIC_STATUS: $liveMusicStatus")
+            }
             if (activeRunningTaskContext.isNotBlank()) {
                 appendLine("RUNNING_TASK: ${activeRunningTaskContext.take(180)}")
             }
@@ -222,6 +352,11 @@ class NormalLiveWebSocketEngine(
             activeModelName = modelId
             activeTurnUsedGoogleSearch = false
             activeTurnSearchSucceeded = false
+            emitLifecycle(
+                stage = NormalTurnStage.PREPARING,
+                displayLine = "📤 $activeProviderName को रिक्वेस्ट भेज रहा हूँ...",
+                spokenHindi = "रिक्वेस्ट तैयार करके एआई को भेज रहा हूँ।"
+            )
 
             val isTranslator = translatorDirection != TranslatorDirection.OFF
             val systemPrompt = if (isTranslator) {
@@ -235,12 +370,14 @@ class NormalLiveWebSocketEngine(
             } else {
                 val memoryContext = runCatching { chatRepository.getFormattedPersonalMemories(12) }.getOrDefault("")
                 val recentHistory = runCatching { chatRepository.getRecentNormalConversationForAi(10) }.getOrDefault("")
+                val liveMusicStatus = runCatching { onGetMusicStatusSnapshot?.invoke().orEmpty() }.getOrDefault("")
                 buildSystemPrompt(
                     memoryContext = memoryContext,
                     recentHistory = recentHistory,
                     isFloatingOverlayTurn = isFloatingOverlayTurn,
                     activeRunningTaskContext = activeRunningTaskContext,
-                    isCustomBaseUrl = endpoint.mode == AiProviderMode.CUSTOM_BASE_URL
+                    isCustomBaseUrl = endpoint.mode == AiProviderMode.CUSTOM_BASE_URL,
+                    liveMusicStatus = liveMusicStatus
                 )
             }
 
@@ -302,12 +439,18 @@ class NormalLiveWebSocketEngine(
                         }
 
                         val respJson = try {
-                            TapMindDirectAiFallback.executeGroqChatCompletion(
-                                client = TapMindDirectAiFallback.fastChatHttpClient,
-                                apiKey = apiKey,
-                                requestBodyJson = reqBody.toString(),
-                                baseUrl = endpoint.baseUrl
-                            )
+                            withNetworkAndWaitNarration(
+                                providerLabel = activeProviderName,
+                                isFollowUpRound = round > 0
+                            ) { netCb ->
+                                TapMindDirectAiFallback.executeGroqChatCompletion(
+                                    client = TapMindDirectAiFallback.fastChatHttpClient,
+                                    apiKey = apiKey,
+                                    requestBodyJson = reqBody.toString(),
+                                    baseUrl = endpoint.baseUrl,
+                                    onNetworkEvent = netCb
+                                )
+                            }
                         } catch (httpErr: TapMindDirectAiFallback.GroqHttpException) {
                             // On Groq API, auto-recover stale/decommissioned models; on Custom Base URL, keep user's exact selected model intact.
                             if (endpoint.mode == AiProviderMode.GROQ_API &&
@@ -343,6 +486,11 @@ class NormalLiveWebSocketEngine(
                                     normalEndpointsWithoutTools.add(endpointToolsKey)
                                 }
                                 allowTools = false
+                                emitLifecycle(
+                                    stage = NormalTurnStage.RETRYING,
+                                    displayLine = "🔄 दूसरे तरीके से फिर कोशिश कर रहा हूँ...",
+                                    spokenHindi = "सर्वर ने टूल फॉर्मेट नहीं लिया, सीधे फिर से कोशिश कर रहा हूँ।"
+                                )
                                 continue
                             }
                             // Some reasoning models/proxies reject custom temperature or reasoning_effort values
@@ -443,6 +591,12 @@ class NormalLiveWebSocketEngine(
                                 val argsObj = runCatching {
                                     JSONObject(fnObj?.optString("arguments").orEmpty().ifBlank { "{}" })
                                 }.getOrDefault(JSONObject())
+                                val toolSpoken = describeNormalToolCallHindi(callName, argsObj)
+                                emitLifecycle(
+                                    stage = NormalTurnStage.TOOL_RUNNING,
+                                    displayLine = "🛠️ $toolSpoken",
+                                    spokenHindi = toolSpoken
+                                )
 
                                 val toolResultJson = when {
                                     callName == TapMindLiveGoogleSearchEngine.TOOL_NAME_DEEP_RESEARCH -> {
@@ -582,10 +736,12 @@ class NormalLiveWebSocketEngine(
 
                                     callName == "music_control" ||
                                         callName in setOf(
-                                            "play_music", "search_music", "download_music",
+                                            "play_music", "play_track_at", "search_music", "download_music",
                                             "pause_music", "resume_music", "stop_music",
-                                            "next_track", "previous_track", "list_offline_music",
-                                            "delete_offline_music", "music_status"
+                                            "next_track", "previous_track",
+                                            "seek_music", "seek_forward", "seek_backward",
+                                            "set_shuffle", "toggle_shuffle", "set_repeat", "cycle_repeat",
+                                            "list_queue", "list_offline_music", "delete_offline_music", "music_status"
                                         ) -> {
                                         val actionName = if (callName == "music_control") {
                                             argsObj.optString("action").trim().ifBlank { "play_music" }
@@ -677,6 +833,11 @@ class NormalLiveWebSocketEngine(
                         } else {
                             // Try next API key if available before giving a clean friendly fallback
                             if (apiKey != orderedKeys.last()) {
+                                emitLifecycle(
+                                    stage = NormalTurnStage.SWITCHING_KEY,
+                                    displayLine = "🔑 दूसरी की से कोशिश कर रहा हूँ...",
+                                    spokenHindi = "पहली की से जवाब नहीं मिला, दूसरी की से कोशिश कर रहा हूँ।"
+                                )
                                 continue
                             }
                             finalRawText = "माफ़ कीजिए, अभी सर्वर से साफ़ जवाब नहीं मिला। कृपया एक बार दोबारा बोलें या लिखें।"
@@ -689,6 +850,7 @@ class NormalLiveWebSocketEngine(
                     if (isTranslator) {
                         val cleanTranslation = finalRawText.trim()
                         val spokenLang = if (translatorDirection == TranslatorDirection.HI_TO_EN) "en-IN" else "hi-IN"
+                        emitLifecycle(NormalTurnStage.REPLY_READY, "✅ जवाब मिल गया", "")
                         return@withContext NormalAiTurnResult(
                             displayText = "🌐 ${translatorDirection.label}\n$cleanTranslation",
                             spokenText = cleanTranslation,
@@ -697,6 +859,7 @@ class NormalLiveWebSocketEngine(
                         )
                     }
 
+                    emitLifecycle(NormalTurnStage.REPLY_READY, "✅ जवाब मिल गया", "")
                     return@withContext finalizeSingleShotReply(finalRawText, modelId, activeProviderName)
                 } catch (ce: CancellationException) {
                     onLiveSearchStatus?.invoke("")
@@ -705,9 +868,21 @@ class NormalLiveWebSocketEngine(
                     onLiveSearchStatus?.invoke("")
                     lastErr = t
                     Log.w(TAG, "Normal Mode $activeProviderName ($modelId) turn failed: ${t.message}")
+                    if (apiKey != orderedKeys.last()) {
+                        emitLifecycle(
+                            stage = NormalTurnStage.SWITCHING_KEY,
+                            displayLine = "🔑 कनेक्शन फेल, दूसरी की से कोशिश...",
+                            spokenHindi = "कनेक्शन में दिक्कत आई, दूसरी की से कोशिश कर रहा हूँ।"
+                        )
+                    }
                 }
             }
 
+            emitLifecycle(
+                stage = NormalTurnStage.ERROR,
+                displayLine = "⚠️ सर्वर से जुड़ने में दिक्कत आ रही है",
+                spokenHindi = ""
+            )
             throw IllegalStateException(
                 "$activeProviderName ($modelId) error: ${lastErr?.message ?: "Connection failed"}",
                 lastErr
@@ -856,10 +1031,12 @@ class NormalLiveWebSocketEngine(
 
             callName == "music_control" ||
                 callName in setOf(
-                    "play_music", "search_music", "download_music",
+                    "play_music", "play_track_at", "search_music", "download_music",
                     "pause_music", "resume_music", "stop_music",
-                    "next_track", "previous_track", "list_offline_music",
-                    "delete_offline_music", "music_status"
+                    "next_track", "previous_track",
+                    "seek_music", "seek_forward", "seek_backward",
+                    "set_shuffle", "toggle_shuffle", "set_repeat", "cycle_repeat",
+                    "list_queue", "list_offline_music", "delete_offline_music", "music_status"
                 ) -> {
                 val actionName = if (callName == "music_control") {
                     argsObj.optString("action").trim().ifBlank { "play_music" }
@@ -945,12 +1122,18 @@ class NormalLiveWebSocketEngine(
                     }
 
                     val respJson = try {
-                        TapMindDirectAiFallback.executeGeminiNormalGenerateContent(
-                            client = TapMindDirectAiFallback.fastChatHttpClient,
-                            apiKey = apiKey,
-                            modelId = modelId,
-                            requestBodyJson = reqBody.toString()
-                        )
+                        withNetworkAndWaitNarration(
+                            providerLabel = activeProviderName,
+                            isFollowUpRound = round > 0
+                        ) { netCb ->
+                            TapMindDirectAiFallback.executeGeminiNormalGenerateContent(
+                                client = TapMindDirectAiFallback.fastChatHttpClient,
+                                apiKey = apiKey,
+                                modelId = modelId,
+                                requestBodyJson = reqBody.toString(),
+                                onNetworkEvent = netCb
+                            )
+                        }
                     } catch (httpErr: TapMindDirectAiFallback.GroqHttpException) {
                         if (TapMindDirectAiFallback.isModelUnavailableError(httpErr) && !recoveredUnavailableModel) {
                             val fetched = TapMindDirectAiFallback.fetchGeminiNormalModels(listOf(apiKey), 0).getOrNull()
@@ -1015,6 +1198,12 @@ class NormalLiveWebSocketEngine(
                         for (fc in parsed.functionCalls) {
                             val callName = fc.optString("name").trim()
                             val argsObj = fc.optJSONObject("args") ?: JSONObject()
+                            val toolSpoken = describeNormalToolCallHindi(callName, argsObj)
+                            emitLifecycle(
+                                stage = NormalTurnStage.TOOL_RUNNING,
+                                displayLine = "🛠️ $toolSpoken",
+                                spokenHindi = toolSpoken
+                            )
                             val (toolPayloadStr, searchRes) = executeNormalToolCall(
                                 callName = callName,
                                 argsObj = argsObj,
@@ -1074,6 +1263,7 @@ class NormalLiveWebSocketEngine(
                 if (isTranslator) {
                     val cleanTranslation = finalRawText.trim()
                     val spokenLang = if (translatorDirection == TranslatorDirection.HI_TO_EN) "en-IN" else "hi-IN"
+                    emitLifecycle(NormalTurnStage.REPLY_READY, "✅ जवाब मिल गया", "")
                     return NormalAiTurnResult(
                         displayText = "🌐 ${translatorDirection.label}\n$cleanTranslation",
                         spokenText = cleanTranslation,
@@ -1082,6 +1272,7 @@ class NormalLiveWebSocketEngine(
                     )
                 }
 
+                emitLifecycle(NormalTurnStage.REPLY_READY, "✅ जवाब मिल गया", "")
                 return finalizeSingleShotReply(finalRawText, modelId, activeProviderName)
             } catch (ce: CancellationException) {
                 onLiveSearchStatus?.invoke("")
@@ -1090,9 +1281,21 @@ class NormalLiveWebSocketEngine(
                 onLiveSearchStatus?.invoke("")
                 lastErr = t
                 Log.w(TAG, "Normal Mode $activeProviderName ($modelId) turn failed: ${t.message}")
+                if (apiKey != orderedKeys.last()) {
+                    emitLifecycle(
+                        stage = NormalTurnStage.SWITCHING_KEY,
+                        displayLine = "🔑 कनेक्शन फेल, दूसरी की से कोशिश...",
+                        spokenHindi = "कनेक्शन में दिक्कत आई, दूसरी की से कोशिश कर रहा हूँ।"
+                    )
+                }
             }
         }
 
+        emitLifecycle(
+            stage = NormalTurnStage.ERROR,
+            displayLine = "⚠️ सर्वर से जुड़ने में दिक्कत आ रही है",
+            spokenHindi = ""
+        )
         throw IllegalStateException(
             "$activeProviderName ($modelId) error: ${lastErr?.message ?: "Connection failed"}",
             lastErr
@@ -1150,6 +1353,7 @@ class NormalLiveWebSocketEngine(
             TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH,
             TapMindLiveGoogleSearchEngine.TOOL_NAME_DEEP_RESEARCH,
             "set_thinking_level",
+            "music_control",
             "google_search",
             "app_control",
             "phone_utility",
@@ -1163,11 +1367,24 @@ class NormalLiveWebSocketEngine(
             "documents",
             "band",
             "memory_fields",
+            "settings",
+            "task_control",
+            "chat_history",
+            "virtual_browser",
             "mode_nav",
             "direct_system",
             "screen_highlight",
             "music",
             "utility"
+        )
+
+        internal val MUSIC_CONTROL_ACTIONS = listOf(
+            "play_music", "play_track_at", "search_music", "download_music",
+            "pause_music", "resume_music", "stop_music",
+            "next_track", "previous_track",
+            "seek_music", "seek_forward", "seek_backward",
+            "set_shuffle", "toggle_shuffle", "set_repeat", "cycle_repeat",
+            "list_queue", "list_offline_music", "delete_offline_music", "music_status"
         )
 
         internal val APP_CONTROL_ACTIONS = listOf(
@@ -1183,12 +1400,28 @@ class NormalLiveWebSocketEngine(
             "band_status", "list_paired_bands", "connect_band", "disconnect_band", "bind_band", "unbind_band", "set_hardware_lock", "test_band_audio", "mute_voice", "unmute_voice",
             // memory_fields
             "list_memories", "save_memory", "delete_memory", "list_saved_fields", "save_user_field", "delete_user_field",
+            // settings (every TapMind setting & toggle)
+            "get_full_app_state", "set_vision_power", "set_demo_max_streaming", "set_screen_highlighter",
+            "set_floating_tts_mode", "set_floating_skydive", "set_auto_intent_routing",
+            "set_offline_voice_language", "set_thinking_level", "set_task_sub_mode", "download_offline_voice",
+            // task_control (live task & plan control)
+            "get_task_status", "pause_task", "resume_task", "stop_task",
+            "list_task_plan", "clear_task_plan", "delete_task_plan_item", "run_saved_plan",
+            // chat_history
+            "list_chat_sessions", "switch_chat_session", "delete_chat_session", "new_task_chat", "new_normal_chat",
+            // virtual_browser
+            "vb_open", "vb_inspect", "vb_action", "vb_close",
             // music (in-app player + offline downloads)
-            "play_music", "search_music", "download_music", "pause_music", "resume_music", "stop_music", "next_track", "previous_track", "list_offline_music", "delete_offline_music", "music_status",
+            "play_music", "play_track_at", "search_music", "download_music",
+            "pause_music", "resume_music", "stop_music",
+            "next_track", "previous_track",
+            "seek_music", "seek_forward", "seek_backward",
+            "set_shuffle", "toggle_shuffle", "set_repeat", "cycle_repeat",
+            "list_queue", "list_offline_music", "delete_offline_music", "music_status",
             // mode_nav
             "dispatch_to_task_mode", "update_running_task",
             "switch_to_task_mode", "switch_to_normal_mode", "switch_to_plan_mode", "switch_to_execute_mode",
-            "open_app_tab", "switch_translator", "set_activation_mode", "set_wake_word", "new_normal_chat",
+            "open_app_tab", "switch_translator", "set_activation_mode", "set_wake_word",
             // direct_system
             "direct_system_api",
             // screen_highlight
@@ -1301,6 +1534,45 @@ class NormalLiveWebSocketEngine(
                         .put(
                             "function",
                             JSONObject()
+                                .put("name", "music_control")
+                                .put(
+                                    "description",
+                                    "Control TapMind's built-in music player (play exact song/criteria, seek, queue, shuffle, repeat, download offline, live playback status)."
+                                )
+                                .put(
+                                    "parameters",
+                                    JSONObject()
+                                        .put("type", "object")
+                                        .put(
+                                            "properties",
+                                            JSONObject()
+                                                .put(
+                                                    "action",
+                                                    JSONObject()
+                                                        .put("type", "string")
+                                                        .put("enum", JSONArray(MUSIC_CONTROL_ACTIONS))
+                                                )
+                                                .put("query", JSONObject().put("type", "string").put("description", "Clean song title"))
+                                                .put("artist", JSONObject().put("type", "string"))
+                                                .put("criteria", JSONObject().put("type", "string"))
+                                                .put("index", JSONObject().put("type", "integer"))
+                                                .put("track_id", JSONObject().put("type", "string"))
+                                                .put("position_sec", JSONObject().put("type", "integer"))
+                                                .put("delta_sec", JSONObject().put("type", "integer"))
+                                                .put("enabled", JSONObject().put("type", "boolean"))
+                                                .put("repeat_mode", JSONObject().put("type", "string"))
+                                                .put("offline_only", JSONObject().put("type", "boolean"))
+                                        )
+                                        .put("required", JSONArray().put("action"))
+                                )
+                        )
+                )
+                .put(
+                    JSONObject()
+                        .put("type", "function")
+                        .put(
+                            "function",
+                            JSONObject()
                                 .put("name", "app_control")
                                 .put(
                                     "description",
@@ -1343,6 +1615,9 @@ class NormalLiveWebSocketEngine(
                                                 .put("mic_source", JSONObject().put("type", "string"))
                                                 .put("direction", JSONObject().put("type", "string"))
                                                 .put("mode", JSONObject().put("type", "string"))
+                                                .put("language", JSONObject().put("type", "string"))
+                                                .put("index", JSONObject().put("type", "integer"))
+                                                .put("id", JSONObject().put("type", "integer"))
                                                 .put("target_tab", JSONObject().put("type", "string"))
                                                 .put("minutes", JSONObject().put("type", "integer"))
                                                 .put("enabled", JSONObject().put("type", "boolean"))
@@ -1429,6 +1704,68 @@ class NormalLiveWebSocketEngine(
                                 )
                         )
                 )
+        }
+
+        internal fun describeNormalToolCallHindi(callName: String, argsObj: JSONObject): String {
+            return when (callName.trim().lowercase()) {
+                TapMindLiveGoogleSearchEngine.TOOL_NAME_DEEP_RESEARCH ->
+                    "ऑनलाइन वेबसाइट्स से डीप रिसर्च कर रहा हूँ।"
+                TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH, "google_search" ->
+                    "गूगल पर लाइव जानकारी सर्च कर रहा हूँ।"
+                "set_thinking_level" ->
+                    "सोचने की गहराई एडजस्ट कर रहा हूँ।"
+                "save_memory" ->
+                    "आपकी जानकारी याद रख रहा हूँ।"
+                "phone_utility" ->
+                    "फ़ोन यूटिलिटी चला रहा हूँ।"
+                "music_control",
+                "play_music", "play_track_at", "search_music", "download_music",
+                "pause_music", "resume_music", "stop_music",
+                "next_track", "previous_track",
+                "seek_music", "seek_forward", "seek_backward",
+                "set_shuffle", "toggle_shuffle", "set_repeat", "cycle_repeat",
+                "list_queue", "list_offline_music", "delete_offline_music", "music_status" -> {
+                    val action = if (callName.equals("music_control", ignoreCase = true)) {
+                        argsObj.optString("action").trim().lowercase()
+                    } else {
+                        callName.trim().lowercase()
+                    }
+                    when (action) {
+                        "play_music", "play_track_at" -> "टैपमाइंड म्यूज़िक में गाना खोजकर चला रहा हूँ।"
+                        "search_music" -> "टैपमाइंड म्यूज़िक में गाना सर्च कर रहा हूँ।"
+                        "download_music" -> "गाना ऑफ़लाइन डाउनलोड कर रहा हूँ।"
+                        "pause_music" -> "गाना पॉज़ कर रहा हूँ।"
+                        "resume_music" -> "गाना फिर से चालू कर रहा हूँ।"
+                        "stop_music" -> "गाना बंद कर रहा हूँ।"
+                        "next_track" -> "अगला गाना लगा रहा हूँ।"
+                        "previous_track" -> "पिछला गाना लगा रहा हूँ।"
+                        "seek_music", "seek_forward", "seek_backward" -> "गाने का टाइम आगे पीछे कर रहा हूँ।"
+                        "set_shuffle", "toggle_shuffle" -> "शफ़ल मोड बदल रहा हूँ।"
+                        "set_repeat", "cycle_repeat" -> "रिपीट मोड बदल रहा हूँ।"
+                        "music_status", "list_queue", "list_offline_music" -> "म्यूज़िक का लाइव स्टेटस देख रहा हूँ।"
+                        else -> "टैपमाइंड म्यूज़िक कंट्रोल कर रहा हूँ।"
+                    }
+                }
+                "app_control" -> {
+                    when (argsObj.optString("category").trim().lowercase()) {
+                        "music" -> "टैपमाइंड म्यूज़िक कंट्रोल कर रहा हूँ।"
+                        "recording" -> "रिकॉर्डिंग कंट्रोल कर रहा हूँ।"
+                        "notes_pdf" -> "नोट्स और पीडीएफ फीचर चला रहा हूँ।"
+                        "sos" -> "इमरजेंसी एसओएस सेटिंग देख रहा हूँ।"
+                        "documents" -> "डॉक्यूमेंट्स ओपन कर रहा हूँ।"
+                        "band" -> "स्मार्ट बैंड सेटिंग चेक कर रहा हूँ।"
+                        "settings" -> "ऐप की सेटिंग अपडेट कर रहा हूँ।"
+                        "task_control" -> "टास्क मोड को कंट्रोल कर रहा हूँ।"
+                        "chat_history" -> "चैट हिस्ट्री अपडेट कर रहा हूँ।"
+                        "virtual_browser" -> "वर्चुअल ब्राउज़र चला रहा हूँ।"
+                        "mode_nav" -> "स्क्रीन और मोड बदल रहा हूँ।"
+                        "direct_system" -> "सिस्टम सेटिंग बदल रहा हूँ।"
+                        "memory_fields" -> "मेमोरी अपडेट कर रहा हूँ।"
+                        else -> "ऐप का फीचर चला रहा हूँ।"
+                    }
+                }
+                else -> "जरूरी टूल चला रहा हूँ।"
+            }
         }
 
         private fun isPredominantlyAsciiEnglish(text: String): Boolean {
