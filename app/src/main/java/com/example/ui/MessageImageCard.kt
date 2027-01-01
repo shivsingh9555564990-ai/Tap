@@ -228,11 +228,15 @@ fun sanitizeTextForCleanSpeech(raw: String): String {
         .replace(Regex("""[*_~#{}()\[\]|\\/"'=+@^<>]+"""), " ")
         // Clean bullet markers & dashes
         .replace(Regex("""[•▪▸►◆◇●○■□→←↑↓⚡🔥✨✅❌⚠️🎙️🧠📋]+"""), " ")
-        .replace(Regex("""\s*-\s*"""), " ")
+        // Preserve line/paragraph breaks as clean sentence boundaries before horizontal dash/whitespace cleanup
+        .replace(Regex("""([^\s.!?।,:;])[ \t]*\r?\n+"""), "$1। ")
+        .replace(Regex("""\r?\n+"""), " ")
+        .replace(Regex("""[ \t]*-[ \t]*"""), " ")
         // Collapse repeated commas/punctuation and strip orphan commas
         .replace(Regex(""",\s*,+"""), ",")
         .replace(Regex("""\s+,"""), ",")
-        .replace(Regex("""^[\s,.:;!?]+"""), "")
+        .replace(Regex("""।[\s।]+"""), "। ")
+        .replace(Regex("""^[\s,.:;!?।]+"""), "")
         .replace(Regex("""\s+"""), " ")
         .replace(Regex("""[,;:]+$"""), "")
         .trim()

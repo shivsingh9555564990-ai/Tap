@@ -306,28 +306,22 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `normal mode and task mode testing bypass toggle independently while band lock default stays false`() {
+    fun `normal mode and task mode testing bypass remain strictly locked to authorized band`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         assertFalse(com.example.band.BluetoothBandState().isAppUnlockedForBand)
 
+        // Strict hardware lock: even attempting to enable bypass keeps both flags locked false!
         com.example.agent.AgentRuntimeState.setTaskModeTestingBypass(context, true)
         com.example.agent.AgentRuntimeState.setNormalModeTestingBypass(context, true)
         com.example.agent.AgentRuntimeState.setTaskSubMode(context, com.example.agent.TaskSubMode.EXECUTE_MODE)
-        assertTrue(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
-        assertTrue(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
         assertEquals(
             com.example.agent.TaskSubMode.EXECUTE_MODE,
             com.example.agent.AgentRuntimeState.state.value.taskSubMode
         )
 
-        com.example.agent.AgentRuntimeState.setNormalModeTestingBypass(context, false)
-        assertTrue(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
-        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
-
-        com.example.agent.AgentRuntimeState.setTaskModeTestingBypass(context, false)
         com.example.agent.AgentRuntimeState.setTaskSubMode(context, com.example.agent.TaskSubMode.PLAN_MODE)
-        assertFalse(com.example.agent.AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled)
-        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled)
         assertEquals(
             com.example.agent.TaskSubMode.PLAN_MODE,
             com.example.agent.AgentRuntimeState.state.value.taskSubMode
@@ -1225,6 +1219,60 @@ class ExampleRobolectricTest {
                 org.json.JSONObject().put("category", "virtual_browser")
             ).contains("ब्राउज़र")
         )
+    }
+
+    @Test
+    fun `very large AI replies sanitize with line pauses and stay strictly within TTS chunk bounds`() {
+        // 1. 10,000+ char unpunctuated response still splits into strictly bounded chunks without losing words
+        val hugeUnpunctuated = (1..260).joinToString(" ") { "जानकारीखंडसंख्या$it विस्तारितउत्तर" }
+        assertTrue(hugeUnpunctuated.length > 8_000)
+        val unpunctChunks = com.example.ai.GeminiMaleVoiceTtsEngine.chunkTextForSeamlessSpeech(
+            text = hugeUnpunctuated,
+            firstChunkMaxChars = 240,
+            nextChunkMaxChars = 420
+        )
+        assertTrue(unpunctChunks.size >= 20)
+        assertTrue(unpunctChunks.first().length <= 240)
+        assertTrue(unpunctChunks.drop(1).all { it.length <= 420 })
+        val joined = unpunctChunks.joinToString(" ")
+        assertTrue(joined.contains("जानकारीखंडसंख्या1"))
+        assertTrue(joined.contains("जानकारीखंडसंख्या260"))
+
+        // 2. Single unbroken token exceeding TTS limit splits cleanly within bounds
+        val giantToken = "A".repeat(1_500)
+        val tokenChunks = com.example.ai.GeminiMaleVoiceTtsEngine.chunkTextForSeamlessSpeech(
+            text = giantToken,
+            firstChunkMaxChars = 240,
+            nextChunkMaxChars = 420
+        )
+        assertTrue(tokenChunks.size >= 4)
+        assertTrue(tokenChunks.first().length <= 240)
+        assertTrue(tokenChunks.drop(1).all { it.length <= 420 })
+        assertEquals(1_500, tokenChunks.joinToString("").replace(" ", "").length)
+
+        // 3. Multi-line markdown bullets keep natural spoken breaks instead of collapsing into one run-on sentence
+        val markdownReport = (1..40).joinToString("\n") { i ->
+            "- पॉइंट नंबर $i में बहुत महत्वपूर्ण और विस्तृत जानकारी दी गई है जो पूरी बोली जानी चाहिए"
+        }
+        val sanitized = com.example.ui.sanitizeTextForCleanSpeech(markdownReport)
+        assertTrue(sanitized.contains("।"))
+        val mdChunks = com.example.ai.GeminiMaleVoiceTtsEngine.chunkTextForSeamlessSpeech(
+            text = sanitized,
+            firstChunkMaxChars = 240,
+            nextChunkMaxChars = 420
+        )
+        assertTrue(mdChunks.size >= 7)
+        assertTrue(mdChunks.first().length <= 240)
+        assertTrue(mdChunks.drop(1).all { it.length <= 420 })
+        assertTrue(mdChunks.joinToString(" ").contains("पॉइंट नंबर 40"))
+
+        // 4. splitChunkInHalf splits cleanly without dropping content
+        val halves = com.example.ai.GeminiMaleVoiceTtsEngine.splitChunkInHalf(
+            "यह पहला महत्वपूर्ण हिस्सा है। और यह दूसरा हिस्सा है जो पूरा सुनाई देगा।"
+        )
+        assertEquals(2, halves.size)
+        assertTrue(halves[0].contains("पहला"))
+        assertTrue(halves[1].contains("दूसरा"))
     }
 }
 

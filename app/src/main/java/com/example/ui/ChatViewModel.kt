@@ -342,13 +342,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun isTaskModeUnlocked(): Boolean {
-        return bandManager.refreshState().isAppUnlockedForBand ||
-            AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled
+        return bandManager.refreshState().isAppUnlockedForBand
     }
 
     fun isNormalModeUnlocked(): Boolean {
-        return bandManager.refreshState().isAppUnlockedForBand ||
-            AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled
+        return bandManager.refreshState().isAppUnlockedForBand
     }
 
     // Dual-Mode, Auto-Routing & Persistent Normal Live WebSocket Controls
@@ -364,29 +362,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         TapMindAgentService.switchTaskSubMode(getApplication(), TaskSubMode.EXECUTE_MODE)
     }
 
-    fun setTaskModeTestingBypass(enabled: Boolean) {
-        AgentRuntimeState.setTaskModeTestingBypass(getApplication(), enabled)
+    fun setTaskModeTestingBypass(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
+        AgentRuntimeState.setTaskModeTestingBypass(getApplication(), false)
         AgentRuntimeState.update {
-            it.copy(
-                lastBandHubFeedback = if (enabled) {
-                    "⚡ Task Mode Testing Bypass ON — Mini boost 4 ke bina Task Mode test karein."
-                } else {
-                    "🔒 Task Mode Testing Bypass OFF — Mini boost 4 hardware lock active."
-                }
-            )
+            it.copy(lastBandHubFeedback = "🔒 Locked")
         }
     }
 
-    fun setNormalModeTestingBypass(enabled: Boolean) {
-        AgentRuntimeState.setNormalModeTestingBypass(getApplication(), enabled)
+    fun setNormalModeTestingBypass(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
+        AgentRuntimeState.setNormalModeTestingBypass(getApplication(), false)
         AgentRuntimeState.update {
-            it.copy(
-                lastBandHubFeedback = if (enabled) {
-                    "⚡ Normal Mode Testing Bypass ON — Mini boost 4 ke bina Normal AI test karein."
-                } else {
-                    "🔒 Normal Mode Testing Bypass OFF — Mini boost 4 hardware lock active."
-                }
-            )
+            it.copy(lastBandHubFeedback = "🔒 Locked")
         }
     }
 
@@ -1465,27 +1451,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun postHardwareLockedChatFeedback(textToSend: String, isNormalMode: Boolean) {
-        val lockShort = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME}."
-        val lockChatBody = "🔒 Hardware Lock Active: कृपया पहले Band Hub में ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) connect करें।"
+    private fun postHardwareLockedChatFeedback(@Suppress("UNUSED_PARAMETER") textToSend: String, @Suppress("UNUSED_PARAMETER") isNormalMode: Boolean) {
         AgentRuntimeState.update {
-            it.copy(lastBandHubFeedback = lockShort)
-        }
-        viewModelScope.launch {
-            if (isNormalMode) {
-                repository.ensureActiveNormalSessionInitialized()
-                repository.addNormalUserMessage(textToSend)
-                repository.addNormalSystemMessage(text = lockChatBody, badge = "UNVERIFIED 🔒")
-            } else {
-                val currentSession = taskSessions.value.firstOrNull { it.id == activeTaskSessionId.value }
-                if (currentSession?.isTaskCompleted == true) {
-                    repository.startNewChatSession("New Task Chat")
-                } else {
-                    repository.ensureActiveSessionInitialized()
-                }
-                repository.addUserMessage(textToSend)
-                repository.addSystemMessage(text = lockChatBody, badge = "UNVERIFIED 🔒")
-            }
+            it.copy(lastBandHubFeedback = "Locked")
         }
     }
 

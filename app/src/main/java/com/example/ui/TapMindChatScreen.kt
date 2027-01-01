@@ -612,9 +612,7 @@ fun TapMindChatScreen(
                 }
                 if (activeTab == TapMindNavTab.TASK_AGENT || activeTab == TapMindNavTab.NORMAL_AI) {
                     val isNormalTab = activeTab == TapMindNavTab.NORMAL_AI
-                    val isNormalLocked = isNormalTab &&
-                        !bandState.isAppUnlockedForBand &&
-                        !liveState.isNormalModeTestingBypassEnabled
+                    val isBandLocked = !bandState.isAppUnlockedForBand
                     val isAiRunning = liveState.status == AgentRunStatus.RUNNING ||
                         liveState.status == AgentRunStatus.PLANNING ||
                         liveState.status == AgentRunStatus.ASKING_USER_VOICE ||
@@ -625,8 +623,8 @@ fun TapMindChatScreen(
                         isListeningVoice = liveState.isListeningVoice,
                         isAiRunning = isAiRunning,
                         isNormalMode = isNormalTab,
-                        isLockedByBand = false,
-                        isBandDisconnectedNotice = isNormalLocked,
+                        isLockedByBand = isBandLocked,
+                        isBandDisconnectedNotice = false,
                         onInputChanged = viewModel::updateInputText,
                         onSendClick = {
                             if (!permissionStatus.isNotificationEnabled &&
@@ -3050,9 +3048,8 @@ private fun TapMindChatInputBar(
                 placeholder = {
                     Text(
                         text = when {
-                            isLockedByBand -> "🔒 Connect Mini boost 4 to unlock..."
+                            isLockedByBand -> "Locked"
                             isListeningVoice -> "🎙️ सुन रहा हूँ... बोलिए"
-                            isBandDisconnectedNotice -> "Message TapMind (🔒 Mini boost 4 needed for AI)"
                             isNormalMode -> "Message TapMind or tap Live Voice..."
                             else -> stringResource(R.string.chat_input_placeholder)
                         },

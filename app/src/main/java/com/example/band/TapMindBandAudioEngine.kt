@@ -399,15 +399,15 @@ class TapMindBandAudioEngine(
             languageTag = languageTag,
             leadingTone = leadingTone
         )
-        val timeoutMs = ((cleanText.length * 170L) + if (leadingTone != null) 900L else 0L)
-            .coerceIn(6_000L, 45_000L)
+        val timeoutMs = ((cleanText.length * 240L) + 15_000L + if (leadingTone != null) 1_000L else 0L)
+            .coerceIn(10_000L, 600_000L)
         return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
     }
 
     suspend fun awaitSpeakingComplete() {
         val last = lastQueuedCompletion ?: return
         if (!last.isCompleted) {
-            withTimeoutOrNull(30_000L) { last.await() }
+            withTimeoutOrNull(600_000L) { last.await() }
         }
     }
 
@@ -519,30 +519,75 @@ class TapMindBandAudioEngine(
             return false
         }
 
-        val tempWav = File(context.cacheDir, "${request.id}.wav")
+        val firstCap = com.example.ai.GeminiMaleVoiceTtsEngine.computeSafeMaxChunkChars(engine, desired = 220)
+        val nextCap = com.example.ai.GeminiMaleVoiceTtsEngine.computeSafeMaxChunkChars(engine, desired = 420)
+        val chunks = com.example.ai.GeminiMaleVoiceTtsEngine.chunkTextForSeamlessSpeech(
+            text = request.text,
+            firstChunkMaxChars = firstCap,
+            nextChunkMaxChars = nextCap
+        )
+        if (chunks.isEmpty()) return tonePlayed
+
+        var playedAnyChunk = tonePlayed
+        for (chunk in chunks) {
+            if (cancelEpoch.get() != startEpoch || AgentRuntimeState.state.value.isVoiceMuted) {
+                break
+            }
+            val chunkOk = synthesizeAndPlayChunkResilient(
+                engine = engine,
+                maleVoices = maleVoices,
+                chunkText = chunk,
+                utIdBase = "${request.id}_${UUID.randomUUID().toString().take(8)}",
+                startEpoch = startEpoch,
+                allowCacheSave = (chunks.size == 1)
+            )
+            if (chunkOk) {
+                playedAnyChunk = true
+            } else if (cancelEpoch.get() != startEpoch || bandManager.findAuthorizedBluetoothOutputDevice() == null) {
+                break
+            }
+        }
+        return playedAnyChunk
+    }
+
+    private suspend fun synthesizeAndPlayChunkResilient(
+        engine: TextToSpeech,
+        maleVoices: List<Voice>,
+        chunkText: String,
+        utIdBase: String,
+        startEpoch: Int,
+        allowCacheSave: Boolean,
+        splitDepth: Int = 0
+    ): Boolean {
+        val clean = chunkText.trim()
+        if (clean.isBlank() || cancelEpoch.get() != startEpoch) return false
+
+        val tempWav = File(context.cacheDir, "$utIdBase.wav")
         try {
             for (maleVoice in maleVoices) {
                 if (cancelEpoch.get() != startEpoch) return false
                 if (!applyStrictHindiMaleVoice(engine, maleVoice)) continue
 
                 runCatching { if (tempWav.exists()) tempWav.delete() }
+                val uttId = "${utIdBase}_${UUID.randomUUID().toString().take(6)}"
                 val synthDeferred = CompletableDeferred<Boolean>()
-                synthesisWaiters[request.id] = synthDeferred
+                synthesisWaiters[uttId] = synthDeferred
 
                 val params = Bundle().apply {
-                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, request.id)
+                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, uttId)
                 }
                 val synthStatus = runCatching {
-                    engine.synthesizeToFile(request.text, params, tempWav, request.id)
+                    engine.synthesizeToFile(clean, params, tempWav, uttId)
                 }.getOrDefault(TextToSpeech.ERROR)
 
                 if (synthStatus == TextToSpeech.ERROR) {
-                    synthesisWaiters.remove(request.id)
+                    synthesisWaiters.remove(uttId)
                     continue
                 }
 
-                val synthSuccess = withTimeoutOrNull(18_000L) { synthDeferred.await() } ?: false
-                synthesisWaiters.remove(request.id)
+                val synthTimeoutMs = (clean.length * 60L).coerceIn(18_000L, 60_000L)
+                val synthSuccess = withTimeoutOrNull(synthTimeoutMs) { synthDeferred.await() } ?: false
+                synthesisWaiters.remove(uttId)
                 if (!synthSuccess || !tempWav.exists() || tempWav.length() < 48L || cancelEpoch.get() != startEpoch) {
                     continue
                 }
@@ -552,8 +597,8 @@ class TapMindBandAudioEngine(
                 val wavBytes = tempWav.readBytes()
                 val wavInfo = parseWavHeader(wavBytes) ?: continue
 
-                if (request.text in STATIC_PREWARM_CUES) {
-                    staticCueWavCache[request.text] = wavBytes to wavInfo
+                if (allowCacheSave && clean in STATIC_PREWARM_CUES) {
+                    staticCueWavCache[clean] = wavBytes to wavInfo
                 }
 
                 selectedHindiMaleVoice = maleVoice
@@ -565,10 +610,36 @@ class TapMindBandAudioEngine(
                     startEpoch = startEpoch
                 )
             }
-            return false
         } finally {
             runCatching { tempWav.delete() }
         }
+
+        // Self-healing fallback: split failed chunk in half and retry up to 3 levels so long replies never die silently!
+        if (cancelEpoch.get() == startEpoch && splitDepth < 3 && clean.length >= 90) {
+            val halves = com.example.ai.GeminiMaleVoiceTtsEngine.splitChunkInHalf(clean)
+            if (halves.size == 2) {
+                var anyHalfOk = false
+                for ((idx, half) in halves.withIndex()) {
+                    if (cancelEpoch.get() != startEpoch || bandManager.findAuthorizedBluetoothOutputDevice() == null) {
+                        return false
+                    }
+                    if (synthesizeAndPlayChunkResilient(
+                            engine = engine,
+                            maleVoices = maleVoices,
+                            chunkText = half,
+                            utIdBase = "${utIdBase}_h$idx",
+                            startEpoch = startEpoch,
+                            allowCacheSave = false,
+                            splitDepth = splitDepth + 1
+                        )
+                    ) {
+                        anyHalfOk = true
+                    }
+                }
+                return anyHalfOk
+            }
+        }
+        return false
     }
 
     private fun playPcmStrictlyOnBluetoothDevice(
@@ -651,8 +722,8 @@ class TapMindBandAudioEngine(
             val bytesPerFrame = (if (wavInfo.channels >= 2) 2 else 1) * (if (wavInfo.bitsPerSample == 8) 1 else 2)
             val totalFramesWritten = ((endOffset - wavInfo.dataOffset) / bytesPerFrame.coerceAtLeast(1)).coerceAtLeast(0)
             val drainStartMs = android.os.SystemClock.uptimeMillis()
-            val maxDrainMs = ((totalFramesWritten * 1000L) / wavInfo.sampleRate.coerceAtLeast(8000) + 600L)
-                .coerceIn(250L, 12_000L)
+            val maxDrainMs = ((totalFramesWritten * 1000L) / wavInfo.sampleRate.coerceAtLeast(8000) + 1_200L)
+                .coerceIn(350L, 120_000L)
             var abortedMidDrain = false
             while (cancelEpoch.get() == startEpoch &&
                 !AgentRuntimeState.state.value.isVoiceMuted &&

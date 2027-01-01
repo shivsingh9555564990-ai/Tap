@@ -299,7 +299,12 @@ class GeminiMaleVoiceTtsEngine private constructor(
                     bandManager.stopBandScoMic()
                 }
 
-                val chunks = chunkTextForSeamlessSpeech(cleaned)
+                val safeNextMax = computeSafeMaxChunkChars(engine, desired = 420)
+                val chunks = chunkTextForSeamlessSpeech(
+                    text = cleaned,
+                    firstChunkMaxChars = computeSafeMaxChunkChars(engine, desired = 240),
+                    nextChunkMaxChars = safeNextMax
+                )
                 var playedAnyChunk = false
 
                 for (chunk in chunks) {
@@ -307,24 +312,15 @@ class GeminiMaleVoiceTtsEngine private constructor(
                     if (playbackEpoch.get() != myEpoch) return@launch
 
                     val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: preferredBtDevice
-                    val ok = if (liveBt != null) {
-                        speakChunkViaBandAudioTrack(
-                            engine = engine,
-                            messageId = messageId,
-                            chunkText = chunk,
-                            btDevice = liveBt,
-                            hardwareLocked = bandSnapshot.hardwareLockEnabled,
-                            myEpoch = myEpoch
-                        )
-                    } else {
-                        speakChunkViaPhoneAndroidTts(
-                            engine = engine,
-                            messageId = messageId,
-                            chunkText = chunk,
-                            myEpoch = myEpoch,
-                            allowDefaultFallbackVoice = allowPhoneSpeakerFallback
-                        )
-                    }
+                    val ok = speakChunkResilient(
+                        engine = engine,
+                        messageId = messageId,
+                        chunkText = chunk,
+                        liveBt = liveBt,
+                        hardwareLocked = bandSnapshot.hardwareLockEnabled,
+                        allowDefaultFallbackVoice = allowPhoneSpeakerFallback,
+                        myEpoch = myEpoch
+                    )
 
                     if (ok) {
                         playedAnyChunk = true
@@ -387,7 +383,11 @@ class GeminiMaleVoiceTtsEngine private constructor(
             bandManager.stopBandScoMic()
         }
 
-        val chunks = chunkTextForSeamlessSpeech(cleaned)
+        val chunks = chunkTextForSeamlessSpeech(
+            text = cleaned,
+            firstChunkMaxChars = computeSafeMaxChunkChars(engine, desired = 240),
+            nextChunkMaxChars = computeSafeMaxChunkChars(engine, desired = 420)
+        )
         var playedAnyChunk = false
         try {
             for (chunk in chunks) {
@@ -395,23 +395,15 @@ class GeminiMaleVoiceTtsEngine private constructor(
                 if (playbackEpoch.get() != myEpoch) break
 
                 val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: preferredBtDevice
-                val ok = if (liveBt != null) {
-                    speakChunkViaBandAudioTrack(
-                        engine = engine,
-                        messageId = -1L,
-                        chunkText = chunk,
-                        btDevice = liveBt,
-                        hardwareLocked = false,
-                        myEpoch = myEpoch
-                    )
-                } else {
-                    speakChunkViaPhoneAndroidTts(
-                        engine = engine,
-                        messageId = -1L,
-                        chunkText = chunk,
-                        myEpoch = myEpoch
-                    )
-                }
+                val ok = speakChunkResilient(
+                    engine = engine,
+                    messageId = -1L,
+                    chunkText = chunk,
+                    liveBt = liveBt,
+                    hardwareLocked = false,
+                    allowDefaultFallbackVoice = (liveBt == null),
+                    myEpoch = myEpoch
+                )
                 if (ok) {
                     playedAnyChunk = true
                 } else if (playbackEpoch.get() != myEpoch) {
@@ -455,7 +447,11 @@ class GeminiMaleVoiceTtsEngine private constructor(
             bandManager.stopBandScoMic()
         }
 
-        val chunks = chunkTextForSeamlessSpeech(cleaned)
+        val chunks = chunkTextForSeamlessSpeech(
+            text = cleaned,
+            firstChunkMaxChars = computeSafeMaxChunkChars(engine, desired = 240),
+            nextChunkMaxChars = computeSafeMaxChunkChars(engine, desired = 420)
+        )
         var playedAnyChunk = false
         try {
             for (chunk in chunks) {
@@ -463,24 +459,15 @@ class GeminiMaleVoiceTtsEngine private constructor(
                 if (playbackEpoch.get() != myEpoch) break
 
                 val liveBt = bandManager.findAuthorizedBluetoothOutputDevice() ?: preferredBtDevice
-                val ok = if (liveBt != null) {
-                    speakChunkViaBandAudioTrack(
-                        engine = engine,
-                        messageId = -2L,
-                        chunkText = chunk,
-                        btDevice = liveBt,
-                        hardwareLocked = false,
-                        myEpoch = myEpoch
-                    )
-                } else {
-                    speakChunkViaPhoneAndroidTts(
-                        engine = engine,
-                        messageId = -2L,
-                        chunkText = chunk,
-                        myEpoch = myEpoch,
-                        allowDefaultFallbackVoice = true
-                    )
-                }
+                val ok = speakChunkResilient(
+                    engine = engine,
+                    messageId = -2L,
+                    chunkText = chunk,
+                    liveBt = liveBt,
+                    hardwareLocked = false,
+                    allowDefaultFallbackVoice = true,
+                    myEpoch = myEpoch
+                )
                 if (ok) {
                     playedAnyChunk = true
                 } else if (playbackEpoch.get() != myEpoch) {
@@ -588,6 +575,66 @@ class GeminiMaleVoiceTtsEngine private constructor(
         return playbackJob?.isActive != true
     }
 
+    private suspend fun speakChunkResilient(
+        engine: TextToSpeech,
+        messageId: Long,
+        chunkText: String,
+        liveBt: AudioDeviceInfo?,
+        hardwareLocked: Boolean,
+        allowDefaultFallbackVoice: Boolean,
+        myEpoch: Int,
+        splitDepth: Int = 0
+    ): Boolean {
+        val clean = chunkText.trim()
+        if (clean.isBlank() || playbackEpoch.get() != myEpoch) return false
+        val ok = if (liveBt != null) {
+            speakChunkViaBandAudioTrack(
+                engine = engine,
+                messageId = messageId,
+                chunkText = clean,
+                btDevice = liveBt,
+                hardwareLocked = hardwareLocked,
+                myEpoch = myEpoch
+            )
+        } else {
+            speakChunkViaPhoneAndroidTts(
+                engine = engine,
+                messageId = messageId,
+                chunkText = clean,
+                myEpoch = myEpoch,
+                allowDefaultFallbackVoice = allowDefaultFallbackVoice
+            )
+        }
+        if (ok) return true
+        if (playbackEpoch.get() != myEpoch) return false
+
+        // Self-healing retry: if Android TTS fails/times out on a chunk, split in half and speak both halves!
+        if (splitDepth < 3 && clean.length >= 90) {
+            val halves = splitChunkInHalf(clean)
+            if (halves.size == 2) {
+                var anyHalfOk = false
+                for (half in halves) {
+                    if (playbackEpoch.get() != myEpoch) return false
+                    if (speakChunkResilient(
+                            engine = engine,
+                            messageId = messageId,
+                            chunkText = half,
+                            liveBt = liveBt,
+                            hardwareLocked = hardwareLocked,
+                            allowDefaultFallbackVoice = allowDefaultFallbackVoice,
+                            myEpoch = myEpoch,
+                            splitDepth = splitDepth + 1
+                        )
+                    ) {
+                        anyHalfOk = true
+                    }
+                }
+                return anyHalfOk
+            }
+        }
+        return false
+    }
+
     fun stopSpeaking() {
         clearStatusNarrationQueue(stopIfNarrating = false)
         isNarrationPlaying.set(false)
@@ -665,7 +712,7 @@ class GeminiMaleVoiceTtsEngine private constructor(
                 continue
             }
 
-            val timeoutMs = (chunkText.length * 160L).coerceIn(8_000L, 60_000L)
+            val timeoutMs = (chunkText.length * 220L).coerceIn(12_000L, 120_000L)
             val ok = withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
             utteranceWaiters.remove(uttId)
             if (ok && playbackEpoch.get() == myEpoch) {
@@ -723,7 +770,8 @@ class GeminiMaleVoiceTtsEngine private constructor(
                     continue
                 }
 
-                val synthOk = withTimeoutOrNull(18_000L) { synthDeferred.await() } ?: false
+                val synthTimeoutMs = (chunkText.length * 60L).coerceIn(18_000L, 60_000L)
+                val synthOk = withTimeoutOrNull(synthTimeoutMs) { synthDeferred.await() } ?: false
                 utteranceWaiters.remove(uttId)
                 if (synthOk && tempWav.exists() && tempWav.length() >= 48L && playbackEpoch.get() == myEpoch) {
                     synthSuccessVoice = maleVoice
@@ -765,8 +813,24 @@ class GeminiMaleVoiceTtsEngine private constructor(
                     hardwareLocked = hardwareLocked,
                     myEpoch = myEpoch
                 )
+                // Wait properly until AudioTrack finishes draining all frames (never clip tail of long chunks!)
+                val endOffset = (wav.dataOffset + wav.dataLength).coerceAtMost(wavBytes.size)
+                val bytesPerFrame = (if (wav.channels >= 2) 2 else 1) * (if (wav.bitsPerSample == 8) 1 else 2)
+                val totalFrames = ((endOffset - wav.dataOffset) / bytesPerFrame.coerceAtLeast(1)).coerceAtLeast(0)
+                val drainStart = android.os.SystemClock.uptimeMillis()
+                val maxDrainMs = ((totalFrames * 1000L) / wav.sampleRate.coerceAtLeast(8000) + 1_200L)
+                    .coerceIn(350L, 120_000L)
+                while (playbackEpoch.get() == myEpoch &&
+                    (!hardwareLocked || bandManager.findAuthorizedBluetoothOutputDevice() != null) &&
+                    (android.os.SystemClock.uptimeMillis() - drainStart) < maxDrainMs
+                ) {
+                    val playedFrames = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }
+                        .getOrDefault(totalFrames.toLong())
+                    if (playedFrames >= totalFrames.toLong()) break
+                    delay(30L)
+                }
                 if (playbackEpoch.get() == myEpoch) {
-                    runCatching { Thread.sleep(100L) }
+                    delay(140L)
                 }
                 return playbackEpoch.get() == myEpoch
             } finally {
@@ -992,54 +1056,146 @@ class GeminiMaleVoiceTtsEngine private constructor(
             return com.example.ui.sanitizeTextForCleanSpeech(raw)
         }
 
+        internal fun computeSafeMaxChunkChars(engine: TextToSpeech?, desired: Int): Int {
+            val platformMax = runCatching {
+                @Suppress("DEPRECATION")
+                TextToSpeech.getMaxSpeechInputLength()
+            }.getOrDefault(4_000)
+            // Stay conservatively under Android TTS max input length so Devanagari/multi-byte synthesis never fails
+            val safeCap = (platformMax - 200).coerceIn(220, 1_200)
+            return desired.coerceIn(180, safeCap)
+        }
+
+        internal fun splitChunkInHalf(text: String): List<String> {
+            val clean = text.trim()
+            if (clean.length < 2) return listOf(clean)
+            val mid = clean.length / 2
+            val windowStart = (mid - clean.length / 4).coerceAtLeast(1)
+            val windowEnd = (mid + clean.length / 4).coerceAtMost(clean.length - 1)
+            var splitIdx = -1
+            for (i in mid downTo windowStart) {
+                if (clean[i] in charArrayOf('।', '.', '!', '?', '\n', ';', ':', ',')) {
+                    splitIdx = i + 1
+                    break
+                }
+            }
+            if (splitIdx == -1) {
+                for (i in mid..windowEnd) {
+                    if (clean[i] in charArrayOf('।', '.', '!', '?', '\n', ';', ':', ',')) {
+                        splitIdx = i + 1
+                        break
+                    }
+                }
+            }
+            if (splitIdx == -1) {
+                splitIdx = clean.lastIndexOf(' ', mid).takeIf { it > windowStart }
+                    ?: clean.indexOf(' ', mid).takeIf { it in (mid + 1) until windowEnd }
+                    ?: mid
+            }
+            val left = clean.substring(0, splitIdx).trim()
+            val right = clean.substring(splitIdx).trim()
+            return listOf(left, right).filter { it.isNotBlank() }
+        }
+
+        private fun splitOversizedSegmentByLimit(segment: String, limit: Int): List<String> {
+            val trimmed = segment.trim()
+            if (trimmed.isBlank()) return emptyList()
+            if (trimmed.length <= limit) return listOf(trimmed)
+
+            val out = mutableListOf<String>()
+            val words = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
+            var buf = StringBuilder()
+            for (word in words) {
+                if (word.length > limit) {
+                    if (buf.isNotEmpty()) {
+                        out.add(buf.toString().trim())
+                        buf = StringBuilder()
+                    }
+                    var offset = 0
+                    while (offset < word.length) {
+                        val end = (offset + limit).coerceAtMost(word.length)
+                        out.add(word.substring(offset, end))
+                        offset = end
+                    }
+                } else if (buf.isEmpty()) {
+                    buf.append(word)
+                } else if (buf.length + 1 + word.length <= limit) {
+                    buf.append(' ').append(word)
+                } else {
+                    out.add(buf.toString().trim())
+                    buf = StringBuilder(word)
+                }
+            }
+            if (buf.isNotEmpty()) {
+                out.add(buf.toString().trim())
+            }
+            return out
+        }
+
         internal fun chunkTextForSeamlessSpeech(
             text: String,
-            firstChunkMaxChars: Int = 320,
-            nextChunkMaxChars: Int = 850
+            firstChunkMaxChars: Int = 240,
+            nextChunkMaxChars: Int = 420
         ): List<String> {
             val trimmed = text.trim()
             if (trimmed.isBlank()) return emptyList()
-            if (trimmed.length <= firstChunkMaxChars) return listOf(trimmed)
+            val safeFirst = firstChunkMaxChars.coerceAtLeast(80)
+            val safeNext = nextChunkMaxChars.coerceAtLeast(120)
+            if (trimmed.length <= safeFirst) return listOf(trimmed)
 
-            val chunks = mutableListOf<String>()
-            val sentences = trimmed
-                .split(Regex("(?<=[.!?।\\n])\\s+"))
+            // First split by sentence/line boundaries, then split any still-oversized sentence by clause punctuation, then words/chars.
+            val rawSentences = trimmed
+                .split(Regex("(?<=[.!?।\\n])\\s+|\\r?\\n+"))
                 .map { it.trim() }
                 .filter { it.isNotBlank() }
 
-            var current = StringBuilder()
-            for (sentence in sentences) {
-                val limit = if (chunks.isEmpty()) firstChunkMaxChars else nextChunkMaxChars
-                if (current.isEmpty()) {
-                    if (sentence.length <= limit) {
-                        current.append(sentence)
-                    } else {
-                        var wordBuf = StringBuilder()
-                        for (word in sentence.split(Regex("\\s+"))) {
-                            val activeLimit = if (chunks.isEmpty()) firstChunkMaxChars else nextChunkMaxChars
-                            if (wordBuf.isNotEmpty() && wordBuf.length + 1 + word.length > activeLimit) {
-                                chunks.add(wordBuf.toString().trim())
-                                wordBuf = StringBuilder(word)
-                            } else {
-                                if (wordBuf.isNotEmpty()) wordBuf.append(' ')
-                                wordBuf.append(word)
-                            }
-                        }
-                        if (wordBuf.isNotEmpty()) {
-                            current = wordBuf
-                        }
+            val atomicSegments = mutableListOf<String>()
+            for (sentence in rawSentences) {
+                val hardCap = if (atomicSegments.isEmpty()) safeFirst else safeNext
+                if (sentence.length <= hardCap) {
+                    atomicSegments.add(sentence)
+                } else {
+                    val clauses = sentence
+                        .split(Regex("(?<=[,;:—–])\\s+"))
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                    for (clause in clauses) {
+                        val activeCap = if (atomicSegments.isEmpty()) safeFirst else safeNext
+                        atomicSegments.addAll(splitOversizedSegmentByLimit(clause, activeCap))
                     }
-                } else if (current.length + 1 + sentence.length <= limit) {
-                    current.append(' ').append(sentence)
+                }
+            }
+
+            val chunks = mutableListOf<String>()
+            var current = StringBuilder()
+            for (seg in atomicSegments) {
+                val limit = if (chunks.isEmpty()) safeFirst else safeNext
+                if (current.isEmpty()) {
+                    if (seg.length <= limit) {
+                        current.append(seg)
+                    } else {
+                        val parts = splitOversizedSegmentByLimit(seg, limit)
+                        chunks.addAll(parts.dropLast(1))
+                        current = StringBuilder(parts.lastOrNull().orEmpty())
+                    }
+                } else if (current.length + 1 + seg.length <= limit) {
+                    current.append(' ').append(seg)
                 } else {
                     chunks.add(current.toString().trim())
-                    current = StringBuilder(sentence)
+                    val newLimit = safeNext
+                    if (seg.length <= newLimit) {
+                        current = StringBuilder(seg)
+                    } else {
+                        val parts = splitOversizedSegmentByLimit(seg, newLimit)
+                        chunks.addAll(parts.dropLast(1))
+                        current = StringBuilder(parts.lastOrNull().orEmpty())
+                    }
                 }
             }
             if (current.isNotEmpty()) {
                 chunks.add(current.toString().trim())
             }
-            return chunks
+            return chunks.filter { it.isNotBlank() }
         }
     }
 }

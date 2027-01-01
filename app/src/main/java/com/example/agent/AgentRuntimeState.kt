@@ -217,8 +217,8 @@ data class AgentLiveState(
     val taskPlanItems: List<TaskPlanHeadingItem> = emptyList(),
     val activePlanItemIndex: Int = -1,
     val queuedPlanBatchesCount: Int = 0,
-    val isTaskModeTestingBypassEnabled: Boolean = true,
-    val isNormalModeTestingBypassEnabled: Boolean = true,
+    val isTaskModeTestingBypassEnabled: Boolean = false,
+    val isNormalModeTestingBypassEnabled: Boolean = false,
     val lastTaskError: String = ""
 ) {
     val isActiveOrPaused: Boolean
@@ -453,8 +453,8 @@ object AgentRuntimeState {
             if (prefs.getString(KEY_TASK_SUB_MODE, "") != TaskSubMode.EXECUTE_MODE.name) {
                 prefs.edit().putString(KEY_TASK_SUB_MODE, TaskSubMode.EXECUTE_MODE.name).apply()
             }
-            val savedTaskTestingBypass = prefs.getBoolean(KEY_TASK_MODE_TESTING_BYPASS, true)
-            val savedNormalTestingBypass = prefs.getBoolean(KEY_NORMAL_MODE_TESTING_BYPASS, true)
+            val savedTaskTestingBypass = false
+            val savedNormalTestingBypass = false
 
             val map = linkedMapOf<String, String>()
             runCatching {
@@ -559,8 +559,8 @@ object AgentRuntimeState {
                 isScreenHighlighterEnabled = savedScreenHighlighter,
                 offlineSpeechActiveLang = savedOfflineLang,
                 taskSubMode = savedTaskSubMode,
-                isTaskModeTestingBypassEnabled = savedTaskTestingBypass,
-                isNormalModeTestingBypassEnabled = savedNormalTestingBypass
+                isTaskModeTestingBypassEnabled = false,
+                isNormalModeTestingBypassEnabled = false
             )
             vaultLoaded = true
         }
@@ -591,26 +591,26 @@ object AgentRuntimeState {
         }
     }
 
-    fun setTaskModeTestingBypass(context: Context, enabled: Boolean) {
+    fun setTaskModeTestingBypass(context: Context, @Suppress("UNUSED_PARAMETER") enabled: Boolean) {
         ensureVaultLoaded(context)
-        _state.value = _state.value.copy(isTaskModeTestingBypassEnabled = enabled)
+        _state.value = _state.value.copy(isTaskModeTestingBypassEnabled = false)
         runCatching {
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putBoolean(KEY_TASK_MODE_TESTING_BYPASS, enabled)
+                .putBoolean(KEY_TASK_MODE_TESTING_BYPASS, false)
                 .apply()
         }
     }
 
-    fun setNormalModeTestingBypass(context: Context, enabled: Boolean) {
+    fun setNormalModeTestingBypass(context: Context, @Suppress("UNUSED_PARAMETER") enabled: Boolean) {
         ensureVaultLoaded(context)
-        _state.value = _state.value.copy(isNormalModeTestingBypassEnabled = enabled)
+        _state.value = _state.value.copy(isNormalModeTestingBypassEnabled = false)
         runCatching {
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putBoolean(KEY_NORMAL_MODE_TESTING_BYPASS, enabled)
+                .putBoolean(KEY_NORMAL_MODE_TESTING_BYPASS, false)
                 .apply()
         }
     }

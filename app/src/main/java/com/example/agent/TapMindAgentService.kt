@@ -128,28 +128,19 @@ class TapMindAgentService : Service() {
         )
     }
     private fun isTaskModeUnlocked(): Boolean {
-        return bandManager.refreshState().isAppUnlockedForBand ||
-            AgentRuntimeState.state.value.isTaskModeTestingBypassEnabled
+        return bandManager.refreshState().isAppUnlockedForBand
     }
 
     private fun isNormalModeUnlocked(): Boolean {
-        return bandManager.refreshState().isAppUnlockedForBand ||
-            AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled
+        return bandManager.refreshState().isAppUnlockedForBand
     }
 
     private fun isActiveModeUnlocked(): Boolean {
-        return if (AgentRuntimeState.state.value.activeAppMode == TapMindAppMode.TASK_MODE) {
-            isTaskModeUnlocked()
-        } else {
-            isNormalModeUnlocked()
-        }
+        return bandManager.refreshState().isAppUnlockedForBand
     }
 
     private fun isAnyModeBypassOrBandUnlocked(): Boolean {
-        val st = AgentRuntimeState.state.value
-        return bandManager.refreshState().isAppUnlockedForBand ||
-            st.isNormalModeTestingBypassEnabled ||
-            st.isTaskModeTestingBypassEnabled
+        return bandManager.refreshState().isAppUnlockedForBand
     }
 
     private fun isExecuteModeSilentNow(): Boolean {
@@ -163,17 +154,11 @@ class TapMindAgentService : Service() {
         val hasBand = bandManager.findAuthorizedBluetoothOutputDevice() != null
         if (hasBand) {
             voiceController.speakDevanagariNonBlocking(devanagariText = clean, flushQueue = flushQueue)
-        } else {
-            GeminiMaleVoiceTtsEngine.getInstance(applicationContext).speakMessage(
-                messageId = System.currentTimeMillis(),
-                rawText = clean,
-                allowPhoneSpeakerFallback = true
-            )
         }
     }
 
     private val bandDisconnectKillListener: () -> Unit = {
-        bandTapHandler.post {
+        val runImmediateKill = Runnable {
             val runtimeSnapshotNow = AgentRuntimeState.state.value
             val existingSession = activeLoopSession
             val runtimeStatus = runtimeSnapshotNow.status
@@ -269,6 +254,11 @@ class TapMindAgentService : Service() {
                 serviceFallbackHudOverlay.hide(explicitUserClose = false)
             }
         }
+        if (android.os.Looper.myLooper() == bandTapHandler.looper) {
+            runImmediateKill.run()
+        } else {
+            bandTapHandler.postAtFrontOfQueue(runImmediateKill)
+        }
     }
     private val bandAuthorizedConnectListener: () -> Unit = {
         bandTapHandler.post {
@@ -333,11 +323,6 @@ class TapMindAgentService : Service() {
         val hasAuthorizedBandOut = bandManager.findAuthorizedBluetoothOutputDevice() != null
         if (hasAuthorizedBandOut) {
             voiceController.speakDevanagariNonBlocking(cleanSpoken, flushQueue = false)
-        } else if (st.isNormalModeTestingBypassEnabled || !bandManager.state.value.hardwareLockEnabled) {
-            ttsEngine.enqueueStatusNarration(
-                rawText = cleanSpoken,
-                allowPhoneSpeakerFallback = true
-            )
         }
     }
 
@@ -2556,15 +2541,6 @@ class TapMindAgentService : Service() {
                         languageTag = result.spokenLanguageTag,
                         flushQueue = true
                     )
-                } else if (AgentRuntimeState.state.value.isNormalModeTestingBypassEnabled &&
-                    !AgentRuntimeState.state.value.isVoiceMuted &&
-                    result.spokenText.isNotBlank()
-                ) {
-                    GeminiMaleVoiceTtsEngine.getInstance(applicationContext).speakMessage(
-                        messageId = System.currentTimeMillis(),
-                        rawText = result.spokenText,
-                        allowPhoneSpeakerFallback = true
-                    )
                 }
             } catch (e: CancellationException) {
                 GeminiMaleVoiceTtsEngine.getInstance(applicationContext).clearStatusNarrationQueue(stopIfNarrating = true)
@@ -2585,16 +2561,8 @@ class TapMindAgentService : Service() {
                 }
                 val stErr = AgentRuntimeState.state.value
                 val hasBtErr = bandManager.findAuthorizedBluetoothOutputDevice() != null
-                if (!stErr.isVoiceMuted) {
-                    if (hasBtErr) {
-                        voiceController.speakDevanagariNonBlocking(errHindi, flushQueue = true)
-                    } else if (stErr.isNormalModeTestingBypassEnabled || !bandManager.state.value.hardwareLockEnabled) {
-                        ttsEngine.speakMessage(
-                            messageId = System.currentTimeMillis(),
-                            rawText = errHindi,
-                            allowPhoneSpeakerFallback = true
-                        )
-                    }
+                if (!stErr.isVoiceMuted && hasBtErr) {
+                    voiceController.speakDevanagariNonBlocking(errHindi, flushQueue = true)
                 }
             } finally {
                 AgentRuntimeState.update {

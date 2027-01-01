@@ -125,18 +125,11 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
             return
         }
         cancelPendingDisconnectKillCheck()
-        val confirmTask = Runnable {
-            pendingDisconnectConfirmRunnable = null
-            syncConnectedProfileAddresses()
-            val latest = refreshState()
-            if (!latest.isAudioOutputPermitted) {
-                triggerEmergencyDisconnectKillSwitch()
-            } else {
-                Log.i(TAG, "Transient Bluetooth blip recovered within ${DISCONNECT_CONFIRM_DELAY_MS}ms — keeping task active.")
-            }
+        syncConnectedProfileAddresses()
+        val latest = refreshState()
+        if (!latest.isAudioOutputPermitted) {
+            triggerEmergencyDisconnectKillSwitch()
         }
-        pendingDisconnectConfirmRunnable = confirmTask
-        mainHandler.postDelayed(confirmTask, DISCONNECT_CONFIRM_DELAY_MS)
     }
 
     private val profileServiceListener = object : BluetoothProfile.ServiceListener {
@@ -336,7 +329,35 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
             }.onFailure { e ->
                 Log.w(TAG, "Failed to register Bluetooth BroadcastReceiver: ${e.message}")
             }
+            startHighFrequencyBandWatchdog()
         }
+    }
+
+    private val watchdogRunnable = object : Runnable {
+        override fun run() {
+            runCatching {
+                val wasAuthorized = _state.value.isAuthorizedBandConnected
+                val wasPermitted = _state.value.isAudioOutputPermitted
+                syncConnectedProfileAddresses()
+                val updated = refreshState()
+                if (wasPermitted && !updated.isAudioOutputPermitted) {
+                    triggerEmergencyDisconnectKillSwitch()
+                } else if (!wasAuthorized && updated.isAuthorizedBandConnected) {
+                    notifyAuthorizedConnected()
+                }
+            }
+            mainHandler.postDelayed(this, BAND_WATCHDOG_INTERVAL_MS)
+        }
+    }
+
+    @Volatile
+    private var isWatchdogRunning = false
+
+    private fun startHighFrequencyBandWatchdog() {
+        if (isWatchdogRunning) return
+        isWatchdogRunning = true
+        mainHandler.removeCallbacks(watchdogRunnable)
+        mainHandler.postDelayed(watchdogRunnable, BAND_WATCHDOG_INTERVAL_MS)
     }
 
     fun hasBluetoothConnectPermission(): Boolean {
@@ -848,7 +869,8 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
 
     companion object {
         private const val TAG = "TapMindBandMgr"
-        private const val DISCONNECT_CONFIRM_DELAY_MS = 2_500L
+        private const val DISCONNECT_CONFIRM_DELAY_MS = 0L
+        private const val BAND_WATCHDOG_INTERVAL_MS = 100L
         private const val PREFS_NAME = "tapmind_smart_band_prefs"
         private const val KEY_AUTH_BAND_NAME = "authorized_band_name"
         private const val KEY_AUTH_BAND_ADDRESS = "authorized_band_address"
