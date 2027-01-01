@@ -398,35 +398,54 @@ object TapMindMusicCatalogClient {
 
         val exactSongPhrase = parsed.songTitleTokens.joinToString(" ")
         if (exactSongPhrase.isNotBlank()) {
+            val titleWithoutParens = titleNorm
+                .replace(Regex("\\([^)]*\\)"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
             when {
-                titleNorm == exactSongPhrase -> score += 160
-                titleNorm.contains(exactSongPhrase) -> score += 125
-                combinedNorm.contains(exactSongPhrase) -> score += 80
+                titleNorm == exactSongPhrase || titleWithoutParens == exactSongPhrase -> score += 260
+                titleNorm.startsWith("$exactSongPhrase ") || titleWithoutParens.startsWith("$exactSongPhrase ") -> score += 210
+                titleNorm.contains(exactSongPhrase) -> score += 170
+                combinedNorm.contains(exactSongPhrase) -> score += 90
             }
         } else if (parsed.cleanedQuery.isNotBlank() && titleNorm.contains(parsed.cleanedQuery)) {
-            score += 100
+            score += 110
         }
 
-        // Song title token coverage
+        // Song title token coverage (strictly penalize unrelated songs when user named a specific title)
         if (parsed.songTitleTokens.isNotEmpty()) {
-            val matchedInTitle = parsed.songTitleTokens.count { titleNorm.contains(it) }
-            val matchedAnywhere = parsed.songTitleTokens.count { combinedNorm.contains(it) }
-            score += matchedInTitle * 42
-            score += (matchedAnywhere - matchedInTitle).coerceAtLeast(0) * 18
-            if (matchedInTitle == parsed.songTitleTokens.size) {
-                score += 65
+            val titleTokenSet = titleNorm.split(Regex("\\s+")).filter { it.isNotBlank() }.toSet()
+            val exactWordInTitle = parsed.songTitleTokens.count { tok ->
+                tok in titleTokenSet || (tok.length >= 4 && titleNorm.contains(tok))
+            }
+            val matchedAnywhere = parsed.songTitleTokens.count { tok -> combinedNorm.contains(tok) }
+            score += exactWordInTitle * 55
+            score += (matchedAnywhere - exactWordInTitle).coerceAtLeast(0) * 14
+            if (exactWordInTitle == parsed.songTitleTokens.size) {
+                score += 100
+                // Slight bonus when the track title is concise and focused on the requested song
+                val extraTitleWords = (titleTokenSet.size - parsed.songTitleTokens.size).coerceAtLeast(0)
+                score -= (extraTitleWords * 4).coerceAtMost(24)
             } else if (matchedAnywhere == parsed.songTitleTokens.size) {
-                score += 35
+                score += 40
+            } else if (exactWordInTitle == 0) {
+                score -= 90
             }
         }
 
         // Artist match
         if (parsed.matchedArtistPhrase.isNotBlank()) {
-            if (artistNorm.contains(parsed.matchedArtistPhrase) || titleNorm.contains(parsed.matchedArtistPhrase)) {
-                score += 60
+            val hasFullArtist = artistNorm.contains(parsed.matchedArtistPhrase) ||
+                titleNorm.contains(parsed.matchedArtistPhrase)
+            if (hasFullArtist) {
+                score += 85
             } else {
                 val artistHits = parsed.artistTokens.count { combinedNorm.contains(it) }
-                score += artistHits * 25
+                if (artistHits > 0) {
+                    score += artistHits * 30
+                } else if (parsed.hasSpecificSongName) {
+                    score -= 20
+                }
             }
         }
 
@@ -451,11 +470,18 @@ object TapMindMusicCatalogClient {
             }
         }
 
-        // Penalize karaoke/lecture/podcast/ringtone unless explicitly requested
+        // Penalize karaoke/lecture/podcast/ringtone/cover/8d/slowed unless explicitly requested
         val wantsNegativeTerm = parsed.allQueryTokens.any { it in NEGATIVE_NON_SONG_WORDS }
         if (!wantsNegativeTerm) {
             if (NEGATIVE_NON_SONG_WORDS.any { combinedNorm.contains(it) }) {
-                score -= 55
+                score -= 70
+            }
+        }
+        val remixTerms = setOf("remix", "lofi", "slowed", "reverb", "cover", "instrumental", "8d", "karaoke", "status", "ringtone")
+        val wantsRemixVariant = parsed.allQueryTokens.any { it in remixTerms }
+        if (!wantsRemixVariant && parsed.hasSpecificSongName) {
+            if (remixTerms.any { term -> titleNorm.contains(term) }) {
+                score -= 25
             }
         }
 
@@ -471,16 +497,24 @@ object TapMindMusicCatalogClient {
             return scoreTrackAgainstCriteria(topTrack, parsed) >= 35
         }
         val titleNorm = normalizeMusicQueryText(topTrack.title)
-        val combinedNorm = "$titleNorm ${normalizeMusicQueryText(topTrack.artist)} ${normalizeMusicQueryText(topTrack.criteriaTags)}"
+        val artistNorm = normalizeMusicQueryText(topTrack.artist)
         val phrase = parsed.songTitleTokens.joinToString(" ")
-        if (phrase.length >= 3 && titleNorm.contains(phrase)) return true
-        val hitsInTitle = parsed.songTitleTokens.count { titleNorm.contains(it) }
-        val hitsAnywhere = parsed.songTitleTokens.count { combinedNorm.contains(it) }
+        val titleTokenSet = titleNorm.split(Regex("\\s+")).filter { it.isNotBlank() }.toSet()
+        val hasArtistOk = parsed.matchedArtistPhrase.isBlank() ||
+            artistNorm.contains(parsed.matchedArtistPhrase) ||
+            titleNorm.contains(parsed.matchedArtistPhrase) ||
+            parsed.artistTokens.any { artistNorm.contains(it) || titleNorm.contains(it) }
+
+        if (phrase.length >= 3 && titleNorm.contains(phrase)) {
+            return if (parsed.matchedArtistPhrase.isBlank()) true else hasArtistOk
+        }
+        val hitsInTitle = parsed.songTitleTokens.count { tok ->
+            tok in titleTokenSet || (tok.length >= 4 && titleNorm.contains(tok))
+        }
         return if (parsed.songTitleTokens.size == 1) {
-            hitsInTitle == 1
+            hitsInTitle == 1 && hasArtistOk
         } else {
-            hitsAnywhere == parsed.songTitleTokens.size ||
-                (hitsInTitle * 2 >= parsed.songTitleTokens.size && scoreTrackAgainstCriteria(topTrack, parsed) >= 90)
+            hitsInTitle == parsed.songTitleTokens.size && hasArtistOk
         }
     }
 
@@ -533,27 +567,54 @@ object TapMindMusicCatalogClient {
 
         // 2. Primary Search (Exact Song + Criteria across Archive & Audius)
         val seedQuery = parsed.cleanedQuery.ifBlank { rawQuery.trim() }
-        val primaryHits = fetchAndRankSingleQuery(
-            queryText = seedQuery,
-            parsed = parsed,
-            limit = limit
-        )
-        val primaryTop = primaryHits.firstOrNull()
-        val hasExactPrimary = isStrongExactMatch(primaryTop, parsed)
-        val topScore = primaryTop?.let { scoreTrackAgainstCriteria(it, parsed) } ?: Int.MIN_VALUE
+        val exactPool = ArrayList<TapMindMusicTrack>()
+        val exactSearchQueries = LinkedHashSet<String>()
+        exactSearchQueries.add(seedQuery)
+        if (parsed.hasSpecificSongName) {
+            val titleOnly = parsed.songTitleTokens.joinToString(" ").trim()
+            if (parsed.matchedArtistPhrase.isNotBlank() && titleOnly.isNotBlank()) {
+                exactSearchQueries.add("$titleOnly ${parsed.matchedArtistPhrase}")
+            }
+            if (titleOnly.isNotBlank()) {
+                exactSearchQueries.add(titleOnly)
+            }
+            if (rawQuery.trim().isNotBlank()) {
+                exactSearchQueries.add(rawQuery.trim())
+            }
+        }
 
-        if (primaryHits.isNotEmpty() && (hasExactPrimary || (!parsed.hasSpecificSongName && topScore >= 25))) {
-            return@withContext MusicSearchOutcome(
-                tracks = primaryHits,
-                matchType = if (parsed.hasSpecificSongName) MusicMatchType.EXACT_MATCH else MusicMatchType.CRITERIA_MATCH,
-                parsedQuery = parsed,
-                criteriaSummary = parsed.criteriaSummary
+        for (eq in exactSearchQueries.take(3)) {
+            val hits = fetchAndRankSingleQuery(
+                queryText = eq,
+                parsed = parsed,
+                limit = limit
             )
+            exactPool.addAll(hits)
+            val rankedNow = rankAndDedupeTracks(exactPool, parsed, limit)
+            val topNow = rankedNow.firstOrNull()
+            if (isStrongExactMatch(topNow, parsed)) {
+                return@withContext MusicSearchOutcome(
+                    tracks = rankedNow,
+                    matchType = if (parsed.hasSpecificSongName) MusicMatchType.EXACT_MATCH else MusicMatchType.CRITERIA_MATCH,
+                    parsedQuery = parsed,
+                    criteriaSummary = parsed.criteriaSummary
+                )
+            }
+            if (!parsed.hasSpecificSongName && rankedNow.isNotEmpty() &&
+                scoreTrackAgainstCriteria(topNow!!, parsed) >= 25
+            ) {
+                return@withContext MusicSearchOutcome(
+                    tracks = rankedNow,
+                    matchType = MusicMatchType.CRITERIA_MATCH,
+                    parsedQuery = parsed,
+                    criteriaSummary = parsed.criteriaSummary
+                )
+            }
         }
 
         // 3. Progressive Same-Criteria Fallback when exact song wasn't found or scored weakly
         val fallbackPool = ArrayList<TapMindMusicTrack>()
-        fallbackPool.addAll(primaryHits)
+        fallbackPool.addAll(exactPool)
         val fallbackQueries = buildCriteriaFallbackQueries(parsed)
         for (fbQuery in fallbackQueries.take(3)) {
             val fbHits = fetchAndRankSingleQuery(
@@ -572,7 +633,7 @@ object TapMindMusicCatalogClient {
                     criteriaSummary = parsed.criteriaSummary
                 )
             }
-            if (rankedSoFar.size >= 4 && (bestSoFar?.let { scoreTrackAgainstCriteria(it, parsed) } ?: 0) >= 25) {
+            if (rankedSoFar.size >= 4 && (bestSoFar?.let { scoreTrackAgainstCriteria(it, parsed) } ?: 0) >= 35) {
                 return@withContext MusicSearchOutcome(
                     tracks = rankedSoFar,
                     matchType = if (parsed.hasSpecificSongName) {
@@ -799,7 +860,7 @@ object TapMindMusicCatalogClient {
             val candidates = parseArchiveSearchJson(searchBody)
             if (candidates.isEmpty()) return@coroutineScope emptyList()
 
-            val maxItemsToFetch = candidates.take(8)
+            val maxItemsToFetch = if (queryTokens.isNotEmpty()) candidates.take(12) else candidates.take(8)
             val perItemTracks = maxItemsToFetch.map { item ->
                 async(Dispatchers.IO) {
                     val metaUrl = "https://archive.org/metadata/${item.identifier}/files"
@@ -816,7 +877,7 @@ object TapMindMusicCatalogClient {
                     }.getOrDefault("")
                     val files = pickPlayableArchiveFiles(
                         rawFilesMetaJson = metaBody,
-                        maxPerItem = 3,
+                        maxPerItem = if (queryTokens.isNotEmpty()) 5 else 3,
                         queryTokens = queryTokens,
                         rawQueryPhrase = rawQueryPhrase
                     )

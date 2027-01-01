@@ -271,10 +271,11 @@ class TapMindVirtualBrowserManager private constructor(context: Context) {
         }
 
         if (navTriggered) {
-            withTimeoutOrNull(4_500L) {
+            val waitCap = if (act == "click") 2_200L else 4_500L
+            withTimeoutOrNull(waitCap) {
                 waiter.await()
             }
-            delay(500L)
+            delay(350L)
         }
         _uiState.update { it.copy(stepCount = it.stepCount + 1, lastActionSummary = actionSummary) }
         inspectDomSnapshotOnMain(wv, actionNote = actionSummary)

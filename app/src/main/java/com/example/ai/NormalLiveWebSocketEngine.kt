@@ -98,11 +98,13 @@ class NormalLiveWebSocketEngine(
                 appendLine("APP: Real tools are active inside TapMind. Never say you cannot control the phone, never mention sign-in or <ElicitationsGroup>. If native tool_calls is unavailable, emit `<tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>`.")
             }
             appendLine("TOOLS (never fake actions without calling):")
-            appendLine("- `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)`: live news, scores, weather, prices, facts.")
+            appendLine("- `${TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH}(query)`: fast live news, scores, weather, prices, facts.")
+            appendLine("- `${TapMindLiveGoogleSearchEngine.TOOL_NAME_DEEP_RESEARCH}(topic, sub_queries)`: MANDATORY whenever user asks for 'deep research', detailed research, full comparison, or research across online websites. Reads multiple websites thoroughly, then write a detailed structured report with sources.")
+            appendLine("- `set_thinking_level(level, reason)`: dynamically adjust your own thinking depth (`default`, `medium`, `max`) based on task difficulty — no hardcoding.")
             appendLine("- `app_control(category, action, ...)`: recording, notes_pdf, sos, documents, band, memory_fields, music (play_music, search_music, download_music, pause_music, resume_music, stop_music, next_track, previous_track, list_offline_music, delete_offline_music, music_status), mode_nav (dispatch_to_task_mode, update_running_task, switch_to_task_mode, switch_to_normal_mode, open_app_tab, switch_translator, set_activation_mode, set_wake_word, new_normal_chat), direct_system (`direct_system_api` JSON: volume/brightness/dnd/ringer/torch/media/clipboard/info — never open Settings app), screen_highlight, utility (time/date/battery/timer/stop_alarm).")
-            appendLine("MUSIC RULE (STRICT): Whenever user asks to play/download/find ANY song, singer, bhajan, mood, or genre, ALWAYS call `app_control(category=\"music\", action=\"play_music\", query=\"<clean Romanized song title/keywords>\", artist=\"<optional singer>\", criteria=\"<optional mood/genre/era/language e.g. hindi sad, punjabi, bhajan, 90s romantic, lofi>\")` inside TapMind — NEVER dispatch music to YouTube/Task Mode unless user explicitly asks for YouTube app! Report the exact track returned by the tool.")
+            appendLine("MUSIC RULE (STRICT): Whenever user asks to play/download/find ANY song, singer, bhajan, mood, or genre, ALWAYS call `app_control(category=\"music\", action=\"play_music\", query=\"<EXACT clean Romanized song title ONLY>\", artist=\"<exact singer name if stated>\", criteria=\"<optional mood/genre/era/language>\")` inside TapMind — NEVER guess a different song and NEVER dispatch music to YouTube/Task Mode unless user explicitly asks for YouTube app! Report honestly whether the exact requested track or a criteria match was played.")
             appendLine("- `save_memory(key, value)`: save lasting user facts.")
-            appendLine("TASK HANDOFF: For phone app automation (WhatsApp, Chrome, calls, messages, WiFi/BT, or explicit YouTube), call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=<goal, app, details>, label=<short title>)` — Gemini 4 Live executes it directly.")
+            appendLine("TASK HANDOFF: For phone app automation (WhatsApp, Chrome, calls, messages, WiFi/BT, Virtual Browser, or explicit YouTube), call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=<goal, app, details>, label=<short title>)` — Gemini 4 Live executes it directly.")
             if (activeRunningTaskContext.isNotBlank()) {
                 appendLine("RUNNING_TASK: ${activeRunningTaskContext.take(180)}")
             }
@@ -275,16 +277,22 @@ class NormalLiveWebSocketEngine(
                     val endpointToolsKey = "${endpoint.baseUrl.lowercase()}|${modelId.lowercase()}"
                     var allowTools = toolsArray != null && endpointToolsKey !in normalEndpointsWithoutTools
                     var includeTemperature = true
+                    var selectedThinkingLevel = com.example.agent.AiThinkingLevel.DEFAULT
+                    var includeReasoningEffort = false
+                    var emptyRetryCount = 0
                     var lastSearchRes: LiveGoogleSearchResult? = null
                     var compactSearchRetried = false
                     val searchToolMessageIndices = mutableListOf<Int>()
 
-                    for (round in 0..3) {
+                    for (round in 0..4) {
                         val reqBody = JSONObject().apply {
                             put("model", modelId)
                             put("messages", messages)
                             if (includeTemperature) {
                                 put("temperature", temperature)
+                            }
+                            if (includeReasoningEffort && selectedThinkingLevel != com.example.agent.AiThinkingLevel.DEFAULT) {
+                                put("reasoning_effort", selectedThinkingLevel.reasoningEffort)
                             }
                             put("stream", false)
                             if (allowTools && toolsArray != null) {
@@ -337,7 +345,11 @@ class NormalLiveWebSocketEngine(
                                 allowTools = false
                                 continue
                             }
-                            // Some reasoning models/proxies on Custom Base URL reject custom temperature values
+                            // Some reasoning models/proxies reject custom temperature or reasoning_effort values
+                            if (includeReasoningEffort && httpErr.statusCode in setOf(400, 422)) {
+                                includeReasoningEffort = false
+                                continue
+                            }
                             if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL &&
                                 !allowTools &&
                                 includeTemperature &&
@@ -433,6 +445,59 @@ class NormalLiveWebSocketEngine(
                                 }.getOrDefault(JSONObject())
 
                                 val toolResultJson = when {
+                                    callName == TapMindLiveGoogleSearchEngine.TOOL_NAME_DEEP_RESEARCH -> {
+                                        val topic = argsObj.optString("topic").trim()
+                                            .ifBlank { argsObj.optString("query").trim() }
+                                            .ifBlank { cleanInput }
+                                        val subQueriesArr = argsObj.optJSONArray("sub_queries")
+                                        val subQueries = if (subQueriesArr != null) {
+                                            (0 until subQueriesArr.length())
+                                                .map { idx -> subQueriesArr.optString(idx).trim() }
+                                                .filter { it.isNotBlank() }
+                                        } else emptyList()
+                                        activeTurnUsedGoogleSearch = true
+                                        ranWebSearchThisRound = true
+                                        selectedThinkingLevel = com.example.agent.AiThinkingLevel.MAX
+                                        com.example.agent.AgentRuntimeState.setCurrentAiThinkingLevel(selectedThinkingLevel)
+                                        onLiveSearchStatus?.invoke("🔬 Deep Research: $topic...")
+                                        runCatching { onPartialText("🔬 Deep Research कर रहा हूँ: \"$topic\" (multiple websites reading)...") }
+                                        val researchRes = withTimeoutOrNull(26_000L) {
+                                            TapMindLiveGoogleSearchEngine.deepResearchOnline(
+                                                topic = topic,
+                                                subQueries = subQueries,
+                                                maxPagesToFetch = 5
+                                            )
+                                        } ?: LiveGoogleSearchResult(
+                                            query = topic,
+                                            summaryText = "Deep research timed out after reading available sources.",
+                                            succeeded = false,
+                                            groundedViaWeb = false
+                                        )
+                                        lastSearchRes = researchRes
+                                        activeTurnSearchSucceeded = researchRes.succeeded && researchRes.groundedViaWeb
+                                        onLiveSearchStatus?.invoke("")
+                                        JSONObject()
+                                            .put("status", if (researchRes.succeeded) "ok" else "error")
+                                            .put("topic", topic)
+                                            .put("sources", JSONArray(researchRes.sources))
+                                            .put("research_report_data", researchRes.toToolPayloadText(maxChars = 6800))
+                                            .put("instruction", "Synthesize a thorough, well-structured, factual detailed answer citing the websites/sources above.")
+                                            .toString()
+                                    }
+
+                                    callName == "set_thinking_level" -> {
+                                        val requestedRaw = argsObj.optString("level").trim()
+                                        val reason = argsObj.optString("reason").trim()
+                                        selectedThinkingLevel = com.example.agent.AiThinkingLevel.fromRaw(requestedRaw)
+                                        includeReasoningEffort = selectedThinkingLevel != com.example.agent.AiThinkingLevel.DEFAULT
+                                        com.example.agent.AgentRuntimeState.setCurrentAiThinkingLevel(selectedThinkingLevel)
+                                        JSONObject()
+                                            .put("status", "ok")
+                                            .put("level", selectedThinkingLevel.label)
+                                            .put("reason", reason)
+                                            .toString()
+                                    }
+
                                     callName == TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH ||
                                         callName == "google_search" -> {
                                         val query = argsObj.optString("query").trim().ifBlank { cleanInput }
@@ -569,10 +634,40 @@ class NormalLiveWebSocketEngine(
                             continue
                         }
 
-                        finalRawText = TapMindDirectAiFallback.cleanBaseUrlAssistantText(
-                            rawText = parsed.text,
-                            allowedToolNames = NORMAL_EMBEDDED_TOOL_NAMES
+                        val candidateText = TapMindDirectAiFallback.sanitizeAiText(
+                            TapMindDirectAiFallback.cleanBaseUrlAssistantText(
+                                rawText = parsed.text,
+                                allowedToolNames = NORMAL_EMBEDDED_TOOL_NAMES
+                            )
                         )
+                        if (candidateText.isNotBlank()) {
+                            finalRawText = candidateText
+                            break
+                        }
+                        // Anti-empty/null retry ladder (never surface Empty response error to user)
+                        emptyRetryCount++
+                        if (allowTools) {
+                            Log.w(TAG, "$activeProviderName ($modelId) returned blank/null with tools; retrying cleanly without tools")
+                            allowTools = false
+                            continue
+                        }
+                        if (includeReasoningEffort) {
+                            includeReasoningEffort = false
+                            continue
+                        }
+                        if (includeTemperature) {
+                            includeTemperature = false
+                            continue
+                        }
+                        if (emptyRetryCount <= 2) {
+                            Log.w(TAG, "$activeProviderName ($modelId) returned blank/null; retry #$emptyRetryCount with plain prompt")
+                            messages.put(
+                                JSONObject()
+                                    .put("role", "user")
+                                    .put("content", "Please reply directly and clearly in plain text to: $cleanInput")
+                            )
+                            continue
+                        }
                         break
                     }
 
@@ -580,7 +675,11 @@ class NormalLiveWebSocketEngine(
                         if (lastSearchRes != null && lastSearchRes.succeeded && lastSearchRes.summaryText.isNotBlank()) {
                             finalRawText = lastSearchRes.summaryText
                         } else {
-                            throw IOException("Empty response from $activeProviderName ($modelId)")
+                            // Try next API key if available before giving a clean friendly fallback
+                            if (apiKey != orderedKeys.last()) {
+                                continue
+                            }
+                            finalRawText = "माफ़ कीजिए, अभी सर्वर से साफ़ जवाब नहीं मिला। कृपया एक बार दोबारा बोलें या लिखें।"
                         }
                     }
 
@@ -623,6 +722,54 @@ class NormalLiveWebSocketEngine(
         onPartialText: (String) -> Unit
     ): Pair<String, LiveGoogleSearchResult?> {
         return when {
+            callName == TapMindLiveGoogleSearchEngine.TOOL_NAME_DEEP_RESEARCH -> {
+                val topic = argsObj.optString("topic").trim()
+                    .ifBlank { argsObj.optString("query").trim() }
+                    .ifBlank { cleanInput }
+                val subQueriesArr = argsObj.optJSONArray("sub_queries")
+                val subQueries = if (subQueriesArr != null) {
+                    (0 until subQueriesArr.length())
+                        .map { idx -> subQueriesArr.optString(idx).trim() }
+                        .filter { it.isNotBlank() }
+                } else emptyList()
+                activeTurnUsedGoogleSearch = true
+                com.example.agent.AgentRuntimeState.setCurrentAiThinkingLevel(com.example.agent.AiThinkingLevel.MAX)
+                onLiveSearchStatus?.invoke("🔬 Deep Research: $topic...")
+                runCatching { onPartialText("🔬 Deep Research कर रहा हूँ: \"$topic\" (multiple websites reading)...") }
+                val researchRes = withTimeoutOrNull(26_000L) {
+                    TapMindLiveGoogleSearchEngine.deepResearchOnline(
+                        topic = topic,
+                        subQueries = subQueries,
+                        maxPagesToFetch = 5
+                    )
+                } ?: LiveGoogleSearchResult(
+                    query = topic,
+                    summaryText = "Deep research timed out after reading available sources.",
+                    succeeded = false,
+                    groundedViaWeb = false
+                )
+                activeTurnSearchSucceeded = researchRes.succeeded && researchRes.groundedViaWeb
+                onLiveSearchStatus?.invoke("")
+                val payload = JSONObject()
+                    .put("status", if (researchRes.succeeded) "ok" else "error")
+                    .put("topic", topic)
+                    .put("sources", JSONArray(researchRes.sources))
+                    .put("research_report_data", researchRes.toToolPayloadText(maxChars = 6800))
+                    .put("instruction", "Synthesize a thorough, well-structured, factual detailed answer citing the websites/sources above.")
+                    .toString()
+                payload to researchRes
+            }
+
+            callName == "set_thinking_level" -> {
+                val level = com.example.agent.AiThinkingLevel.fromRaw(argsObj.optString("level"))
+                com.example.agent.AgentRuntimeState.setCurrentAiThinkingLevel(level)
+                JSONObject()
+                    .put("status", "ok")
+                    .put("level", level.label)
+                    .put("reason", argsObj.optString("reason").trim())
+                    .toString() to null
+            }
+
             callName == TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH ||
                 callName == "google_search" -> {
                 val query = argsObj.optString("query").trim().ifBlank { cleanInput }
@@ -771,9 +918,11 @@ class NormalLiveWebSocketEngine(
                 )
                 var finalRawText = ""
                 var allowTools = geminiTools != null
+                var allowThinkingConfig = true
                 var lastSearchRes: LiveGoogleSearchResult? = null
 
                 for (round in 0..3) {
+                    val currentThinking = com.example.agent.AgentRuntimeState.state.value.currentAiThinkingLevel
                     val reqBody = JSONObject().apply {
                         if (systemPrompt.isNotBlank()) {
                             put(
@@ -782,7 +931,14 @@ class NormalLiveWebSocketEngine(
                             )
                         }
                         put("contents", contents)
-                        put("generationConfig", JSONObject().put("temperature", temperature))
+                        val genCfg = JSONObject().put("temperature", temperature)
+                        if (allowThinkingConfig) {
+                            genCfg.put(
+                                "thinkingConfig",
+                                JSONObject().put("thinkingBudget", currentThinking.geminiThinkingBudget)
+                            )
+                        }
+                        put("generationConfig", genCfg)
                         if (allowTools && geminiTools != null) {
                             put("tools", geminiTools)
                         }
@@ -814,6 +970,14 @@ class NormalLiveWebSocketEngine(
                                 }
                                 continue
                             }
+                        }
+                        if (allowThinkingConfig &&
+                            httpErr.statusCode == 400 &&
+                            httpErr.rawBody.contains("thinking", ignoreCase = true)
+                        ) {
+                            Log.w(TAG, "$activeProviderName model $modelId rejected thinkingConfig; retrying cleanly without it")
+                            allowThinkingConfig = false
+                            continue
                         }
                         if (allowTools &&
                             httpErr.statusCode == 400 &&
@@ -879,15 +1043,28 @@ class NormalLiveWebSocketEngine(
                         continue
                     }
 
-                    finalRawText = parsed.text
+                    val candidateGemini = TapMindDirectAiFallback.sanitizeAiText(parsed.text)
+                    if (candidateGemini.isNotBlank()) {
+                        finalRawText = candidateGemini
+                        break
+                    }
+                    if (allowTools) {
+                        allowTools = false
+                        continue
+                    }
+                    if (round < 3) {
+                        continue
+                    }
                     break
                 }
 
                 if (finalRawText.isBlank()) {
                     if (lastSearchRes != null && lastSearchRes.succeeded && lastSearchRes.summaryText.isNotBlank()) {
                         finalRawText = lastSearchRes.summaryText
+                    } else if (apiKey != orderedKeys.last()) {
+                        continue
                     } else {
-                        throw IOException("Empty response from $activeProviderName ($modelId)")
+                        finalRawText = "माफ़ कीजिए, अभी सर्वर से साफ़ जवाब नहीं मिला। कृपया एक बार दोबारा बोलें या लिखें।"
                     }
                 }
 
@@ -971,6 +1148,8 @@ class NormalLiveWebSocketEngine(
         private val normalEndpointsWithoutTools = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         internal val NORMAL_EMBEDDED_TOOL_NAMES = setOf(
             TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH,
+            TapMindLiveGoogleSearchEngine.TOOL_NAME_DEEP_RESEARCH,
+            "set_thinking_level",
             "google_search",
             "app_control",
             "phone_utility",
@@ -1047,6 +1226,72 @@ class NormalLiveWebSocketEngine(
                                             )
                                         )
                                         .put("required", JSONArray().put("query"))
+                                )
+                        )
+                )
+                .put(
+                    JSONObject()
+                        .put("type", "function")
+                        .put(
+                            "function",
+                            JSONObject()
+                                .put("name", TapMindLiveGoogleSearchEngine.TOOL_NAME_DEEP_RESEARCH)
+                                .put(
+                                    "description",
+                                    "Perform thorough Deep Research across multiple online websites (reads full webpage articles + Google News + DuckDuckGo + Bing News) whenever user asks for deep research, detailed online research, or full comparison."
+                                )
+                                .put(
+                                    "parameters",
+                                    JSONObject()
+                                        .put("type", "object")
+                                        .put(
+                                            "properties",
+                                            JSONObject()
+                                                .put(
+                                                    "topic",
+                                                    JSONObject()
+                                                        .put("type", "string")
+                                                        .put("description", "Main research topic in English")
+                                                )
+                                                .put(
+                                                    "sub_queries",
+                                                    JSONObject()
+                                                        .put("type", "array")
+                                                        .put("items", JSONObject().put("type", "string"))
+                                                        .put("description", "Optional 2-3 focused sub-queries to research across sites")
+                                                )
+                                        )
+                                        .put("required", JSONArray().put("topic"))
+                                )
+                        )
+                )
+                .put(
+                    JSONObject()
+                        .put("type", "function")
+                        .put(
+                            "function",
+                            JSONObject()
+                                .put("name", "set_thinking_level")
+                                .put(
+                                    "description",
+                                    "Dynamically adjust your own reasoning depth based on query complexity (default, medium, max). Zero hardcoding."
+                                )
+                                .put(
+                                    "parameters",
+                                    JSONObject()
+                                        .put("type", "object")
+                                        .put(
+                                            "properties",
+                                            JSONObject()
+                                                .put(
+                                                    "level",
+                                                    JSONObject()
+                                                        .put("type", "string")
+                                                        .put("enum", JSONArray(listOf("default", "medium", "max")))
+                                                )
+                                                .put("reason", JSONObject().put("type", "string"))
+                                        )
+                                        .put("required", JSONArray().put("level"))
                                 )
                         )
                 )

@@ -40,6 +40,10 @@
     <string name="screen_highlighter_off_desc">OFF: Visual screen highlight markers disabled</string>
     <string name="demo_max_quick_badge_on">Demo Max ON</string>
     <string name="demo_max_quick_badge_off">Demo Max</string>
+    <string name="vision_power_title">AI Vision Power (On-Demand)</string>
+    <string name="vision_power_on_desc">ON: AI can capture screenshots ONLY when genuinely needed</string>
+    <string name="vision_power_off_desc">OFF (Fastest): Pure text/UI speed mode — zero screenshot overhead</string>
+    <string name="settings_quick_controls_title">Quick Controls &amp; Top Actions</string>
     <string name="task_submode_plan_label">Plan Mode</string>
     <string name="task_submode_execute_label">Execute Mode</string>
     <string name="task_start_execute_cta">Start Execute ▶</string>

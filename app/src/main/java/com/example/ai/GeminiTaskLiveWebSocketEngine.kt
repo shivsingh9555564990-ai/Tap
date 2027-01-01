@@ -1089,12 +1089,25 @@ class GeminiTaskLiveWebSocketEngine(
             }
 
             "inspect_screen_vision" -> {
+                if (!com.example.agent.AgentRuntimeState.state.value.isVisionPowerEnabled) {
+                    "Vision Power is currently OFF in Settings for maximum speed. Rely on the UI JSON tree, DOM snapshot, or web_search_live instead." to null
+                } else {
+                    val reason = (call.args["reason"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                    onSkillStatus?.invoke("SKILL • VISION", reason.ifBlank { "Inspecting live screen..." })
+                    val pair = runCatching { onInspectScreenVision?.invoke(reason) }.getOrNull()
+                    val bmp = pair?.first
+                    val summary = pair?.second.orEmpty().ifBlank { "Live screenshot captured and attached." }
+                    summary.take(4000) to bmp
+                }
+            }
+
+            "set_thinking_level" -> {
+                val rawLevel = (call.args["level"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 val reason = (call.args["reason"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-                onSkillStatus?.invoke("SKILL • VISION", reason.ifBlank { "Inspecting live screen..." })
-                val pair = runCatching { onInspectScreenVision?.invoke(reason) }.getOrNull()
-                val bmp = pair?.first
-                val summary = pair?.second.orEmpty().ifBlank { "Live screenshot captured and attached." }
-                summary.take(4000) to bmp
+                val level = com.example.agent.AiThinkingLevel.fromRaw(rawLevel)
+                com.example.agent.AgentRuntimeState.setCurrentAiThinkingLevel(level)
+                onSkillStatus?.invoke("THINKING • ${level.label.uppercase()}", reason.ifBlank { "Adjusted reasoning depth" })
+                "Thinking level adjusted dynamically to ${level.label} (budget=${level.geminiThinkingBudget}). Continue task." to null
             }
 
             TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH -> {
@@ -1160,11 +1173,15 @@ class GeminiTaskLiveWebSocketEngine(
             }
 
             "virtual_browser_screenshot" -> {
-                onSkillStatus?.invoke("VIRTUAL BROWSER", "Capturing browser view...")
-                val pair = runCatching { onVirtualBrowserScreenshot?.invoke() }.getOrNull()
-                val bmp = pair?.first
-                val summary = pair?.second.orEmpty().ifBlank { "Virtual Browser screenshot captured." }
-                summary.take(4500) to bmp
+                if (!com.example.agent.AgentRuntimeState.state.value.isVisionPowerEnabled) {
+                    "Vision Power is OFF in Settings. Use virtual_browser_inspect to read the page DOM and elements." to null
+                } else {
+                    onSkillStatus?.invoke("VIRTUAL BROWSER", "Capturing browser view...")
+                    val pair = runCatching { onVirtualBrowserScreenshot?.invoke() }.getOrNull()
+                    val bmp = pair?.first
+                    val summary = pair?.second.orEmpty().ifBlank { "Virtual Browser screenshot captured." }
+                    summary.take(4500) to bmp
+                }
             }
 
             "virtual_browser_close" -> {
@@ -1398,9 +1415,10 @@ class GeminiTaskLiveWebSocketEngine(
                     val workingContents = JSONArray(baseContents.toString())
                     for (skillRound in 0..4) {
                         val genCfg = JSONObject().put("temperature", 0.2)
-                        // Strictly NO maxOutputTokens limit in Plan Mode so AI can emit full unlimited responses.
+                        // Strictly NO maxOutputTokens limit; dynamically follow AI-chosen thinking level (no hardcoding).
                         if (includeThinkingZero) {
-                            genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                            val dynamicBudget = com.example.agent.AgentRuntimeState.state.value.currentAiThinkingLevel.geminiThinkingBudget
+                            genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", dynamicBudget))
                         }
                         val bodyObj = JSONObject()
                             .put(
@@ -1584,6 +1602,7 @@ class GeminiTaskLiveWebSocketEngine(
             "check_installed_apps",
             "inspect_screen_vision",
             "inspect_app",
+            "set_thinking_level",
             TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH,
             "music_control",
             "virtual_browser_open",
@@ -1729,7 +1748,8 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
                             for (skillRound in 0..3) {
                                 val genCfg = JSONObject().put("temperature", 0.25)
                                 if (includeThinkingZero) {
-                                    genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                                    val dynamicBudget = com.example.agent.AgentRuntimeState.state.value.currentAiThinkingLevel.geminiThinkingBudget
+                                    genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", dynamicBudget))
                                 }
                                 val bodyObj = JSONObject()
                                     .put(
@@ -2527,6 +2547,7 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
             "check_installed_apps",
             "inspect_screen_vision",
             "inspect_app",
+            "set_thinking_level",
             "music_control",
             "virtual_browser_open",
             "virtual_browser_inspect",
@@ -2578,9 +2599,11 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER
    - If the user explicitly asks to switch to Normal Mode, call `switch_to_normal_mode`.
    - DIRECT PACKAGE APP LAUNCH PRIORITY: ALWAYS open apps via `OPEN_APP` with the exact package name FIRST for instant launch (`check_installed_apps` if unsure). Use UI icon tapping on launcher ONLY as fallback if direct package launch fails!
    - DYNAMIC PLAN ADAPTATION: If any step is wrong/missing/blocked on the live screen, dynamically adapt/add/remove milestones (`addMilestones`, `removeMilestoneIndices`, `updatedMilestones`, `planChangeReason`) to finish the user's real goal cleanly!
-   - Inspect `CURRENT_SCREEN_UI` / `LIVE_SCREEN_UI` (call `inspect_screen_vision` ONLY when JSON UI lacks clarity or visual proof is needed).
+   - DYNAMIC THINKING POWER (NO HARDCODING): Call `set_thinking_level(level="default"|"medium"|"max", reason)` anytime to raise or lower your reasoning depth based on task complexity. Use `default` for fast direct actions, `medium` for multi-step navigation/recovery, and `max` for complex tasks or debugging failures.
+   - VISION POWER (ON-DEMAND ONLY): Vision is OFF by default for maximum speed. Rely on `CURRENT_SCREEN_UI` / `LIVE_SCREEN_UI` JSON first. Call `inspect_screen_vision` ONLY if that tool is available (user enabled Vision Power in Settings) AND text UI genuinely lacks clarity.
+   - VIRTUAL BROWSER (ON-DEMAND): When the user asks to browse, read, search, or do web work in TapMind's own Virtual Browser (or silent background web work helps), call `virtual_browser_open(url)`, `virtual_browser_inspect()`, `virtual_browser_action(...)`, and `virtual_browser_close()`. Never use it for banking/UPI/login flows.
    - STRICT SEQUENTIAL COMPLETION: NEVER move to the next task or call `finish_task` until 100% of the current task is visibly verified complete! Never tick on mere scrolling.
-   - ANTI-LOOP & PERSISTENT ERROR MEMORY (NO HARDCODING): NEVER bounce back and forth (`App A -> B -> A`) when clicks fail! Try `inspect_screen_vision`, `TAP_XY`, `SCROLL`, or Search; if genuinely blocked, switch cleanly to an alternate option (`check_installed_apps`, browser/URL, `web_search_live`, SMS/Share/Direct APIs) and respect `[PERSISTENT_ERROR_MEMORY]`!
+   - ANTI-LOOP & PERSISTENT ERROR MEMORY (NO HARDCODING): NEVER bounce back and forth (`App A -> B -> A`) when clicks fail! Try `TAP_XY`, `SCROLL`, Search, or alternate elements; escalate `set_thinking_level("medium"/"max")`; if genuinely blocked, switch cleanly to an alternate option (`check_installed_apps`, Virtual Browser/URL, `web_search_live`, SMS/Share/Direct APIs) and respect `[PERSISTENT_ERROR_MEMORY]`!
    - CRITICAL-ONLY HUMAN-ASSIST WAIT MODE: If stuck critically after exhausting retries (or on biometric/CAPTCHA/UPI PIN), call `pause_for_user(pauseReasonHindi, thought)` so Android TTS speaks the step on speaker and waits live until the user clicks!
    - Leave `spokenHindi`, `summaryHindi`, and `reasonHindi` EMPTY `""` on every normal tool call in `EXECUTE_MODE`!
    - NEVER open the Android Settings app (`com.android.settings`) — use `SYSTEM_SETTINGS`/`DEVICE_UTILITY` Direct API JSON or `KEY_PRESS("QUICK_SETTINGS")`.
@@ -2596,7 +2619,9 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER
                 .put("parameters", parameters)
         }
 
-        internal fun buildGeminiTaskFunctionDeclarations(): JSONArray {
+        internal fun buildGeminiTaskFunctionDeclarations(
+            includeVisionTools: Boolean = com.example.agent.AgentRuntimeState.state.value.isVisionPowerEnabled
+        ): JSONArray {
             val arr = JSONArray()
 
             // 1. execute_actions
@@ -2833,15 +2858,34 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER
                 )
             )
 
-            // 11. inspect_screen_vision (parallel on-demand skill)
+            // 11. inspect_screen_vision (strictly gated behind Vision Power setting — default OFF)
+            if (includeVisionTools) {
+                arr.put(
+                    fnDecl(
+                        name = "inspect_screen_vision",
+                        description = "Capture and visually inspect a live annotated screenshot ONLY when truly needed (images/icons/canvas/verification when text UI alone isn't enough).",
+                        parameters = JSONObject()
+                            .put("type", "OBJECT")
+                            .put("properties", JSONObject().put("reason", JSONObject().put("type", "STRING")))
+                            .put("required", JSONArray().put("reason"))
+                    )
+                )
+            }
+
+            // 11b. set_thinking_level (dynamic AI-controlled thinking depth — no hardcoding)
             arr.put(
                 fnDecl(
-                    name = "inspect_screen_vision",
-                    description = "Capture and visually inspect a live annotated screenshot whenever YOU decide seeing the screen will help (during planning, checking images/icons/layout/colors/charts, verifying visual state, or when text UI alone isn't enough).",
+                    name = "set_thinking_level",
+                    description = "Dynamically adjust your own thinking depth based on task complexity: 'default' (fast), 'medium' (balanced), or 'max' (deep reasoning for tricky/failed tasks).",
                     parameters = JSONObject()
                         .put("type", "OBJECT")
-                        .put("properties", JSONObject().put("reason", JSONObject().put("type", "STRING")))
-                        .put("required", JSONArray().put("reason"))
+                        .put(
+                            "properties",
+                            JSONObject()
+                                .put("level", JSONObject().put("type", "STRING").put("description", "One of: default, medium, max"))
+                                .put("reason", JSONObject().put("type", "STRING"))
+                        )
+                        .put("required", JSONArray().put("level"))
                 )
             )
 
@@ -3057,16 +3101,18 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER
                 )
             )
 
-            // 23. virtual_browser_screenshot
-            arr.put(
-                fnDecl(
-                    name = "virtual_browser_screenshot",
-                    description = "Capture a visual bitmap screenshot of the active background Virtual Browser page when visual inspection helps.",
-                    parameters = JSONObject()
-                        .put("type", "OBJECT")
-                        .put("properties", JSONObject())
+            // 23. virtual_browser_screenshot (gated behind Vision Power setting)
+            if (includeVisionTools) {
+                arr.put(
+                    fnDecl(
+                        name = "virtual_browser_screenshot",
+                        description = "Capture a visual bitmap screenshot of the active background Virtual Browser page ONLY when visual inspection genuinely helps.",
+                        parameters = JSONObject()
+                            .put("type", "OBJECT")
+                            .put("properties", JSONObject())
+                    )
                 )
-            )
+            }
 
             // 24. virtual_browser_close
             arr.put(

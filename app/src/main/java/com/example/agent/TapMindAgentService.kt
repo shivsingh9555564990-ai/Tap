@@ -491,31 +491,35 @@ class TapMindAgentService : Service() {
                 AppLauncherHelper.getDeepAppXRayInfo(applicationContext, listOf(appNameOrPkg))
             }
             onInspectScreenVision = { reason ->
-                val a11y = TapMindAccessibilityService.instance.value
-                if (a11y == null) {
-                    null to "Accessibility service unavailable."
+                if (!AgentRuntimeState.state.value.isVisionPowerEnabled) {
+                    null to "Vision Power is OFF in Settings for maximum speed."
                 } else {
-                    val snap = runCatching { a11y.captureScreenSnapshot() }.getOrNull()
-                    val banner = if (reason.isNotBlank()) "VISION: ${reason.take(36)}" else "ON-DEMAND VISION"
-                    val rawBmp = a11y.captureScreenBitmap(
-                        maxDimPx = 720,
-                        hideHudDuringCapture = true,
-                        waitForCooldownIfNeeded = true
-                    )
-                    val annotated = if (rawBmp != null && snap != null) {
-                        a11y.createAnnotatedElementsBitmap(
-                            rawScreenshot = rawBmp,
-                            snapshot = snap,
-                            sliceBannerText = banner
-                        ) ?: rawBmp
+                    val a11y = TapMindAccessibilityService.instance.value
+                    if (a11y == null) {
+                        null to "Accessibility service unavailable."
                     } else {
-                        rawBmp
+                        val snap = runCatching { a11y.captureScreenSnapshot() }.getOrNull()
+                        val banner = if (reason.isNotBlank()) "VISION: ${reason.take(36)}" else "ON-DEMAND VISION"
+                        val rawBmp = a11y.captureScreenBitmap(
+                            maxDimPx = 720,
+                            hideHudDuringCapture = true,
+                            waitForCooldownIfNeeded = true
+                        )
+                        val annotated = if (rawBmp != null && snap != null) {
+                            a11y.createAnnotatedElementsBitmap(
+                                rawScreenshot = rawBmp,
+                                snapshot = snap,
+                                sliceBannerText = banner
+                            ) ?: rawBmp
+                        } else {
+                            rawBmp
+                        }
+                        if (annotated != null && annotated !== rawBmp) {
+                            runCatching { rawBmp?.recycle() }
+                        }
+                        val summary = snap?.toFormattedPrompt().orEmpty().ifBlank { "Live screenshot captured." }
+                        annotated to summary
                     }
-                    if (annotated != null && annotated !== rawBmp) {
-                        runCatching { rawBmp?.recycle() }
-                    }
-                    val summary = snap?.toFormattedPrompt().orEmpty().ifBlank { "Live screenshot captured." }
-                    annotated to summary
                 }
             }
             onMusicControl = { action, query ->
@@ -539,7 +543,11 @@ class TapMindAgentService : Service() {
                 ).summaryJson
             }
             onVirtualBrowserScreenshot = {
-                virtualBrowser.captureScreenshotBitmap()
+                if (!AgentRuntimeState.state.value.isVisionPowerEnabled) {
+                    null to "Vision Power is OFF in Settings. Use virtual_browser_inspect for DOM text."
+                } else {
+                    virtualBrowser.captureScreenshotBitmap()
+                }
             }
             onVirtualBrowserClose = {
                 virtualBrowser.closeSession()
@@ -1875,7 +1883,7 @@ class TapMindAgentService : Service() {
     private fun connectNormalLiveWsSession(startVoiceLoop: Boolean) {
         if (!isNormalModeUnlocked()) {
             serviceScope.launch {
-                val lockMsg = "🔒 Unverified Device — Mini boost 4 connect karein ya Normal Mode me 'Bypass ON' dabayein."
+                val lockMsg = "🔒 Unverified Device — Band Hub me Mini boost 4 connect karein."
                 chatRepository.addNormalSystemMessage(lockMsg, badge = "UNVERIFIED 🔒")
             }
             return
@@ -2361,11 +2369,11 @@ class TapMindAgentService : Service() {
     ) {
         if (!isNormalModeUnlocked()) {
             serviceScope.launch {
-                val lockMsg = "🔒 Unverified Device: पहले Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) कनेक्ट करें या Normal Mode में 'Bypass ON' दबाएँ।"
+                val lockMsg = "🔒 Unverified Device: पहले Band Hub में Mini boost 4 (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) कनेक्ट करें।"
                 chatRepository.addNormalSystemMessage(text = lockMsg, badge = "UNVERIFIED 🔒")
                 AgentRuntimeState.update {
                     it.copy(
-                        liveStatusLine = "🔒 Unverified Device — Connect Mini boost 4 or tap Bypass ON",
+                        liveStatusLine = "🔒 Unverified Device — Connect Mini boost 4",
                         activeActionBadge = "UNVERIFIED 🔒",
                         lastBandAudioBlockedNotice = lockMsg
                     )
@@ -2881,7 +2889,7 @@ class TapMindAgentService : Service() {
         if (!isNormalModeUnlocked()) {
             serviceScope.launch {
                 chatRepository.addNormalSystemMessage(
-                    text = "🔒 Smart Band कनेक्ट नहीं है — पहले Bluetooth Band (${bandState.authorizedBandName.ifBlank { "M3" }}) कनेक्ट करें या Normal Mode में Bypass ON करें।",
+                    text = "🔒 Smart Band कनेक्ट नहीं है — पहले Band Hub में Bluetooth Band (${bandState.authorizedBandName.ifBlank { "M3" }}) कनेक्ट करें।",
                     badge = "BAND LOCKED 🔒"
                 )
             }
@@ -5761,9 +5769,9 @@ class TapMindAgentService : Service() {
 
         var turn1: LiveTurnDecision? = null
         var turn1Err: Throwable? = null
-        // When Demo Max Live Vision is active, immediately capture an #ID-annotated Turn 1 screenshot;
-        // otherwise keep Turn 1 ultra-lightweight (UI text tree + on-demand `inspect_screen_vision`).
-        val turn1Screenshot: Bitmap? = if (AgentRuntimeState.state.value.isDemoMaxStreamingEnabled) {
+        // Strictly keep Vision OFF unless user enabled Vision Power in Settings (maximum speed).
+        val stTurn1 = AgentRuntimeState.state.value
+        val turn1Screenshot: Bitmap? = if (stTurn1.isVisionPowerEnabled && stTurn1.isDemoMaxStreamingEnabled) {
             captureAnnotatedTurnScreenshot(
                 a11y = accessibilityService,
                 snapshot = initialSnap,
@@ -6538,12 +6546,16 @@ class TapMindAgentService : Service() {
 
         val forceVisualNow = session.forceVisualAuditNextTurn
         session.forceVisualAuditNextTurn = false
-        val isDemoMaxStreaming = AgentRuntimeState.state.value.isDemoMaxStreamingEnabled
-        // Automatic Vision fallback ONLY on forced audit, 0 UI elements, >= 2 identical screens, or Demo Max Live streaming.
-        val attachVisionScreenshot = forceVisualNow ||
-            snapshot.elements.isEmpty() ||
-            session.identicalScreenCount >= 2 ||
-            (isDemoMaxStreaming && !snapshot.isOwnTapMindAppScreen)
+        val isVisionPowerOn = AgentRuntimeState.state.value.isVisionPowerEnabled
+        val isDemoMaxStreaming = isVisionPowerOn && AgentRuntimeState.state.value.isDemoMaxStreamingEnabled
+        // Vision is strictly gated behind Vision Power setting (default OFF) for max speed!
+        // Even when ON, attach screenshots only when genuinely needed (audit, 0 elements, stuck screen, or Demo Max).
+        val attachVisionScreenshot = isVisionPowerOn && (
+            forceVisualNow ||
+                snapshot.elements.isEmpty() ||
+                session.identicalScreenCount >= 2 ||
+                (isDemoMaxStreaming && !snapshot.isOwnTapMindAppScreen)
+            )
         val fullPageSliceScreenshots: List<Pair<String, Bitmap>> = if (attachVisionScreenshot) {
             val rawBmp = liveA11y.captureScreenBitmap(
                 maxDimPx = 720,

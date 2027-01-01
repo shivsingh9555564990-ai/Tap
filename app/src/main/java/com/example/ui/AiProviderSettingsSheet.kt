@@ -17,18 +17,25 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
@@ -88,10 +95,28 @@ fun AiProviderSettingsSheet(
     statusMessage: String,
     isFloatingTtsModeEnabled: Boolean = false,
     onToggleFloatingTtsMode: (Boolean) -> Unit = {},
+    isVisionPowerEnabled: Boolean = false,
+    onToggleVisionPower: (Boolean) -> Unit = {},
     isDemoMaxStreamingEnabled: Boolean = false,
     onToggleDemoMaxStreaming: (Boolean) -> Unit = {},
     isScreenHighlighterEnabled: Boolean = true,
     onToggleScreenHighlighter: (Boolean) -> Unit = {},
+    isNormalTabActive: Boolean = true,
+    isVoiceMuted: Boolean = false,
+    isLiveVoiceConnected: Boolean = false,
+    isHeyMindEnabled: Boolean = false,
+    isMusicPlaying: Boolean = false,
+    sessionsCount: Int = 0,
+    missingPermissionsCount: Int = 0,
+    currentThinkingLevelLabel: String = "Default",
+    onNewChatAction: () -> Unit = {},
+    onOpenChatsAction: () -> Unit = {},
+    onToggleMuteAction: () -> Unit = {},
+    onMinimizeFloatingAction: () -> Unit = {},
+    onToggleLiveVoiceAction: () -> Unit = {},
+    onToggleHeyMindAction: () -> Unit = {},
+    onOpenMusicPlayerAction: () -> Unit = {},
+    onOpenPermissionsSetupAction: () -> Unit = {},
     onFetchModels: (AiProviderConfig, AiProviderMode) -> Unit,
     onSaveAndRunDirect: (AiProviderConfig) -> Unit,
     onReloadPreloadedKey: () -> String?,
@@ -566,6 +591,193 @@ fun AiProviderSettingsSheet(
                 }
             }
 
+            // Quick Controls Panel (moved here from Normal Mode & Task Mode top bars for ultra-clean UI)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, TapMindCyan.copy(alpha = 0.4f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_quick_controls_card")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = stringResource(R.string.settings_quick_controls_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Thinking: $currentThinkingLevelLabel (Auto)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TapMindCyan,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onNewChatAction()
+                                onDismiss()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("new_chat_button")
+                        ) {
+                            Icon(Icons.Default.AddComment, contentDescription = "New Chat", modifier = Modifier.size(16.dp), tint = TapMindCyan)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("New Chat", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onOpenChatsAction()
+                                onDismiss()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("open_chat_sessions_button")
+                        ) {
+                            Icon(Icons.Default.Forum, contentDescription = "Saved Chats", modifier = Modifier.size(16.dp), tint = TapMindCyan)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Chats ($sessionsCount)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onToggleMuteAction,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("toggle_voice_mute_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isVoiceMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                                contentDescription = if (isVoiceMuted) "Unmute Voice" else "Mute Voice",
+                                modifier = Modifier.size(16.dp),
+                                tint = if (isVoiceMuted) TapMindWarningAmber else TapMindCyan
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isVoiceMuted) "Muted" else "Voice ON", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onMinimizeFloatingAction()
+                                onDismiss()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("minimize_floating_button")
+                        ) {
+                            Icon(
+                                Icons.Default.PictureInPictureAlt,
+                                contentDescription = stringResource(R.string.minimize_floating_desc),
+                                modifier = Modifier.size(16.dp),
+                                tint = TapMindCyan
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Floating Orb", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onToggleLiveVoiceAction()
+                                onDismiss()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag(if (isNormalTabActive) "normal_live_voice_button" else "task_live_ws_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isLiveVoiceConnected) Icons.Default.Stop else Icons.Default.Mic,
+                                contentDescription = "Live Voice Session",
+                                modifier = Modifier.size(16.dp),
+                                tint = if (isLiveVoiceConnected) MaterialTheme.colorScheme.error else TapMindCyan
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isLiveVoiceConnected) "Stop Live" else "Live Voice", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = onToggleHeyMindAction,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("hey_mind_wake_word_strip")
+                        ) {
+                            Icon(
+                                Icons.Default.RecordVoiceOver,
+                                contentDescription = "Hey Mind Wake Word",
+                                modifier = Modifier.size(16.dp),
+                                tint = if (isHeyMindEnabled) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isHeyMindEnabled) "Mind ON" else "Hey Mind", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onOpenMusicPlayerAction()
+                                onDismiss()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("open_music_player_pill")
+                        ) {
+                            Icon(
+                                Icons.Default.LibraryMusic,
+                                contentDescription = stringResource(R.string.open_music_player_desc),
+                                modifier = Modifier.size(16.dp),
+                                tint = if (isMusicPlaying) TapMindSuccessGreen else TapMindCyan
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isMusicPlaying) "Music Playing" else "Music Player", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (missingPermissionsCount > 0) {
+                            OutlinedButton(
+                                onClick = {
+                                    onOpenPermissionsSetupAction()
+                                    onDismiss()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_permissions_setup_button")
+                            ) {
+                                Text("Setup ($missingPermissionsCount)", color = TapMindWarningAmber, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+
             // Separate Routing Summary + Task Mode Gemini 4 Live Key Vault Card
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -886,19 +1098,19 @@ fun AiProviderSettingsSheet(
                 }
             }
 
-            // Demo Max Vision Streaming Toggle Card
+            // AI Vision Power (On-Demand ONLY — OFF by default for maximum speed)
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = if (isDemoMaxStreamingEnabled) TapMindWarningAmber.copy(alpha = 0.14f)
+                color = if (isVisionPowerEnabled) TapMindCyan.copy(alpha = 0.14f)
                 else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                 border = BorderStroke(
                     width = 1.2.dp,
-                    color = if (isDemoMaxStreamingEnabled) TapMindWarningAmber.copy(alpha = 0.75f)
+                    color = if (isVisionPowerEnabled) TapMindCyan.copy(alpha = 0.75f)
                     else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { onToggleDemoMaxStreaming(!isDemoMaxStreamingEnabled) }
+                    .clickable { onToggleVisionPower(!isVisionPowerEnabled) }
             ) {
                 Row(
                     modifier = Modifier
@@ -908,36 +1120,93 @@ fun AiProviderSettingsSheet(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Bolt,
-                        contentDescription = null,
-                        tint = if (isDemoMaxStreamingEnabled) TapMindWarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                        imageVector = if (isVisionPowerEnabled) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                        contentDescription = stringResource(R.string.vision_power_title),
+                        tint = if (isVisionPowerEnabled) TapMindCyan else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(24.dp)
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = stringResource(R.string.demo_max_streaming_title),
+                            text = stringResource(R.string.vision_power_title),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
                             text = stringResource(
-                                if (isDemoMaxStreamingEnabled) R.string.demo_max_streaming_on_desc
-                                else R.string.demo_max_streaming_off_desc
+                                if (isVisionPowerEnabled) R.string.vision_power_on_desc
+                                else R.string.vision_power_off_desc
                             ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     Switch(
-                        checked = isDemoMaxStreamingEnabled,
-                        onCheckedChange = onToggleDemoMaxStreaming,
+                        checked = isVisionPowerEnabled,
+                        onCheckedChange = onToggleVisionPower,
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-                            checkedTrackColor = TapMindWarningAmber
+                            checkedTrackColor = TapMindCyan
                         ),
-                        modifier = Modifier.testTag("demo_max_streaming_switch")
+                        modifier = Modifier.testTag("vision_power_switch")
                     )
+                }
+            }
+
+            // Demo Max Vision Streaming Toggle Card (shown when Vision Power is ON)
+            if (isVisionPowerEnabled) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (isDemoMaxStreamingEnabled) TapMindWarningAmber.copy(alpha = 0.14f)
+                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = BorderStroke(
+                        width = 1.2.dp,
+                        color = if (isDemoMaxStreamingEnabled) TapMindWarningAmber.copy(alpha = 0.75f)
+                        else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleDemoMaxStreaming(!isDemoMaxStreamingEnabled) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bolt,
+                            contentDescription = null,
+                            tint = if (isDemoMaxStreamingEnabled) TapMindWarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.demo_max_streaming_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (isDemoMaxStreamingEnabled) R.string.demo_max_streaming_on_desc
+                                    else R.string.demo_max_streaming_off_desc
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = isDemoMaxStreamingEnabled,
+                            onCheckedChange = onToggleDemoMaxStreaming,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                                checkedTrackColor = TapMindWarningAmber
+                            ),
+                            modifier = Modifier.testTag("demo_max_streaming_switch")
+                        )
+                    }
                 }
             }
 

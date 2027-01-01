@@ -92,9 +92,9 @@ class ExampleUnitTest {
         assertEquals("AQ.test_gemini_key_1", restored?.geminiTaskProfile?.primaryApiKey())
         assertEquals("gemini-4-live", restored?.geminiTaskProfile?.selectedModel)
 
-        // Silent Tool-Only + Plan/Execute Gemini 4 Live engine declares 24 task tools (including music & selective virtual browser!)
+        // Silent Tool-Only + Plan/Execute Gemini 4 Live engine declares 25 task tools (including dynamic thinking, music & selective virtual browser!)
         val geminiTools = com.example.ai.GeminiTaskLiveWebSocketEngine.GEMINI_TASK_TOOL_NAMES
-        assertEquals(24, geminiTools.size)
+        assertEquals(25, geminiTools.size)
         assertFalse(geminiTools.contains("chat_reply"))
         assertTrue(geminiTools.contains("execute_actions"))
         assertTrue(geminiTools.contains("finish_task"))
@@ -113,6 +113,7 @@ class ExampleUnitTest {
         assertTrue(geminiTools.contains("virtual_browser_action"))
         assertTrue(geminiTools.contains("virtual_browser_screenshot"))
         assertTrue(geminiTools.contains("virtual_browser_close"))
+        assertTrue(geminiTools.contains("set_thinking_level"))
         assertTrue(com.example.ai.GeminiTaskLiveWebSocketEngine.SILENT_TOOL_ONLY_HEADER.contains("ZERO SPEECH"))
     }
 
@@ -2976,4 +2977,59 @@ class ExampleUnitTest {
         assertTrue(prompt.contains("SELECTIVE BACKGROUND VIRTUAL BROWSER"))
         assertTrue(prompt.contains("virtual_browser_open"))
     }
+
+    @Test
+    fun exactSongRanking_prefersExactSongOverRemixOrUnrelatedTracks() {
+        val parsed = com.example.music.TapMindMusicCatalogClient.parseSongCriteria(
+            rawQuery = "Kesariya",
+            artistHint = "Arijit Singh"
+        )
+        val exact = com.example.music.TapMindMusicTrack(
+            trackId = "1",
+            title = "Kesariya",
+            artist = "Arijit Singh",
+            streamUrl = "https://example.com/kesariya.mp3"
+        )
+        val remix = com.example.music.TapMindMusicTrack(
+            trackId = "2",
+            title = "Kesariya Slowed Reverb Lofi Remix",
+            artist = "DJ Random",
+            streamUrl = "https://example.com/kesariya-remix.mp3"
+        )
+        val unrelated = com.example.music.TapMindMusicTrack(
+            trackId = "3",
+            title = "Romantic Hindi Mood Mix",
+            artist = "Unknown",
+            criteriaTags = "hindi romantic love",
+            streamUrl = "https://example.com/mix.mp3"
+        )
+        val exactScore = com.example.music.TapMindMusicCatalogClient.scoreTrackAgainstCriteria(exact, parsed)
+        val remixScore = com.example.music.TapMindMusicCatalogClient.scoreTrackAgainstCriteria(remix, parsed)
+        val unrelatedScore = com.example.music.TapMindMusicCatalogClient.scoreTrackAgainstCriteria(unrelated, parsed)
+
+        assertTrue("Exact song ($exactScore) must beat remix ($remixScore)", exactScore > remixScore)
+        assertTrue("Exact song ($exactScore) must beat unrelated ($unrelatedScore)", exactScore > unrelatedScore)
+        assertTrue(com.example.music.TapMindMusicCatalogClient.isStrongExactMatch(exact, parsed))
+        assertFalse(com.example.music.TapMindMusicCatalogClient.isStrongExactMatch(unrelated, parsed))
+    }
+
+    @Test
+    fun deepResearchHelpers_unwrapDuckDuckGoAndExtractReadableText() {
+        val wrapped = "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Farticle%3Fid%3D9&rut=abc"
+        assertEquals(
+            "https://example.org/article?id=9",
+            com.example.ai.TapMindLiveGoogleSearchEngine.unwrapDuckDuckGoRedirectUrl(wrapped)
+        )
+        val html = "<html><head><style>body{color:red}</style><script>alert(1)</script></head>" +
+            "<body><nav>Menu</nav><main><h1>India Space Mission</h1>" +
+            "<p>ISRO successfully launched the next-generation satellite into orbit today with full telemetry.</p>" +
+            "</main></body></html>"
+        val extracted = com.example.ai.TapMindLiveGoogleSearchEngine.extractReadableTextFromHtml(html, maxChars = 400)
+        assertTrue(extracted.contains("India Space Mission"))
+        assertTrue(extracted.contains("ISRO successfully launched"))
+        assertFalse(extracted.contains("alert(1)"))
+        assertFalse(extracted.contains("color:red"))
+    }
 }
+
+

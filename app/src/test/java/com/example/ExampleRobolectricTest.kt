@@ -558,8 +558,10 @@ class ExampleRobolectricTest {
         assertEquals("object", params.getString("type"))
 
         val normalTools = com.example.ai.NormalLiveWebSocketEngine.buildNormalAiToolsJsonArray()
-        assertEquals(4, normalTools.length())
-        assertTrue(normalTools.toString().length < 4000)
+        assertEquals(6, normalTools.length())
+        assertTrue(normalTools.toString().length < 6000)
+        assertTrue(normalTools.toString().contains("deep_research"))
+        assertTrue(normalTools.toString().contains("set_thinking_level"))
     }
 
     @Test
@@ -939,9 +941,9 @@ class ExampleRobolectricTest {
                 db.close()
             }
 
-            // 3. Normal AI tools array keeps length 4 and includes music category/actions
+            // 3. Normal AI tools array keeps length 6 (including deep_research & set_thinking_level) and includes music actions
             val normalTools = com.example.ai.NormalLiveWebSocketEngine.buildNormalAiToolsJsonArray()
-            assertEquals(4, normalTools.length())
+            assertEquals(6, normalTools.length())
             assertTrue(normalTools.toString().contains("play_music"))
 
             // 4. Virtual browser JS string decoding handles quoted JSON strings cleanly
@@ -1038,10 +1040,88 @@ class ExampleRobolectricTest {
         assertTrue(fallbacks.any { it.contains("arijit singh") && it.contains("romantic") })
         assertTrue(fallbacks.any { it.contains("hindi") && it.contains("romantic") })
 
-        // 5. Normal AI app_control schema exposes artist & criteria fields while keeping length 4
+        // 5. Normal AI app_control schema exposes artist & criteria fields with 6 tools total
         val normalTools = com.example.ai.NormalLiveWebSocketEngine.buildNormalAiToolsJsonArray()
-        assertEquals(4, normalTools.length())
+        assertEquals(6, normalTools.length())
         assertTrue(normalTools.toString().contains("\"artist\""))
         assertTrue(normalTools.toString().contains("\"criteria\""))
     }
+
+    @Test
+    fun `anti-empty AI parsers sanitize nulls and recover SSE reasoning payloads`() {
+        assertEquals("", com.example.ai.TapMindDirectAiFallback.sanitizeAiText(null))
+        assertEquals("", com.example.ai.TapMindDirectAiFallback.sanitizeAiText("   "))
+        assertEquals("", com.example.ai.TapMindDirectAiFallback.sanitizeAiText("null"))
+        assertEquals("", com.example.ai.TapMindDirectAiFallback.sanitizeAiText("NULL"))
+        assertEquals("Namaste", com.example.ai.TapMindDirectAiFallback.sanitizeAiText("  Namaste  "))
+
+        val nullPayload = com.example.ai.TapMindDirectAiFallback.parseChatCompletionPayload("null")
+        assertEquals("", com.example.ai.TapMindDirectAiFallback.parseGroqChatResponse(nullPayload).text)
+
+        val blankPayload = com.example.ai.TapMindDirectAiFallback.parseChatCompletionPayload("   ")
+        assertEquals("", com.example.ai.TapMindDirectAiFallback.parseGroqChatResponse(blankPayload).text)
+
+        val ssePayload = com.example.ai.TapMindDirectAiFallback.parseChatCompletionPayload(
+            """
+            data: {"choices":[{"delta":{"reasoning_content":"Thinking briefly. "}}]}
+            data: {"choices":[{"delta":{"content":"Hello "}}]}
+            data: {"choices":[{"delta":{"content":"world!"}}]}
+            data: [DONE]
+            """.trimIndent()
+        )
+        val sseParsed = com.example.ai.TapMindDirectAiFallback.parseGroqChatResponse(ssePayload)
+        assertEquals("Hello world!", sseParsed.text)
+
+        val nullMessageJson = org.json.JSONObject(
+            """{"choices":[{"message":{"role":"assistant","content":null,"output_text":"Recovered reply"}}]}"""
+        )
+        assertEquals(
+            "Recovered reply",
+            com.example.ai.TapMindDirectAiFallback.parseGroqChatResponse(nullMessageJson).text
+        )
+
+        val geminiNullParts = org.json.JSONObject(
+            """{"candidates":[{"content":{"parts":[{"text":"null"},{"text":"Namaste ji"}]}}]}"""
+        )
+        assertEquals(
+            "Namaste ji",
+            com.example.ai.TapMindDirectAiFallback.parseGeminiNormalResponse(geminiNullParts).text
+        )
+    }
+
+    @Test
+    fun `vision power defaults off and dynamic thinking tools are exposed without hardcoding`() {
+        val defaults = com.example.agent.AgentLiveState()
+        assertFalse(defaults.isVisionPowerEnabled)
+        assertEquals(com.example.agent.AiThinkingLevel.DEFAULT, defaults.currentAiThinkingLevel)
+        assertEquals(com.example.agent.AiThinkingLevel.MEDIUM, com.example.agent.AiThinkingLevel.fromRaw("medium"))
+        assertEquals(com.example.agent.AiThinkingLevel.MAX, com.example.agent.AiThinkingLevel.fromRaw("high"))
+        assertEquals(com.example.agent.AiThinkingLevel.DEFAULT, com.example.agent.AiThinkingLevel.fromRaw("unknown"))
+
+        val taskToolsNoVision = com.example.ai.GeminiTaskLiveWebSocketEngine
+            .buildGeminiTaskFunctionDeclarations(includeVisionTools = false)
+        val noVisionNames = (0 until taskToolsNoVision.length())
+            .map { taskToolsNoVision.getJSONObject(it).getString("name") }
+            .toSet()
+        assertFalse(noVisionNames.contains("inspect_screen_vision"))
+        assertFalse(noVisionNames.contains("virtual_browser_screenshot"))
+        assertTrue(noVisionNames.contains("set_thinking_level"))
+        assertTrue(noVisionNames.contains("virtual_browser_open"))
+
+        val taskToolsWithVision = com.example.ai.GeminiTaskLiveWebSocketEngine
+            .buildGeminiTaskFunctionDeclarations(includeVisionTools = true)
+        val withVisionNames = (0 until taskToolsWithVision.length())
+            .map { taskToolsWithVision.getJSONObject(it).getString("name") }
+            .toSet()
+        assertTrue(withVisionNames.contains("inspect_screen_vision"))
+        assertTrue(withVisionNames.contains("virtual_browser_screenshot"))
+
+        val normalTools = com.example.ai.NormalLiveWebSocketEngine.buildNormalAiToolsJsonArray()
+        val normalNames = (0 until normalTools.length())
+            .map { normalTools.getJSONObject(it).getJSONObject("function").getString("name") }
+            .toSet()
+        assertTrue(normalNames.contains("deep_research"))
+        assertTrue(normalNames.contains("set_thinking_level"))
+    }
 }
+

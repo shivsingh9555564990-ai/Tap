@@ -44,6 +44,27 @@ enum class TaskSubMode(val title: String, val shortHint: String) {
     EXECUTE_MODE("Execute Mode", "Silent 100% Autonomous Tool-Only Execution")
 }
 
+enum class AiThinkingLevel(
+    val label: String,
+    val reasoningEffort: String,
+    val geminiThinkingBudget: Int
+) {
+    DEFAULT("Default", "low", 1024),
+    MEDIUM("Medium", "medium", 4096),
+    MAX("Max", "high", 12288);
+
+    companion object {
+        fun fromRaw(raw: String?): AiThinkingLevel {
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            return when {
+                clean.contains("max") || clean.contains("high") || clean.contains("deep") -> MAX
+                clean.contains("med") -> MEDIUM
+                else -> DEFAULT
+            }
+        }
+    }
+}
+
 enum class TaskPlanStatus {
     PENDING,
     RUNNING,
@@ -182,6 +203,8 @@ data class AgentLiveState(
     val floatingStatusSummary: String = "",
     val isFloatingTtsModeEnabled: Boolean = false,
     val isDemoMaxStreamingEnabled: Boolean = false,
+    val isVisionPowerEnabled: Boolean = false,
+    val currentAiThinkingLevel: AiThinkingLevel = AiThinkingLevel.DEFAULT,
     val isScreenHighlighterEnabled: Boolean = true,
     val demoMaxLiveFramesSentCount: Int = 0,
     val activeScreenHighlightLabel: String = "",
@@ -194,8 +217,8 @@ data class AgentLiveState(
     val taskPlanItems: List<TaskPlanHeadingItem> = emptyList(),
     val activePlanItemIndex: Int = -1,
     val queuedPlanBatchesCount: Int = 0,
-    val isTaskModeTestingBypassEnabled: Boolean = false,
-    val isNormalModeTestingBypassEnabled: Boolean = false,
+    val isTaskModeTestingBypassEnabled: Boolean = true,
+    val isNormalModeTestingBypassEnabled: Boolean = true,
     val lastTaskError: String = ""
 ) {
     val isActiveOrPaused: Boolean
@@ -218,6 +241,7 @@ object AgentRuntimeState {
     private const val KEY_LECTURE_MIC_SOURCE = "tapmind_lecture_mic_source"
     private const val KEY_FLOATING_TTS_MODE = "tapmind_floating_tts_mode_enabled"
     private const val KEY_DEMO_MAX_STREAMING = "tapmind_demo_max_vision_streaming"
+    private const val KEY_VISION_POWER_ENABLED = "tapmind_vision_power_enabled"
     private const val KEY_SCREEN_HIGHLIGHTER_ENABLED = "tapmind_screen_highlighter_enabled"
     private const val KEY_OFFLINE_VOICE_LANG = "tapmind_offline_voice_lang"
     private const val KEY_TASK_SUB_MODE = "tapmind_task_sub_mode"
@@ -420,6 +444,7 @@ object AgentRuntimeState {
             }.getOrDefault(LectureMicSource.BAND_MIC)
             val savedFloatingTts = prefs.getBoolean(KEY_FLOATING_TTS_MODE, false)
             val savedDemoMaxStreaming = prefs.getBoolean(KEY_DEMO_MAX_STREAMING, false)
+            val savedVisionPower = prefs.getBoolean(KEY_VISION_POWER_ENABLED, false)
             val savedScreenHighlighter = prefs.getBoolean(KEY_SCREEN_HIGHLIGHTER_ENABLED, true)
             val savedOfflineLang = runCatching {
                 OfflineVoiceLanguage.valueOf(prefs.getString(KEY_OFFLINE_VOICE_LANG, OfflineVoiceLanguage.HINDI.name).orEmpty())
@@ -428,8 +453,8 @@ object AgentRuntimeState {
             if (prefs.getString(KEY_TASK_SUB_MODE, "") != TaskSubMode.EXECUTE_MODE.name) {
                 prefs.edit().putString(KEY_TASK_SUB_MODE, TaskSubMode.EXECUTE_MODE.name).apply()
             }
-            val savedTaskTestingBypass = prefs.getBoolean(KEY_TASK_MODE_TESTING_BYPASS, false)
-            val savedNormalTestingBypass = prefs.getBoolean(KEY_NORMAL_MODE_TESTING_BYPASS, false)
+            val savedTaskTestingBypass = prefs.getBoolean(KEY_TASK_MODE_TESTING_BYPASS, true)
+            val savedNormalTestingBypass = prefs.getBoolean(KEY_NORMAL_MODE_TESTING_BYPASS, true)
 
             val map = linkedMapOf<String, String>()
             runCatching {
@@ -529,7 +554,8 @@ object AgentRuntimeState {
                 translatorMode = savedTranslator,
                 lectureMicSource = savedLectureMic,
                 isFloatingTtsModeEnabled = savedFloatingTts,
-                isDemoMaxStreamingEnabled = savedDemoMaxStreaming,
+                isDemoMaxStreamingEnabled = savedDemoMaxStreaming && savedVisionPower,
+                isVisionPowerEnabled = savedVisionPower,
                 isScreenHighlighterEnabled = savedScreenHighlighter,
                 offlineSpeechActiveLang = savedOfflineLang,
                 taskSubMode = savedTaskSubMode,
@@ -587,6 +613,29 @@ object AgentRuntimeState {
                 .putBoolean(KEY_NORMAL_MODE_TESTING_BYPASS, enabled)
                 .apply()
         }
+    }
+
+    fun setVisionPowerEnabled(context: Context, enabled: Boolean) {
+        ensureVaultLoaded(context)
+        _state.value = _state.value.copy(
+            isVisionPowerEnabled = enabled,
+            isDemoMaxStreamingEnabled = if (!enabled) false else _state.value.isDemoMaxStreamingEnabled,
+            demoMaxLiveFramesSentCount = if (!enabled) 0 else _state.value.demoMaxLiveFramesSentCount
+        )
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_VISION_POWER_ENABLED, enabled)
+                .apply {
+                    if (!enabled) putBoolean(KEY_DEMO_MAX_STREAMING, false)
+                }
+                .apply()
+        }
+    }
+
+    fun setCurrentAiThinkingLevel(level: AiThinkingLevel) {
+        _state.value = _state.value.copy(currentAiThinkingLevel = level)
     }
 
     fun setTaskPlanItems(overview: String, items: List<TaskPlanHeadingItem>) {
@@ -763,8 +812,10 @@ object AgentRuntimeState {
 
     fun setDemoMaxStreamingEnabled(context: Context, enabled: Boolean) {
         ensureVaultLoaded(context)
+        val nextVision = if (enabled) true else _state.value.isVisionPowerEnabled
         _state.value = _state.value.copy(
             isDemoMaxStreamingEnabled = enabled,
+            isVisionPowerEnabled = nextVision,
             demoMaxLiveFramesSentCount = if (!enabled) 0 else _state.value.demoMaxLiveFramesSentCount
         )
         runCatching {
@@ -772,6 +823,7 @@ object AgentRuntimeState {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_DEMO_MAX_STREAMING, enabled)
+                .putBoolean(KEY_VISION_POWER_ENABLED, nextVision)
                 .apply()
         }
     }

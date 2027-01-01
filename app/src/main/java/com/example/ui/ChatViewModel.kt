@@ -330,6 +330,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setVisionPowerEnabled(enabled: Boolean) {
+        AgentRuntimeState.setVisionPowerEnabled(getApplication(), enabled)
+    }
+
     fun setScreenHighlighterEnabled(enabled: Boolean) {
         AgentRuntimeState.setScreenHighlighterEnabled(getApplication(), enabled)
         if (!enabled) {
@@ -1462,8 +1466,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun postHardwareLockedChatFeedback(textToSend: String, isNormalMode: Boolean) {
-        val lockShort = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} or tap Bypass ON."
-        val lockChatBody = "🔒 Hardware Lock Active: ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) connect karein ya testing ke liye ऊपर 'Bypass ON' दबाएँ।"
+        val lockShort = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME}."
+        val lockChatBody = "🔒 Hardware Lock Active: कृपया पहले Band Hub में ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} (${TapMindBluetoothBandManager.AUTHORIZED_BAND_MAC}) connect करें।"
         AgentRuntimeState.update {
             it.copy(lastBandHubFeedback = lockShort)
         }
@@ -1507,7 +1511,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (!isNormalModeUnlocked()) {
             AgentRuntimeState.update {
                 it.copy(
-                    lastBandHubFeedback = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME} or tap Bypass ON."
+                    lastBandHubFeedback = "🔒 Unverified Device — Connect ${TapMindBluetoothBandManager.AUTHORIZED_BAND_NAME}."
                 )
             }
             return

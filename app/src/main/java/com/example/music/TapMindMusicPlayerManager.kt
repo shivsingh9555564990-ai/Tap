@@ -265,9 +265,12 @@ class TapMindMusicPlayerManager private constructor(context: Context) {
         val offlineCandidates = findScoredOfflineMatches(parsed)
         val bestOffline = offlineCandidates.firstOrNull()
         val offlineStrongMatch = if (parsed.hasSpecificSongName) {
-            TapMindMusicCatalogClient.isStrongExactMatch(bestOffline, parsed)
+            bestOffline != null &&
+                TapMindMusicCatalogClient.isStrongExactMatch(bestOffline, parsed) &&
+                TapMindMusicCatalogClient.scoreTrackAgainstCriteria(bestOffline, parsed) >= 120
         } else {
-            bestOffline != null
+            bestOffline != null &&
+                TapMindMusicCatalogClient.scoreTrackAgainstCriteria(bestOffline, parsed) >= 45
         }
 
         // Only play offline immediately if it strongly matches the requested song/criteria OR we cannot go online

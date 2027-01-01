@@ -146,6 +146,49 @@ object TapMindDirectAiFallback {
 
     internal fun buildAudioTranscriptionsUrl(): String = "${AiProviderConfig.GROQ_BASE_URL}/audio/transcriptions"
 
+    internal fun sanitizeAiText(raw: String?): String {
+        if (raw == null) return ""
+        val cleaned = stripReasoningThinkTags(raw)
+        if (cleaned.isBlank()) return ""
+        val lower = cleaned.lowercase()
+        if (lower == "null" || lower == "undefined" || lower == "(null)") return ""
+        return cleaned
+    }
+
+    internal fun safeJsonString(obj: JSONObject?, key: String): String {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return ""
+        val value = obj.opt(key) ?: return ""
+        if (value === JSONObject.NULL) return ""
+        val str = value.toString()
+        val lower = str.trim().lowercase()
+        return if (lower == "null" || lower == "undefined") "" else str
+    }
+
+    internal fun extractContentText(obj: JSONObject?, key: String = "content"): String {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return ""
+        return when (val v = obj.opt(key)) {
+            is String -> if (v.trim().equals("null", ignoreCase = true)) "" else v
+            is JSONArray -> buildString {
+                for (i in 0 until v.length()) {
+                    val part = v.opt(i)
+                    when (part) {
+                        is JSONObject -> {
+                            val txt = safeJsonString(part, "text")
+                                .ifBlank { safeJsonString(part, "content") }
+                                .ifBlank { safeJsonString(part, "value") }
+                            if (txt.isNotEmpty()) append(txt)
+                        }
+                        is String -> {
+                            if (!part.trim().equals("null", ignoreCase = true)) append(part)
+                        }
+                    }
+                }
+            }
+            is JSONObject -> safeJsonString(v, "text").ifBlank { safeJsonString(v, "value") }
+            else -> ""
+        }
+    }
+
     internal fun stripReasoningThinkTags(raw: String): String {
         var cleaned = THINK_TAG_REGEX.replace(raw, "")
         cleaned = ELICITATIONS_GROUP_REGEX.replace(cleaned, "")
@@ -858,20 +901,60 @@ object TapMindDirectAiFallback {
 
     internal fun extractGroqErrorMessage(rawBody: String): String {
         return runCatching {
-            JSONObject(rawBody).optJSONObject("error")?.optString("message").orEmpty()
+            val root = JSONObject(rawBody)
+            val errObj = root.optJSONObject("error")
+            if (errObj != null) {
+                return@runCatching safeJsonString(errObj, "message")
+                    .ifBlank { safeJsonString(errObj, "code") }
+                    .ifBlank { errObj.toString().take(180) }
+            }
+            safeJsonString(root, "error")
         }.getOrDefault("")
     }
 
     internal fun parseChatCompletionPayload(rawBody: String): JSONObject {
         val trimmed = rawBody.trim().trimStart('\uFEFF')
-        if (trimmed.isBlank()) {
-            throw IOException("Empty response body from AI server")
+        if (trimmed.isBlank() || trimmed.equals("null", ignoreCase = true)) {
+            return JSONObject().put("choices", JSONArray())
         }
         if (trimmed.startsWith("{")) {
-            return JSONObject(trimmed)
+            return runCatching { JSONObject(trimmed) }.getOrElse {
+                JSONObject().put("output_text", trimmed)
+            }
+        }
+        if (trimmed.startsWith("[")) {
+            // Some proxies return a JSON array of SSE/completion chunks
+            val arr = runCatching { JSONArray(trimmed) }.getOrNull()
+            if (arr != null && arr.length() > 0) {
+                val contentBuf = StringBuilder()
+                val reasoningBuf = StringBuilder()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val parsed = parseGroqChatResponse(obj)
+                    if (parsed.text.isNotEmpty()) contentBuf.append(parsed.text)
+                    val choice = obj.optJSONArray("choices")?.optJSONObject(0)
+                    val delta = choice?.optJSONObject("delta") ?: choice?.optJSONObject("message")
+                    val r = safeJsonString(delta, "reasoning_content")
+                        .ifBlank { safeJsonString(delta, "reasoning") }
+                        .ifBlank { safeJsonString(delta, "thought") }
+                    if (r.isNotEmpty()) reasoningBuf.append(r)
+                }
+                val finalTxt = contentBuf.toString().ifBlank { reasoningBuf.toString() }
+                if (finalTxt.isNotBlank()) {
+                    return JSONObject().put(
+                        "choices",
+                        JSONArray().put(
+                            JSONObject().put("index", 0)
+                                .put("message", JSONObject().put("role", "assistant").put("content", finalTxt))
+                        )
+                    )
+                }
+                return arr.optJSONObject(arr.length() - 1) ?: JSONObject().put("choices", JSONArray())
+            }
         }
         if (trimmed.startsWith("data:", ignoreCase = true) || trimmed.contains("\ndata:", ignoreCase = true)) {
             val contentBuf = StringBuilder()
+            val reasoningBuf = StringBuilder()
             val toolCallDeltas = linkedMapOf<Int, JSONObject>()
             var lastChunkObj: JSONObject? = null
             for (line in trimmed.lineSequence()) {
@@ -881,16 +964,43 @@ object TapMindDirectAiFallback {
                 if (payload.isBlank() || payload == "[DONE]") continue
                 val chunk = runCatching { JSONObject(payload) }.getOrNull() ?: continue
                 lastChunkObj = chunk
+                // Handle Gemini/Responses API wrapped chunks inside SSE
+                val chunkOutputText = safeJsonString(chunk, "output_text")
+                    .ifBlank { safeJsonString(chunk, "response") }
+                if (chunkOutputText.isNotEmpty()) contentBuf.append(chunkOutputText)
+                val candidatesArr = chunk.optJSONArray("candidates")
+                if (candidatesArr != null) {
+                    val cParts = candidatesArr.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
+                    if (cParts != null) {
+                        for (pi in 0 until cParts.length()) {
+                            val p = cParts.optJSONObject(pi) ?: continue
+                            val pt = safeJsonString(p, "text")
+                            if (pt.isNotEmpty()) {
+                                if (p.optBoolean("thought", false)) reasoningBuf.append(pt) else contentBuf.append(pt)
+                            }
+                        }
+                    }
+                }
                 val choice = chunk.optJSONArray("choices")?.optJSONObject(0) ?: continue
+                val choiceText = safeJsonString(choice, "text")
+                if (choiceText.isNotEmpty()) contentBuf.append(choiceText)
                 val msg = choice.optJSONObject("message")
                 if (msg != null) {
-                    val mContent = msg.optString("content").orEmpty()
+                    val mContent = extractContentText(msg, "content")
                     if (mContent.isNotEmpty()) contentBuf.append(mContent)
+                    val mReason = safeJsonString(msg, "reasoning_content")
+                        .ifBlank { safeJsonString(msg, "reasoning") }
+                        .ifBlank { safeJsonString(msg, "thought") }
+                    if (mReason.isNotEmpty()) reasoningBuf.append(mReason)
                 }
                 val delta = choice.optJSONObject("delta")
                 if (delta != null) {
-                    val dContent = delta.optString("content").orEmpty()
+                    val dContent = extractContentText(delta, "content")
                     if (dContent.isNotEmpty()) contentBuf.append(dContent)
+                    val dReason = safeJsonString(delta, "reasoning_content")
+                        .ifBlank { safeJsonString(delta, "reasoning") }
+                        .ifBlank { safeJsonString(delta, "thought") }
+                    if (dReason.isNotEmpty()) reasoningBuf.append(dReason)
                     val tcArr = delta.optJSONArray("tool_calls")
                     if (tcArr != null) {
                         for (i in 0 until tcArr.length()) {
@@ -901,16 +1011,16 @@ object TapMindDirectAiFallback {
                                     .put("type", "function")
                                     .put("function", JSONObject().put("name", "").put("arguments", ""))
                             }
-                            val idStr = tcDelta.optString("id")
+                            val idStr = safeJsonString(tcDelta, "id")
                             if (idStr.isNotBlank()) acc.put("id", idStr)
                             val fnDelta = tcDelta.optJSONObject("function")
                             if (fnDelta != null) {
                                 val accFn = acc.getJSONObject("function")
-                                val fnName = fnDelta.optString("name")
+                                val fnName = safeJsonString(fnDelta, "name")
                                 if (fnName.isNotBlank()) {
                                     accFn.put("name", accFn.optString("name") + fnName)
                                 }
-                                val fnArgs = fnDelta.optString("arguments")
+                                val fnArgs = safeJsonString(fnDelta, "arguments")
                                 if (fnArgs.isNotEmpty()) {
                                     accFn.put("arguments", accFn.optString("arguments") + fnArgs)
                                 }
@@ -919,10 +1029,12 @@ object TapMindDirectAiFallback {
                     }
                 }
             }
-            if (contentBuf.isNotEmpty() || toolCallDeltas.isNotEmpty()) {
+            val mergedText = sanitizeAiText(contentBuf.toString())
+                .ifBlank { sanitizeAiText(reasoningBuf.toString()) }
+            if (mergedText.isNotEmpty() || toolCallDeltas.isNotEmpty()) {
                 val msgObj = JSONObject()
                     .put("role", "assistant")
-                    .put("content", contentBuf.toString())
+                    .put("content", mergedText)
                 if (toolCallDeltas.isNotEmpty()) {
                     msgObj.put("tool_calls", JSONArray().apply {
                         toolCallDeltas.values.forEach { put(it) }
@@ -935,7 +1047,9 @@ object TapMindDirectAiFallback {
             }
             if (lastChunkObj != null) return lastChunkObj
         }
-        return JSONObject(trimmed)
+        return runCatching { JSONObject(trimmed) }.getOrElse {
+            JSONObject().put("output_text", trimmed)
+        }
     }
 
     internal fun executeGroqChatCompletion(
@@ -947,6 +1061,7 @@ object TapMindDirectAiFallback {
         val reqBuilder = Request.Builder()
             .url(buildChatCompletionsUrl(baseUrl))
             .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
             .post(requestBodyJson.toRequestBody(JSON_MEDIA_TYPE))
         val cleanKey = apiKey.trim()
         if (cleanKey.isNotBlank()) {
@@ -963,7 +1078,21 @@ object TapMindDirectAiFallback {
                     message = "HTTP ${resp.code}${if (errMsg.isNotBlank()) ": ${errMsg.take(220)}" else ": ${rawBody.take(180)}"}"
                 )
             }
-            return parseChatCompletionPayload(rawBody)
+            val parsedJson = parseChatCompletionPayload(rawBody)
+            // Some proxies return HTTP 200 with an embedded error object and zero choices
+            val hasChoices = (parsedJson.optJSONArray("choices")?.length() ?: 0) > 0
+            val hasCandidates = (parsedJson.optJSONArray("candidates")?.length() ?: 0) > 0
+            val hasOutput = safeJsonString(parsedJson, "output_text").isNotBlank() ||
+                safeJsonString(parsedJson, "response").isNotBlank()
+            if (!hasChoices && !hasCandidates && !hasOutput && parsedJson.has("error") && !parsedJson.isNull("error")) {
+                val errMsg = extractGroqErrorMessage(rawBody)
+                throw GroqHttpException(
+                    statusCode = 502,
+                    rawBody = rawBody,
+                    message = errMsg.ifBlank { "Upstream AI proxy returned an error." }
+                )
+            }
+            return parsedJson
         }
     }
 
@@ -983,29 +1112,32 @@ object TapMindDirectAiFallback {
         val choices = root.optJSONArray("choices")
         val firstChoice = choices?.optJSONObject(0)
         val message = firstChoice?.optJSONObject("message") ?: firstChoice?.optJSONObject("delta")
-        val rawContent = when {
-            message != null && !message.isNull("content") -> {
-                val contentVal = message.opt("content")
-                when (contentVal) {
-                    is JSONArray -> buildString {
-                        for (i in 0 until contentVal.length()) {
-                            val part = contentVal.opt(i)
-                            when (part) {
-                                is JSONObject -> append(part.optString("text").ifBlank { part.optString("content") })
-                                is String -> append(part)
-                            }
-                        }
-                    }
-                    is String -> contentVal
-                    else -> message.optString("content").orEmpty()
-                }
-            }
-            firstChoice != null && !firstChoice.isNull("text") -> firstChoice.optString("text").orEmpty()
+
+        var rawContent = when {
+            message != null -> extractContentText(message, "content")
+                .ifBlank { safeJsonString(message, "text") }
+                .ifBlank { safeJsonString(message, "output_text") }
+                .ifBlank { safeJsonString(message, "response") }
+            firstChoice != null -> safeJsonString(firstChoice, "text")
+                .ifBlank { safeJsonString(firstChoice, "content") }
             else -> ""
-        }.ifBlank {
-            message?.optString("reasoning_content").orEmpty()
         }
-        val cleanText = stripReasoningThinkTags(rawContent)
+        if (rawContent.isBlank()) {
+            rawContent = safeJsonString(message, "reasoning_content")
+                .ifBlank { safeJsonString(message, "reasoning") }
+                .ifBlank { safeJsonString(message, "thought") }
+        }
+        if (rawContent.isBlank()) {
+            rawContent = safeJsonString(root, "output_text")
+                .ifBlank { safeJsonString(root, "response") }
+                .ifBlank { safeJsonString(root, "text") }
+                .ifBlank { extractContentText(root, "content") }
+        }
+        if (rawContent.isBlank() && root.has("candidates")) {
+            val geminiFallback = parseGeminiNormalResponse(root)
+            rawContent = geminiFallback.text
+        }
+        // Check legacy single `function_call` object if `tool_calls` array is empty
         val calls = mutableListOf<JSONObject>()
         val tcArr = message?.optJSONArray("tool_calls")
         if (tcArr != null) {
@@ -1014,6 +1146,25 @@ object TapMindDirectAiFallback {
                 calls.add(tc)
             }
         }
+        if (calls.isEmpty() && message?.optJSONObject("function_call") != null) {
+            val fc = message.optJSONObject("function_call")!!
+            val fnName = safeJsonString(fc, "name")
+            if (fnName.isNotBlank()) {
+                calls.add(
+                    JSONObject()
+                        .put("id", "fc_0")
+                        .put("type", "function")
+                        .put(
+                            "function",
+                            JSONObject()
+                                .put("name", fnName)
+                                .put("arguments", safeJsonString(fc, "arguments").ifBlank { "{}" })
+                        )
+                )
+            }
+        }
+
+        val cleanText = sanitizeAiText(rawContent)
         return ParsedGroqChoice(
             text = cleanText,
             toolCalls = calls,
@@ -1050,8 +1201,12 @@ object TapMindDirectAiFallback {
                 )
             }
             val trimmed = rawBody.trim().trimStart('\uFEFF')
-            if (trimmed.isBlank()) throw IOException("Empty response body from Gemini API")
-            return JSONObject(trimmed)
+            if (trimmed.isBlank() || trimmed.equals("null", ignoreCase = true)) {
+                return JSONObject().put("candidates", JSONArray())
+            }
+            return runCatching { JSONObject(trimmed) }.getOrElse {
+                JSONObject().put("output_text", trimmed)
+            }
         }
     }
 
@@ -1069,7 +1224,7 @@ object TapMindDirectAiFallback {
                 if (fnCall != null) {
                     calls.add(fnCall)
                 }
-                val partText = part.optString("text")
+                val partText = safeJsonString(part, "text")
                 if (partText.isNotBlank()) {
                     anyTextFallback.append(partText)
                     if (!part.optBoolean("thought", false)) {
@@ -1078,9 +1233,12 @@ object TapMindDirectAiFallback {
                 }
             }
         }
-        val cleanText = stripReasoningThinkTags(
-            visibleText.toString().ifBlank { anyTextFallback.toString() }
-        )
+        val rawCombined = visibleText.toString()
+            .ifBlank { anyTextFallback.toString() }
+            .ifBlank { safeJsonString(root, "output_text") }
+            .ifBlank { safeJsonString(root, "response") }
+            .ifBlank { safeJsonString(firstCandidate, "text") }
+        val cleanText = sanitizeAiText(rawCombined)
         return ParsedGeminiNormalResponse(
             text = cleanText,
             functionCalls = calls,
@@ -1254,7 +1412,15 @@ object TapMindDirectAiFallback {
                     if (parsed.text.isNotBlank()) {
                         return@withContext parsed.text to "Gemini ⚡ ${AiProviderConfig.shortModelDisplayName(modelId)}"
                     }
-                    throw IOException("Empty response from Gemini ($modelId)")
+                    if (allowTools) {
+                        allowTools = false
+                        continue
+                    }
+                    if (round < 2) {
+                        continue
+                    }
+                    Log.w(TAG, "Gemini ($modelId) returned blank after retries")
+                    break
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1433,7 +1599,15 @@ object TapMindDirectAiFallback {
                     if (parsed.text.isNotBlank()) {
                         return@withContext parsed.text to "$providerPrefix ${AiProviderConfig.shortModelDisplayName(modelId)}"
                     }
-                    throw IOException("Empty response from $providerPrefix ($modelId)")
+                    if (allowTools) {
+                        allowTools = false
+                        continue
+                    }
+                    if (round < 2) {
+                        continue
+                    }
+                    Log.w(TAG, "$providerPrefix ($modelId) returned blank after retries")
+                    break
                 }
             } catch (ce: CancellationException) {
                 throw ce

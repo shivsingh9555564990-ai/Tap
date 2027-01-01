@@ -4,6 +4,7 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -64,6 +65,7 @@ data class FetchedWebSnippet(
 object TapMindLiveGoogleSearchEngine {
     private const val TAG = "TapMindLiveSearch"
     const val TOOL_NAME_WEB_SEARCH = "web_search_live"
+    const val TOOL_NAME_DEEP_RESEARCH = "deep_research"
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -191,6 +193,196 @@ object TapMindLiveGoogleSearchEngine {
             succeeded = true,
             groundedViaWeb = true
         )
+    }
+
+    /**
+     * Multi-query Deep Research engine for Normal Mode:
+     * Runs parallel searches across DuckDuckGo Web, Google News RSS, and Bing News RSS,
+     * unwraps target website URLs, fetches readable text from top online websites in parallel,
+     * and returns a structured, source-cited digest for thorough synthesis.
+     */
+    suspend fun deepResearchOnline(
+        topic: String,
+        subQueries: List<String> = emptyList(),
+        maxPagesToFetch: Int = 5
+    ): LiveGoogleSearchResult = withContext(Dispatchers.IO) {
+        val cleanTopic = topic.trim()
+        if (cleanTopic.isBlank()) {
+            return@withContext LiveGoogleSearchResult(
+                query = "",
+                summaryText = "Empty deep research topic.",
+                succeeded = false
+            )
+        }
+
+        val expandedQueries = buildList {
+            add(cleanTopic)
+            subQueries.map { it.trim() }.filter { it.isNotBlank() && !it.equals(cleanTopic, ignoreCase = true) }
+                .take(3)
+                .forEach { add(it) }
+            if (size == 1) {
+                add("$cleanTopic latest facts details")
+                add("$cleanTopic overview comparison")
+            }
+        }.distinct().take(4)
+
+        val searchResults = withTimeoutOrNull(14_000L) {
+            coroutineScope {
+                expandedQueries.map { q ->
+                    async(Dispatchers.IO) {
+                        val ddgDeferred = async {
+                            withTimeoutOrNull(6_000L) { fetchDuckDuckGoHtml(q) }.orEmpty()
+                        }
+                        val gNewsDeferred = async {
+                            withTimeoutOrNull(5_000L) { fetchGoogleNewsRss(q).first }.orEmpty()
+                        }
+                        val bNewsDeferred = async {
+                            withTimeoutOrNull(5_000L) { fetchBingNewsRss(q) }.orEmpty()
+                        }
+                        ddgDeferred.await() + gNewsDeferred.await() + bNewsDeferred.await()
+                    }
+                }.awaitAll().flatten()
+            }
+        }.orEmpty()
+
+        val uniqueSnippets = searchResults
+            .filter { it.title.isNotBlank() }
+            .distinctBy { it.title.lowercase() }
+
+        val candidateUrls = uniqueSnippets
+            .mapNotNull { snip ->
+                val raw = unwrapDuckDuckGoRedirectUrl(snip.url)
+                if (raw.startsWith("https://") || raw.startsWith("http://")) {
+                    // Skip Google News redirect stubs when fetching full article body
+                    if (raw.contains("news.google.com/rss/articles", ignoreCase = true)) null
+                    else snip.title to raw
+                } else null
+            }
+            .distinctBy { (_, url) -> url.lowercase().substringBefore('#') }
+            .take(maxPagesToFetch.coerceIn(2, 6))
+
+        val pageExtracts = if (candidateUrls.isNotEmpty()) {
+            withTimeoutOrNull(12_000L) {
+                coroutineScope {
+                    candidateUrls.map { (title, url) ->
+                        async(Dispatchers.IO) {
+                            val excerpt = withTimeoutOrNull(6_000L) { fetchReadableWebpageText(url, 1200) }.orEmpty()
+                            Triple(title, url, excerpt)
+                        }
+                    }.awaitAll()
+                }
+            }.orEmpty().filter { it.third.length >= 80 }
+        } else emptyList()
+
+        if (uniqueSnippets.isEmpty() && pageExtracts.isEmpty()) {
+            return@withContext LiveGoogleSearchResult(
+                query = cleanTopic,
+                summaryText = "Deep research could not reach online sources right now. Please check internet connection.",
+                succeeded = false,
+                groundedViaWeb = false
+            )
+        }
+
+        val sources = buildList {
+            pageExtracts.forEach { (title, url, _) ->
+                add("${title.take(60)} ($url)")
+            }
+            if (size < 6) {
+                uniqueSnippets.forEach { item ->
+                    if (size < 8) {
+                        val label = if (item.source.isNotBlank()) "${item.source}: ${item.title.take(65)}" else item.title.take(70)
+                        add(label)
+                    }
+                }
+            }
+        }.distinct().take(8)
+
+        val digest = buildString {
+            appendLine("DEEP RESEARCH TOPIC: $cleanTopic")
+            appendLine("SEARCH QUERIES USED: ${expandedQueries.joinToString(" | ")}")
+            if (pageExtracts.isNotEmpty()) {
+                appendLine()
+                appendLine("=== DETAILED WEBSITE EXTRACTS (${pageExtracts.size} pages) ===")
+                pageExtracts.forEachIndexed { idx, (title, url, excerpt) ->
+                    appendLine("[SITE ${idx + 1}] ${title.take(100)}")
+                    appendLine("URL: $url")
+                    appendLine("CONTENT: ${excerpt.take(1000)}")
+                    appendLine()
+                }
+            }
+            if (uniqueSnippets.isNotEmpty()) {
+                appendLine("=== SEARCH HEADLINES & SNIPPETS (${uniqueSnippets.take(12).size}) ===")
+                uniqueSnippets.take(12).forEachIndexed { idx, item ->
+                    append("${idx + 1}. ${item.title.take(115)}")
+                    if (item.source.isNotBlank()) append(" [${item.source.take(28)}]")
+                    if (item.publishedAt.isNotBlank()) append(" (${item.publishedAt.take(22)})")
+                    appendLine()
+                    if (item.snippet.isNotBlank()) {
+                        appendLine("   ${item.snippet.take(220)}")
+                    }
+                }
+            }
+        }.trim()
+
+        Log.i(TAG, "Deep Research OK for '$cleanTopic' (${uniqueSnippets.size} snippets, ${pageExtracts.size} pages extracted)")
+        LiveGoogleSearchResult(
+            query = cleanTopic,
+            summaryText = digest,
+            sources = sources,
+            modelUsed = "Deep Research (${pageExtracts.size} sites + ${uniqueSnippets.size} hits)",
+            succeeded = true,
+            groundedViaWeb = true
+        )
+    }
+
+    internal fun unwrapDuckDuckGoRedirectUrl(rawUrl: String): String {
+        val clean = decodeHtmlEntities(rawUrl.trim())
+        if (clean.isBlank()) return ""
+        val normalized = if (clean.startsWith("//")) "https:$clean" else clean
+        val uddgMarker = "uddg="
+        val idx = normalized.indexOf(uddgMarker)
+        if (idx >= 0) {
+            val encoded = normalized.substring(idx + uddgMarker.length).substringBefore('&')
+            val decoded = runCatching { java.net.URLDecoder.decode(encoded, "UTF-8") }.getOrDefault("")
+            if (decoded.startsWith("http://") || decoded.startsWith("https://")) return decoded
+        }
+        return normalized
+    }
+
+    internal fun fetchReadableWebpageText(url: String, maxChars: Int = 1200): String {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://")) return ""
+        return runCatching {
+            val req = Request.Builder()
+                .url(cleanUrl)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
+                .header("Accept", "text/html,application/xhtml+xml")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching ""
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                if (contentType.isNotBlank() && !contentType.contains("html") && !contentType.contains("text")) {
+                    return@runCatching ""
+                }
+                val html = resp.body?.string().orEmpty().take(180_000)
+                extractReadableTextFromHtml(html, maxChars)
+            }
+        }.getOrDefault("")
+    }
+
+    internal fun extractReadableTextFromHtml(html: String, maxChars: Int = 1200): String {
+        if (html.isBlank()) return ""
+        var cleaned = html
+            .replace(Regex("<script[^>]*>.*?</script>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)), " ")
+            .replace(Regex("<style[^>]*>.*?</style>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)), " ")
+            .replace(Regex("<noscript[^>]*>.*?</noscript>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)), " ")
+            .replace(Regex("<svg[^>]*>.*?</svg>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)), " ")
+            .replace(Regex("<nav[^>]*>.*?</nav>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)), " ")
+            .replace(Regex("<header[^>]*>.*?</header>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)), " ")
+            .replace(Regex("<footer[^>]*>.*?</footer>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)), " ")
+            .replace(Regex("<!--.*?-->", setOf(RegexOption.DOT_MATCHES_ALL)), " ")
+        cleaned = stripHtmlTags(cleaned)
+        return cleaned.take(maxChars).trim()
     }
 
     /**
