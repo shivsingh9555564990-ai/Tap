@@ -116,15 +116,15 @@ class NormalLiveWebSocketEngine(
                 emitLifecycle(
                     stage = NormalTurnStage.GENERATING_WAIT,
                     displayLine = "⏳ $providerLabel जवाब जनरेट कर रहा है...",
-                    spokenHindi = "एआई अभी जवाब बना रहा है, थोड़ा इंतज़ार कीजिए।"
+                    spokenHindi = ""
                 )
             }
-            delay(10_000L)
+            delay(6_000L)
             if (!receivedHeaders.get()) {
                 emitLifecycle(
                     stage = NormalTurnStage.GENERATING_WAIT,
                     displayLine = "⏳ $providerLabel अभी प्रोसेस कर रहा है...",
-                    spokenHindi = "सर्वर अभी भी प्रोसेस कर रहा है, बस कुछ देर और।"
+                    spokenHindi = "जवाब बनने में थोड़ा समय लग रहा है, मैं इंतज़ार कर रहा हूँ।"
                 )
             }
             delay(12_000L)
@@ -132,7 +132,7 @@ class NormalLiveWebSocketEngine(
                 emitLifecycle(
                     stage = NormalTurnStage.GENERATING_WAIT,
                     displayLine = "⏳ सर्वर से जवाब का इंतज़ार जारी है...",
-                    spokenHindi = "जवाब आने में समय लग रहा है, मैं इंतज़ार कर रहा हूँ।"
+                    spokenHindi = ""
                 )
             }
         }
@@ -144,7 +144,7 @@ class NormalLiveWebSocketEngine(
                         emitLifecycle(
                             stage = NormalTurnStage.CONNECTING_SERVER,
                             displayLine = "🔌 $providerLabel सर्वर से कनेक्ट हो रहा है...",
-                            spokenHindi = "एआई सर्वर से कनेक्ट हो रहा है।"
+                            spokenHindi = ""
                         )
                     }
                 }
@@ -153,7 +153,7 @@ class NormalLiveWebSocketEngine(
                         emitLifecycle(
                             stage = NormalTurnStage.CONNECTED_SERVER,
                             displayLine = "✅ $providerLabel सर्वर से कनेक्ट हो गया",
-                            spokenHindi = "सर्वर से कनेक्ट हो गया।"
+                            spokenHindi = ""
                         )
                     }
                 }
@@ -166,11 +166,7 @@ class NormalLiveWebSocketEngine(
                             } else {
                                 "📨 रिक्वेस्ट $providerLabel तक पहुँच गई, जवाब बन रहा है..."
                             },
-                            spokenHindi = if (isFollowUpRound) {
-                                "टूल का रिजल्ट एआई को भेज दिया है, अब फाइनल जवाब बन रहा है।"
-                            } else {
-                                "रिक्वेस्ट एआई तक पहुँच गई है, अब जवाब बन रहा है।"
-                            }
+                            spokenHindi = ""
                         )
                     }
                 }
@@ -179,7 +175,7 @@ class NormalLiveWebSocketEngine(
                         emitLifecycle(
                             stage = NormalTurnStage.RECEIVING_REPLY,
                             displayLine = "📥 $providerLabel का जवाब मिल रहा है...",
-                            spokenHindi = "एआई का जवाब आना शुरू हो गया है।"
+                            spokenHindi = ""
                         )
                     }
                 }
@@ -205,7 +201,7 @@ class NormalLiveWebSocketEngine(
     val isGoogleSearchActive: Boolean
         get() = activeGoogleSearchEnabled
 
-    private fun buildSystemPrompt(
+    internal fun buildSystemPrompt(
         memoryContext: String,
         recentHistory: String,
         isFloatingOverlayTurn: Boolean = false,
@@ -230,6 +226,7 @@ class NormalLiveWebSocketEngine(
             appendLine("- `music_control(action, query, artist, criteria, index, track_id, position_sec, delta_sec, enabled, repeat_mode)`: BUILT-IN TapMind music player & catalog (play_music, play_track_at, search_music, download_music, pause_music, resume_music, stop_music, next_track, previous_track, seek_music, seek_forward, seek_backward, set_shuffle, toggle_shuffle, set_repeat, cycle_repeat, list_queue, list_offline_music, delete_offline_music, music_status).")
             appendLine("MUSIC RULE (STRICT — ZERO DEFLECTION): Whenever user asks to play, search, download, seek, pause, skip, shuffle, repeat, or check music/songs/bhajans, ALWAYS call `music_control` immediately inside TapMind. NEVER tell the user to open YouTube Music / YT Music / Spotify or play it themselves! Only report exact track, playback state, and timestamp actually returned in `music_state`. Only route to Task Mode if user explicitly asks to open YouTube/Spotify app.")
             appendLine("- `app_control(category, action, ...)`: FULL control of EVERY TapMind feature — recording, notes_pdf (list_notes_pdfs, open_note_pdf, share_note_pdf, delete_note_pdf, read_note_aloud, generate_topic_notes_pdf with query=<detailed topic> — ALWAYS call generate_topic_notes_pdf when user asks to create/research a PDF on any topic!), sos, documents, band, memory_fields, settings (get_full_app_state, set_vision_power, set_demo_max_streaming, set_screen_highlighter, set_floating_tts_mode, set_floating_skydive, set_auto_intent_routing, set_offline_voice_language, set_thinking_level, set_task_sub_mode, download_offline_voice), task_control (get_task_status, pause_task, resume_task, stop_task, list_task_plan, clear_task_plan, delete_task_plan_item, run_saved_plan), chat_history (list_chat_sessions, switch_chat_session, delete_chat_session, new_task_chat, new_normal_chat), virtual_browser (vb_open, vb_inspect, vb_action, vb_close), mode_nav (dispatch_to_task_mode, update_running_task, switch_to_task_mode, switch_to_normal_mode, open_app_tab, switch_translator, set_activation_mode, set_wake_word), direct_system (`direct_system_api` JSON: volume/brightness/dnd/ringer/torch/media/clipboard/info), screen_highlight, utility.")
+            appendLine("DIRECT ANDROID API RULE: For volume (exact %, up/down, mute), brightness (exact %, up/down, auto), flashlight/torch, DND, ringer/vibrate, media keys, clipboard, or battery/system info, ALWAYS call `app_control(category=\"direct_system\", action=\"direct_system_api\", content='{\"category\":\"audio|brightness|torch|dnd|vibrate|media|clipboard|system_info\",...}')` immediately instead of handing off to Settings UI. Only hand off to Task Mode if the API reports unavailable/denied.")
             appendLine("- `save_memory(key, value)`: save lasting user facts.")
             appendLine("TASK HANDOFF: For external phone app automation (WhatsApp, Chrome, calls, messages, WiFi/BT, explicit YouTube app), call `app_control(category=\"mode_nav\", action=\"dispatch_to_task_mode\", content=<goal, app, details>, label=<short title>)`.")
             appendLine("CROSS-MODE PERMISSION RULE (STRICT): Never assume a cross-mode message or handoff between Normal Mode and Task Mode was sent automatically. When a tool returns `awaiting_user_permission`, tell the user clearly in Hindi to tap Allow/Cancel on the permission popup.")
@@ -300,6 +297,7 @@ class NormalLiveWebSocketEngine(
 
     private fun providerDisplayName(mode: AiProviderMode): String = when (mode) {
         AiProviderMode.GEMINI_API -> "Gemini AI"
+        AiProviderMode.GEMINI_NORMAL_LIVE -> "Gemini 4 Live"
         AiProviderMode.CUSTOM_BASE_URL -> "SuperAvon"
         AiProviderMode.GROQ_API,
         AiProviderMode.GEMINI_TASK_LIVE,
@@ -893,7 +891,7 @@ class NormalLiveWebSocketEngine(
         }
     }
 
-    private suspend fun executeNormalToolCall(
+    internal suspend fun executeNormalToolCall(
         callName: String,
         argsObj: JSONObject,
         cleanInput: String,
@@ -1419,7 +1417,7 @@ class NormalLiveWebSocketEngine(
             // recording
             "start_recording", "stop_recording_make_pdf", "get_recording_status", "set_lecture_mic",
             // notes_pdf
-            "list_notes_pdfs", "open_note_pdf", "share_note_pdf", "delete_note_pdf", "read_note_aloud", "generate_topic_notes_pdf",
+            "list_notes_pdfs", "open_note_pdf", "share_note_pdf", "delete_note_pdf", "read_note_aloud", "generate_topic_notes_pdf", "generate_topic_notes_pdf",
             // sos
             "list_sos_contacts", "save_sos_contact", "delete_sos_contact", "set_primary_sos_contact", "trigger_sos",
             // documents

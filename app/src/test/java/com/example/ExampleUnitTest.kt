@@ -92,10 +92,11 @@ class ExampleUnitTest {
         assertEquals("AQ.test_gemini_key_1", restored?.geminiTaskProfile?.primaryApiKey())
         assertEquals("gemini-4-live", restored?.geminiTaskProfile?.selectedModel)
 
-        // Silent Tool-Only + Plan/Execute Gemini 4 Live engine declares 26 task tools (including dynamic thinking, music, AI PDF & selective virtual browser!)
+        // Silent Tool-Only + Plan/Execute Gemini 4 Live engine declares 27 task tools (including dynamic thinking, music, AI PDF, A-to-Z app_control & selective virtual browser!)
         val geminiTools = com.example.ai.GeminiTaskLiveWebSocketEngine.GEMINI_TASK_TOOL_NAMES
-        assertEquals(26, geminiTools.size)
+        assertEquals(27, geminiTools.size)
         assertTrue(geminiTools.contains("generate_topic_notes_pdf"))
+        assertTrue(geminiTools.contains("app_control"))
         assertFalse(geminiTools.contains("chat_reply"))
         assertTrue(geminiTools.contains("execute_actions"))
         assertTrue(geminiTools.contains("finish_task"))
@@ -356,6 +357,7 @@ class ExampleUnitTest {
                 AiProviderMode.GROQ_API,
                 AiProviderMode.GEMINI_API,
                 AiProviderMode.CUSTOM_BASE_URL,
+                AiProviderMode.GEMINI_NORMAL_LIVE,
                 AiProviderMode.GEMINI_TASK_LIVE,
                 AiProviderMode.GEMINI_PLAN_MODE
             ),
@@ -3030,6 +3032,39 @@ class ExampleUnitTest {
         assertTrue(extracted.contains("ISRO successfully launched"))
         assertFalse(extracted.contains("alert(1)"))
         assertFalse(extracted.contains("color:red"))
+    }
+
+    @Test
+    fun musicCriteriaParsingAndRanking_stripsMetaTokensAndEnforcesArtistMoodCriteria() {
+        val parsed = com.example.music.TapMindMusicCatalogClient.parseSongCriteria(
+            rawQuery = "sad mood song by Arijit"
+        )
+        assertFalse(
+            "Meta words ('mood', 'by', 'song') must not force hasSpecificSongName=true; got ${parsed.songTitleTokens}",
+            parsed.hasSpecificSongName
+        )
+        assertTrue(parsed.matchedArtistPhrase.contains("arijit"))
+        assertTrue(parsed.criteriaTokens.contains("sad"))
+
+        val matchingTrack = com.example.music.TapMindMusicTrack(
+            trackId = "match_1",
+            title = "Sad Hindi Song - Channa Mereya",
+            artist = "Arijit Singh",
+            criteriaTags = "hindi sad heartbreak",
+            streamUrl = "https://example.com/sad_arijit.mp3"
+        )
+        val wrongMoodWrongArtist = com.example.music.TapMindMusicTrack(
+            trackId = "wrong_1",
+            title = "Happy Party Anthem",
+            artist = "DJ Unknown",
+            criteriaTags = "party dance happy",
+            streamUrl = "https://example.com/party.mp3"
+        )
+        val matchScore = com.example.music.TapMindMusicCatalogClient.scoreTrackAgainstCriteria(matchingTrack, parsed)
+        val wrongScore = com.example.music.TapMindMusicCatalogClient.scoreTrackAgainstCriteria(wrongMoodWrongArtist, parsed)
+        assertTrue("Matching artist+mood track ($matchScore) must beat unrelated ($wrongScore)", matchScore > wrongScore)
+        assertTrue("Matching artist+mood score ($matchScore) should be strongly positive (>=35)", matchScore >= 35)
+        assertTrue("Unrelated track ($wrongScore) should be penalized well below 35", wrongScore < 35)
     }
 }
 

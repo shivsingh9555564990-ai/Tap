@@ -185,6 +185,10 @@ data class AgentLiveState(
     val isNormalLiveWsConnected: Boolean = false,
     val isNormalLiveWsConnecting: Boolean = false,
     val isNormalLiveVoiceLoopActive: Boolean = false,
+    val isNormalLiveDuplexAudioActive: Boolean = false,
+    val isNormalLiveMicMuted: Boolean = false,
+    val isNormalPermanentMicEnabled: Boolean = true,
+    val isNormalLiveAiStreamingAudio: Boolean = false,
     val normalLiveWsModel: String = "",
     val normalLiveWsLatencyMs: Long = 0L,
     val normalLivePartialTranscript: String = "",
@@ -264,6 +268,7 @@ object AgentRuntimeState {
     private const val KEY_TASK_MODE_TESTING_BYPASS = "tapmind_task_mode_testing_bypass"
     private const val KEY_NORMAL_MODE_TESTING_BYPASS = "tapmind_normal_mode_testing_bypass"
     private const val KEY_TASK_PERMANENT_MIC_ENABLED = "tapmind_task_permanent_mic_enabled"
+    private const val KEY_NORMAL_PERMANENT_MIC_ENABLED = "tapmind_normal_permanent_mic_enabled"
 
     private val vaultJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -464,6 +469,7 @@ object AgentRuntimeState {
             val savedVisionPower = prefs.getBoolean(KEY_VISION_POWER_ENABLED, false)
             val savedScreenHighlighter = prefs.getBoolean(KEY_SCREEN_HIGHLIGHTER_ENABLED, true)
             val savedTaskPermanentMic = prefs.getBoolean(KEY_TASK_PERMANENT_MIC_ENABLED, true)
+            val savedNormalPermanentMic = prefs.getBoolean(KEY_NORMAL_PERMANENT_MIC_ENABLED, true)
             val savedOfflineLang = runCatching {
                 OfflineVoiceLanguage.valueOf(prefs.getString(KEY_OFFLINE_VOICE_LANG, OfflineVoiceLanguage.HINDI.name).orEmpty())
             }.getOrDefault(OfflineVoiceLanguage.HINDI)
@@ -576,6 +582,7 @@ object AgentRuntimeState {
                 isVisionPowerEnabled = savedVisionPower,
                 isScreenHighlighterEnabled = savedScreenHighlighter,
                 isTaskPermanentMicEnabled = savedTaskPermanentMic,
+                isNormalPermanentMicEnabled = savedNormalPermanentMic,
                 offlineSpeechActiveLang = savedOfflineLang,
                 taskSubMode = savedTaskSubMode,
                 isTaskModeTestingBypassEnabled = false,
@@ -875,6 +882,23 @@ object AgentRuntimeState {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_TASK_PERMANENT_MIC_ENABLED, enabled)
+                .apply()
+        }
+    }
+
+    fun setNormalPermanentMicEnabled(context: Context, enabled: Boolean) {
+        ensureVaultLoaded(context)
+        val cur = _state.value
+        _state.value = cur.copy(
+            isNormalPermanentMicEnabled = enabled,
+            isNormalLiveMicMuted = if (!enabled) true else false,
+            isFloatingListeningGlow = if (!enabled) false else cur.isFloatingListeningGlow
+        )
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_NORMAL_PERMANENT_MIC_ENABLED, enabled)
                 .apply()
         }
     }
@@ -1305,7 +1329,7 @@ object AgentRuntimeState {
     fun setTaskLiveAiStreamingAudio(streaming: Boolean) {
         _state.value = _state.value.copy(
             isTaskLiveAiStreamingAudio = streaming,
-            isSpeaking = streaming || _state.value.isSpeaking
+            isSpeaking = streaming || _state.value.isNormalLiveAiStreamingAudio
         )
     }
 
@@ -1318,10 +1342,42 @@ object AgentRuntimeState {
     }
 
     fun setTaskLiveDuplexAudioActive(active: Boolean) {
+        val nextTaskStreaming = if (!active) false else _state.value.isTaskLiveAiStreamingAudio
         _state.value = _state.value.copy(
             isTaskLiveDuplexAudioActive = active,
-            isTaskLiveAiStreamingAudio = if (!active) false else _state.value.isTaskLiveAiStreamingAudio,
+            isTaskLiveAiStreamingAudio = nextTaskStreaming,
+            isSpeaking = if (!active) _state.value.isNormalLiveAiStreamingAudio else _state.value.isSpeaking,
             taskLivePartialTranscript = if (!active) "" else _state.value.taskLivePartialTranscript
+        )
+    }
+
+    fun setNormalLiveMicMuted(muted: Boolean) {
+        _state.value = _state.value.copy(
+            isNormalLiveMicMuted = muted,
+            isFloatingListeningGlow = if (muted) false else _state.value.isFloatingListeningGlow
+        )
+    }
+
+    fun toggleNormalLiveMicMuted(): Boolean {
+        val nextMuted = !_state.value.isNormalLiveMicMuted
+        setNormalLiveMicMuted(nextMuted)
+        return nextMuted
+    }
+
+    fun setNormalLiveAiStreamingAudio(streaming: Boolean) {
+        _state.value = _state.value.copy(
+            isNormalLiveAiStreamingAudio = streaming,
+            isSpeaking = streaming || _state.value.isTaskLiveAiStreamingAudio
+        )
+    }
+
+    fun setNormalLiveDuplexAudioActive(active: Boolean) {
+        val nextNormalStreaming = if (!active) false else _state.value.isNormalLiveAiStreamingAudio
+        _state.value = _state.value.copy(
+            isNormalLiveDuplexAudioActive = active,
+            isNormalLiveAiStreamingAudio = nextNormalStreaming,
+            isSpeaking = if (!active) _state.value.isTaskLiveAiStreamingAudio else _state.value.isSpeaking,
+            normalLivePartialTranscript = if (!active) "" else _state.value.normalLivePartialTranscript
         )
     }
 

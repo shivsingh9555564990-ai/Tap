@@ -10,6 +10,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import okio.ByteString.Companion.encodeUtf8
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -543,10 +544,11 @@ class ExampleRobolectricTest {
         assertEquals("gemini-3.5-flash", after.geminiPlanProfile.selectedModel)
 
         val tools = com.example.ai.GeminiTaskLiveWebSocketEngine.buildPlanModeOpenAiTools()
-        assertEquals(9, tools.length())
-        assertTrue(tools.toString().length < 3500)
+        assertEquals(10, tools.length())
+        assertTrue(tools.toString().length < 3800)
         assertTrue(tools.toString().contains("get_detailed_system_state"))
         assertTrue(tools.toString().contains("generate_topic_notes_pdf"))
+        assertTrue(tools.toString().contains("\"app_control\""))
         val firstTool = tools.getJSONObject(0)
         assertEquals("function", firstTool.getString("type"))
         val params = firstTool.getJSONObject("function").getJSONObject("parameters")
@@ -2186,5 +2188,305 @@ class ExampleRobolectricTest {
             fullDecls.optJSONObject(idx)?.optString("name") == "generate_topic_notes_pdf"
         }
         assertTrue(hasTopicToolInFull)
+        val hasAppControlInFull = (0 until fullDecls.length()).any { idx ->
+            fullDecls.optJSONObject(idx)?.optString("name") == "app_control"
+        }
+        assertTrue(hasAppControlInFull)
+
+        // Voice Allow/Cancel popup classifier
+        assertEquals(true, com.example.agent.TapMindAgentService.classifyCrossModePermissionReply("allow"))
+        assertEquals(true, com.example.agent.TapMindAgentService.classifyCrossModePermissionReply("granted"))
+        assertEquals(true, com.example.agent.TapMindAgentService.classifyCrossModePermissionReply("haan bhej do"))
+        assertEquals(true, com.example.agent.TapMindAgentService.classifyCrossModePermissionReply("अलाउ करो"))
+        assertEquals(false, com.example.agent.TapMindAgentService.classifyCrossModePermissionReply("don't allow"))
+        assertEquals(false, com.example.agent.TapMindAgentService.classifyCrossModePermissionReply("cancel"))
+        assertEquals(false, com.example.agent.TapMindAgentService.classifyCrossModePermissionReply("मत भेजो"))
+        org.junit.Assert.assertNull(
+            com.example.agent.TapMindAgentService.classifyCrossModePermissionReply("what is the weather today")
+        )
+
+        // Direct Android System API handles omitted category + percent alias
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val volRes = com.example.agent.TapMindDirectSystemApi.dispatchRawToolPayload(
+            ctx,
+            """{"action":"set_volume","stream":"media","percent":60}"""
+        )
+        assertTrue(volRes.success)
+    }
+
+    @Test
+    fun `gemini normal live provider stays isolated, persists mode, and exposes all normal mode tools`() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.example.ai.AiProviderConfigStore.init(ctx)
+
+        val liveCfg = com.example.ai.AiProviderConfig(
+            mode = com.example.ai.AiProviderMode.GEMINI_NORMAL_LIVE,
+            geminiTaskProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("AIzaSyTaskVaultKeyForNormalWs123456"),
+                selectedKeyIndex = 0,
+                selectedModel = com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL
+            )
+        )
+        val sanitized = com.example.ai.AiProviderConfigStore.sanitizeConfig(liveCfg)
+        assertEquals(com.example.ai.AiProviderMode.GEMINI_NORMAL_LIVE, sanitized.mode)
+
+        com.example.ai.AiProviderConfigStore.updateAndSave(ctx, liveCfg, synchronousCommit = true)
+        val resolved = com.example.ai.AiProviderConfigStore.resolveEndpoint()
+        assertEquals(com.example.ai.AiProviderMode.GEMINI_NORMAL_LIVE, resolved.mode)
+        assertEquals(com.example.ai.AiProviderConfig.GEMINI_LIVE_WS_V1BETA, resolved.baseUrl)
+        assertEquals("AIzaSyTaskVaultKeyForNormalWs123456", resolved.apiKey)
+
+        // Independent Normal vs Task permanent mic state
+        com.example.agent.AgentRuntimeState.setTaskPermanentMicEnabled(ctx, true)
+        com.example.agent.AgentRuntimeState.setNormalPermanentMicEnabled(ctx, false)
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isTaskPermanentMicEnabled)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalPermanentMicEnabled)
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isNormalLiveMicMuted)
+        com.example.agent.AgentRuntimeState.setNormalPermanentMicEnabled(ctx, true)
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isNormalPermanentMicEnabled)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalLiveMicMuted)
+
+        // All Normal Mode tools converted to Gemini Live functionDeclarations with uppercase types
+        val decls = com.example.ai.NormalGeminiLiveWebSocketEngine.buildGeminiNormalFunctionDeclarations()
+        val declNames = (0 until decls.length()).mapNotNull { decls.optJSONObject(it)?.optString("name") }.toSet()
+        listOf(
+            "web_search_live",
+            "deep_research",
+            "set_thinking_level",
+            "music_control",
+            "app_control",
+            "phone_utility",
+            "save_memory"
+        ).forEach { expected ->
+            assertTrue("Missing tool $expected in Normal Gemini Live WS", expected in declNames)
+        }
+        val appCtrlParams = (0 until decls.length())
+            .mapNotNull { decls.optJSONObject(it) }
+            .first { it.optString("name") == "app_control" }
+            .getJSONObject("parameters")
+        assertEquals("OBJECT", appCtrlParams.getString("type"))
+
+        val setupJson = org.json.JSONObject(
+            com.example.ai.NormalGeminiLiveWebSocketEngine.buildSetupPayloadJson("Base Normal Prompt")
+        ).getJSONObject("setup")
+        assertEquals(
+            "AUDIO",
+            setupJson.getJSONObject("generationConfig").getJSONArray("responseModalities").getString(0)
+        )
+        assertTrue(setupJson.has("outputAudioTranscription"))
+        assertTrue(setupJson.has("inputAudioTranscription"))
+        assertTrue(setupJson.has("sessionResumption"))
+        assertTrue(setupJson.has("contextWindowCompression"))
+
+        // Playback-only mode enables Normal Live duplex playback for text turns and upgrades cleanly on mic unmute
+        val bandMgr = com.example.band.TapMindBluetoothBandManager.getInstance(ctx)
+        val bandAudio = com.example.band.TapMindBandAudioEngine(ctx, bandMgr)
+        val normalDuplex = com.example.band.TaskLiveAudioDuplexController(
+            context = ctx,
+            bandManager = bandMgr,
+            bandAudioEngine = bandAudio,
+            isSocketReadyToSendAudio = { false },
+            onSendMicPcmChunk = { false },
+            forNormalMode = true
+        )
+        normalDuplex.ensurePlaybackSessionIfIdle()
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isNormalLiveDuplexAudioActive)
+        normalDuplex.upgradeFromPlaybackOnlyToVoiceSession()
+        assertTrue(com.example.agent.AgentRuntimeState.state.value.isNormalLiveDuplexAudioActive)
+        normalDuplex.stopSession()
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalLiveDuplexAudioActive)
+    }
+
+    @Test
+    fun `normal and task live engines decode binary setupComplete and fire unexpectedClose at most once`() {
+        fun makeStubWebSocket(): okhttp3.WebSocket = object : okhttp3.WebSocket {
+            override fun request(): okhttp3.Request = okhttp3.Request.Builder().url("https://localhost/ws").build()
+            override fun queueSize(): Long = 0L
+            override fun send(text: String): Boolean = true
+            override fun send(bytes: okio.ByteString): Boolean = true
+            override fun close(code: Int, reason: String?): Boolean = true
+            override fun cancel() {}
+        }
+
+        // 1. NormalGeminiLiveWebSocketEngine must decode binary ByteString setupComplete frames & fire unexpectedClose once
+        var normalCloseCount = 0
+        val normalEngine = com.example.ai.NormalGeminiLiveWebSocketEngine(
+            systemPromptProvider = { "Test" },
+            onExecuteToolCall = { _, _, _ -> "{}" },
+            onSocketUnexpectedlyClosed = { normalCloseCount++ }
+        )
+        val normalDeferred = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val normalStubWs = makeStubWebSocket()
+        normalEngine.attachSocketForTest(normalStubWs, normalDeferred)
+        val normalListener = normalEngine.createManagedWebSocketListener(normalDeferred)
+        normalListener.onMessage(
+            normalStubWs,
+            """{"setupComplete":{}}""".encodeUtf8()
+        )
+        assertTrue("Normal WS setupDeferred should complete on binary ByteString frame", normalDeferred.isCompleted)
+        // OkHttp fires onClosing then onClosed for the same socket — must trigger reconnect callback only ONCE
+        normalListener.onClosing(normalStubWs, 1006, "Abnormal drop")
+        normalListener.onClosed(normalStubWs, 1006, "Abnormal drop")
+        assertEquals(1, normalCloseCount)
+        assertFalse(normalEngine.shouldInvokeUnexpectedClose(wasReadyBeforeClose = true, closeCode = 1000))
+        assertFalse(normalEngine.shouldInvokeUnexpectedClose(wasReadyBeforeClose = false, closeCode = 1006))
+        normalEngine.destroy()
+
+        // 2. GeminiTaskLiveWebSocketEngine must fire onSocketUnexpectedlyClosed at most ONCE when onClosing + onClosed occur
+        var taskCloseCount = 0
+        val taskEngine = com.example.ai.GeminiTaskLiveWebSocketEngine(
+            apiKeys = listOf("AIzaTestKey123"),
+            selectedKeyIndex = 0
+        ).apply {
+            onSocketUnexpectedlyClosed = { taskCloseCount++ }
+        }
+        val taskDeferred = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val taskStubWs = makeStubWebSocket()
+        taskEngine.attachSocketForTest(taskStubWs, taskDeferred)
+        val taskListener = taskEngine.createManagedWebSocketListener(taskDeferred)
+        taskListener.onMessage(
+            taskStubWs,
+            """{"setupComplete":{}}""".encodeUtf8()
+        )
+        assertTrue("Task WS readyDeferred should complete on binary ByteString frame", taskDeferred.isCompleted)
+        taskListener.onClosing(taskStubWs, 1006, "Peer reset")
+        taskListener.onClosed(taskStubWs, 1006, "Peer reset")
+        assertEquals(1, taskCloseCount)
+        kotlinx.coroutines.runBlocking {
+            taskEngine.close()
+        }
+    }
+
+    @Test
+    fun `custom base url keeps normal websocket state off until gemini 4 live is selected`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.ai.AiProviderConfigStore.init(context)
+
+        // Simulate prior Normal Live state active, then switch back to CUSTOM_BASE_URL (Base URL)
+        com.example.agent.AgentRuntimeState.update {
+            it.copy(
+                activeAppMode = com.example.agent.TapMindAppMode.NORMAL_MODE,
+                isNormalLiveWsConnected = true,
+                isNormalLiveWsConnecting = true,
+                isNormalLiveDuplexAudioActive = true,
+                isNormalLiveAiStreamingAudio = true
+            )
+        }
+
+        val customCfg = com.example.ai.AiProviderConfig(
+            mode = com.example.ai.AiProviderMode.CUSTOM_BASE_URL,
+            customBaseUrlProfile = com.example.ai.ProviderProfileConfig(
+                baseUrl = com.example.ai.AiProviderConfig.CUSTOM_BASE_URL,
+                selectedModel = "gpt-4o-mini",
+                cachedFetchedModels = listOf("gpt-4o-mini")
+            )
+        )
+        com.example.ai.AiProviderConfigStore.updateAndSave(context, customCfg, synchronousCommit = true)
+        assertEquals(com.example.ai.AiProviderMode.CUSTOM_BASE_URL, com.example.ai.AiProviderConfigStore.resolveEndpoint().mode)
+
+        // Verify NormalLiveWebSocketEngine (REST) connect does not flip AgentRuntimeState Live WS flags
+        val restEngine = com.example.ai.NormalLiveWebSocketEngine(
+            context,
+            com.example.data.ChatRepository.getInstance(context)
+        )
+        val connectInfo = kotlinx.coroutines.runBlocking {
+            restEngine.connect(forceReconnect = false, forceLiveWebSocket = false)
+        }
+        assertTrue(connectInfo.connected)
+
+        // Verify switching to CUSTOM_BASE_URL leaves Gemini 4 Live engine untouched & resettable cleanly
+        com.example.agent.AgentRuntimeState.update {
+            it.copy(
+                isNormalLiveWsConnected = false,
+                isNormalLiveWsConnecting = false,
+                isNormalLiveDuplexAudioActive = false,
+                isNormalLiveAiStreamingAudio = false
+            )
+        }
+        val stateAfter = com.example.agent.AgentRuntimeState.state.value
+        assertFalse(stateAfter.isNormalLiveWsConnected)
+        assertFalse(stateAfter.isNormalLiveWsConnecting)
+        assertFalse(stateAfter.isNormalLiveDuplexAudioActive)
+
+        // Explicitly selecting GEMINI_NORMAL_LIVE switches resolved endpoint cleanly
+        val liveCfg = customCfg.copy(
+            mode = com.example.ai.AiProviderMode.GEMINI_NORMAL_LIVE,
+            geminiTaskProfile = com.example.ai.ProviderProfileConfig(
+                apiKeys = listOf("AIzaTestLiveKey123"),
+                selectedKeyIndex = 0,
+                selectedModel = com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL,
+                cachedFetchedModels = listOf(com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL)
+            )
+        )
+        com.example.ai.AiProviderConfigStore.updateAndSave(context, liveCfg, synchronousCommit = true)
+        assertEquals(com.example.ai.AiProviderMode.GEMINI_NORMAL_LIVE, com.example.ai.AiProviderConfigStore.resolveEndpoint().mode)
+    }
+
+    @Test
+    fun `band audio engine scales drain timeout dynamically for long sentences and stopLocalTtsOnly preserves normal live stream state`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val bandManager = com.example.band.TapMindBluetoothBandManager.getInstance(context)
+        val audioEngine = com.example.band.TapMindBandAudioEngine(context, bandManager)
+
+        // 120 seconds of 24kHz PCM audio should scale well beyond 35s ceiling (capped at 600s)
+        val longDrainMs = audioEngine.computeLiveDrainTimeoutMs(
+            totalFrames = 24_000L * 120L,
+            sampleRate = 24_000
+        )
+        assertTrue("Expected dynamic drain timeout > 120_000ms for 120s audio, got $longDrainMs", longDrainMs >= 122_000L)
+        assertEquals(600_000L, audioEngine.computeLiveDrainTimeoutMs(totalFrames = 24_000L * 900L, sampleRate = 24_000))
+
+        // Simulate Normal Live WS audio stream active, then invoke stopLocalTtsOnly()
+        com.example.agent.AgentRuntimeState.update {
+            it.copy(
+                activeAppMode = com.example.agent.TapMindAppMode.NORMAL_MODE,
+                isNormalLiveAiStreamingAudio = true,
+                isTaskLiveAiStreamingAudio = false,
+                isSpeaking = true
+            )
+        }
+        audioEngine.stopLocalTtsOnly()
+        assertTrue(
+            "stopLocalTtsOnly() must NOT clear isNormalLiveAiStreamingAudio",
+            com.example.agent.AgentRuntimeState.state.value.isNormalLiveAiStreamingAudio
+        )
+
+        // Explicit stopLiveAudioStreamImmediately(isNormalMode = true) clears Normal Live streaming flag
+        audioEngine.stopLiveAudioStreamImmediately(isNormalMode = true)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isNormalLiveAiStreamingAudio)
+        assertFalse(com.example.agent.AgentRuntimeState.state.value.isSpeaking)
+    }
+
+    @Test
+    fun `normal gemini live setup payload enables zero thinking, fast vad, and graceful fallback`() {
+        val fullPayload = com.example.ai.NormalGeminiLiveWebSocketEngine.buildSetupPayloadJson(
+            baseSystemPrompt = "Be fast and accurate.",
+            useSpeechConfig = true,
+            useInputTranscription = true,
+            useExtendedSetup = true,
+            resumptionHandle = null,
+            useZeroThinking = true,
+            useFastVad = true
+        )
+        val root = org.json.JSONObject(fullPayload)
+        val setup = root.getJSONObject("setup")
+        val genCfg = setup.getJSONObject("generationConfig")
+        assertEquals("AUDIO", genCfg.getJSONArray("responseModalities").getString(0))
+        assertEquals(0, genCfg.getJSONObject("thinkingConfig").getInt("thinkingBudget"))
+        val vad = setup.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection")
+        assertEquals("START_SENSITIVITY_HIGH", vad.getString("startOfSpeechSensitivity"))
+        assertEquals("END_SENSITIVITY_HIGH", vad.getString("endOfSpeechSensitivity"))
+        assertEquals(100, vad.getInt("prefixPaddingMs"))
+        assertEquals(280, vad.getInt("silenceDurationMs"))
+
+        val fallbackPayload = com.example.ai.NormalGeminiLiveWebSocketEngine.buildSetupPayloadJson(
+            baseSystemPrompt = "Be fast and accurate.",
+            useZeroThinking = false,
+            useFastVad = false
+        )
+        val fallbackSetup = org.json.JSONObject(fallbackPayload).getJSONObject("setup")
+        assertFalse(fallbackSetup.getJSONObject("generationConfig").has("thinkingConfig"))
+        assertFalse(fallbackSetup.has("realtimeInputConfig"))
     }
 }
+

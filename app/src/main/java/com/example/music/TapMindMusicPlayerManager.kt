@@ -266,12 +266,21 @@ class TapMindMusicPlayerManager private constructor(context: Context) {
         val isOnline = TapMindUtilityEngine.isNetworkOnline(appContext)
         val offlineCandidates = findScoredOfflineMatches(parsed)
         val bestOffline = offlineCandidates.firstOrNull()
-        val offlineStrongMatch = if (parsed.hasSpecificSongName) {
-            bestOffline != null &&
-                TapMindMusicCatalogClient.isStrongExactMatch(bestOffline, parsed) &&
+        val offlineStrongMatch = if (bestOffline == null) {
+            false
+        } else if (parsed.hasSpecificSongName) {
+            TapMindMusicCatalogClient.isStrongExactMatch(bestOffline, parsed) &&
                 TapMindMusicCatalogClient.scoreTrackAgainstCriteria(bestOffline, parsed) >= 120
         } else {
-            bestOffline != null &&
+            val trackCombined = TapMindMusicCatalogClient.normalizeMusicQueryText(
+                "${bestOffline.title} ${bestOffline.artist} ${bestOffline.criteriaTags}"
+            )
+            val artistOk = parsed.matchedArtistPhrase.isBlank() ||
+                trackCombined.contains(parsed.matchedArtistPhrase) ||
+                parsed.artistTokens.any { trackCombined.contains(it) }
+            val criteriaOk = parsed.criteriaTokens.isEmpty() ||
+                parsed.criteriaTokens.all { tok -> trackCombined.contains(tok) }
+            artistOk && criteriaOk &&
                 TapMindMusicCatalogClient.scoreTrackAgainstCriteria(bestOffline, parsed) >= 45
         }
 

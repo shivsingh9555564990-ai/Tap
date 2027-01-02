@@ -213,6 +213,7 @@ class TapMindVirtualBrowserManager private constructor(context: Context) {
                         return JSON.stringify({ok:true, tag:el.tagName, label:(el.innerText||el.value||el.getAttribute('aria-label')||'').trim().slice(0,80)});
                     })();
                 """.trimIndent()
+                activeLoadWaiter?.complete(false)
                 activeLoadWaiter = waiter
                 val res = evalJsSuspend(wv, script)
                 navTriggered = true
@@ -251,6 +252,7 @@ class TapMindVirtualBrowserManager private constructor(context: Context) {
                         return JSON.stringify({ok:true, tag:el.tagName});
                     })();
                 """.trimIndent()
+                activeLoadWaiter?.complete(false)
                 activeLoadWaiter = waiter
                 val res = evalJsSuspend(wv, script)
                 navTriggered = pressEnter

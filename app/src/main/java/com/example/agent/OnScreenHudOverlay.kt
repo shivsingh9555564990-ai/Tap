@@ -651,7 +651,13 @@ class OnScreenHudOverlay(
         micMuteTouchContainer?.visibility = if (showMicBtn) View.VISIBLE else View.GONE
         if (showMicBtn) {
             val isMutedNow = latestTaskLiveMicMuted
-            val isPermanentMic = AgentRuntimeState.state.value.isTaskPermanentMicEnabled
+            val runtimeNow = AgentRuntimeState.state.value
+            val isTaskModeNow = runtimeNow.activeAppMode == TapMindAppMode.TASK_MODE
+            val isPermanentMic = if (isTaskModeNow) {
+                runtimeNow.isTaskPermanentMicEnabled
+            } else {
+                runtimeNow.isNormalPermanentMicEnabled
+            }
             val micBgColor = when {
                 !isPermanentMic && isMutedNow -> Color.parseColor("#E60F172A")
                 !isPermanentMic && !isMutedNow -> Color.parseColor("#E6064E3B")
@@ -681,7 +687,7 @@ class OnScreenHudOverlay(
                 background = bg
             }
             micMuteTouchContainer?.contentDescription = when {
-                !isPermanentMic && isMutedNow -> "Tap to speak in Task Mode."
+                !isPermanentMic && isMutedNow -> "Tap to speak in ${if (isTaskModeNow) "Task" else "Normal"} Mode."
                 !isPermanentMic && !isMutedNow -> "Listening. Tap again to send."
                 isMutedNow -> "Microphone muted. Tap to unmute live voice."
                 else -> "Microphone live. Tap to mute live voice."
@@ -1327,7 +1333,11 @@ class OnScreenHudOverlay(
             setOnClickListener { v ->
                 if (!isTemporarilyHidden && !TapMindAccessibilityService.isSyntheticAiTouchWindowActive()) {
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    TapMindAgentService.toggleTaskLiveMicMute(context)
+                    if (AgentRuntimeState.state.value.activeAppMode == TapMindAppMode.TASK_MODE) {
+                        TapMindAgentService.toggleTaskLiveMicMute(context)
+                    } else {
+                        TapMindAgentService.toggleNormalLiveMicMute(context)
+                    }
                 }
             }
         }

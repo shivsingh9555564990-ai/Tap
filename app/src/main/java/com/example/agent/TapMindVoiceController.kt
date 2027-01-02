@@ -156,6 +156,14 @@ class TapMindVoiceController(private val context: Context) {
     private fun isLocalTtsSuppressedNow(allowInTaskButtonMode: Boolean = false): Boolean {
         val st = AgentRuntimeState.state.value
         if (st.isVoiceMuted) return true
+        if (st.isNormalLiveAiStreamingAudio || st.isTaskLiveAiStreamingAudio) {
+            return true
+        }
+        val isNormalGeminiLiveMode = st.activeAppMode != TapMindAppMode.TASK_MODE &&
+            com.example.ai.AiProviderConfigStore.current().mode == com.example.ai.AiProviderMode.GEMINI_NORMAL_LIVE
+        if (isNormalGeminiLiveMode && (st.isNormalLiveWsConnected || st.isNormalLiveDuplexAudioActive)) {
+            return true
+        }
         if (allowInTaskButtonMode && !st.isTaskPermanentMicEnabled) return false
         return st.activeAppMode == TapMindAppMode.TASK_MODE ||
             st.isTaskLiveDuplexAudioActive
@@ -229,6 +237,10 @@ class TapMindVoiceController(private val context: Context) {
 
     fun stopSpeaking() {
         bandAudioEngine.stopAllAudioImmediately()
+    }
+
+    fun stopLocalTtsOnly() {
+        bandAudioEngine.stopLocalTtsOnly()
     }
 
     fun getBandAudioEngine(): TapMindBandAudioEngine = bandAudioEngine

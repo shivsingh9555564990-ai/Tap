@@ -126,6 +126,9 @@ class GeminiTaskLiveWebSocketEngine(
     var onGenerateTopicNotesPdf: (suspend (topic: String) -> String)? = null
 
     @Volatile
+    var onAppControl: (suspend (category: String, action: String, paramsJson: String) -> String)? = null
+
+    @Volatile
     var onVirtualBrowserOpen: (suspend (url: String) -> String)? = null
 
     @Volatile
@@ -865,7 +868,13 @@ class GeminiTaskLiveWebSocketEngine(
         }
     }
 
+    internal fun attachSocketForTest(ws: WebSocket, readyDeferred: CompletableDeferred<Unit>) {
+        webSocket = ws
+        setupDeferred = readyDeferred
+    }
+
     internal fun createManagedWebSocketListener(readyDeferred: CompletableDeferred<Unit>): WebSocketListener {
+        val unexpectedCloseFired = java.util.concurrent.atomic.AtomicBoolean(false)
         return object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 val setupPayload = buildSetupPayloadJson()
@@ -918,7 +927,9 @@ class GeminiTaskLiveWebSocketEngine(
                     readyDeferred.completeExceptionally(IllegalStateException(msg))
                 }
                 activeTurnDeferred?.complete(TurnSignal.SocketError(msg))
-                if (shouldInvokeUnexpectedClose(wasReadyBeforeClose, code)) {
+                if (shouldInvokeUnexpectedClose(wasReadyBeforeClose, code) &&
+                    unexpectedCloseFired.compareAndSet(false, true)
+                ) {
                     onSocketUnexpectedlyClosed?.invoke(msg)
                 }
             }
@@ -935,6 +946,7 @@ class GeminiTaskLiveWebSocketEngine(
                 }
                 if (ws !== webSocket) return
                 if (isHandingOffSocket) return
+                webSocket = null
                 isConnected = false
                 isToolResponseInFlight = false
                 toolResponseInFlightSinceMs = 0L
@@ -947,7 +959,9 @@ class GeminiTaskLiveWebSocketEngine(
                     readyDeferred.completeExceptionally(IllegalStateException(msg))
                 }
                 activeTurnDeferred?.complete(TurnSignal.SocketError(msg))
-                if (shouldInvokeUnexpectedClose(wasReadyBeforeClose, code)) {
+                if (shouldInvokeUnexpectedClose(wasReadyBeforeClose, code) &&
+                    unexpectedCloseFired.compareAndSet(false, true)
+                ) {
                     onSocketUnexpectedlyClosed?.invoke(msg)
                 }
             }
@@ -968,6 +982,7 @@ class GeminiTaskLiveWebSocketEngine(
                 }
                 if (ws !== webSocket) return
                 if (isHandingOffSocket) return
+                webSocket = null
                 isConnected = false
                 isToolResponseInFlight = false
                 toolResponseInFlightSinceMs = 0L
@@ -976,7 +991,9 @@ class GeminiTaskLiveWebSocketEngine(
                     readyDeferred.completeExceptionally(IllegalStateException(msg, t))
                 }
                 activeTurnDeferred?.complete(TurnSignal.SocketError(msg))
-                if (shouldInvokeUnexpectedClose(wasReadyBeforeClose)) {
+                if (shouldInvokeUnexpectedClose(wasReadyBeforeClose) &&
+                    unexpectedCloseFired.compareAndSet(false, true)
+                ) {
                     onSocketUnexpectedlyClosed?.invoke(msg)
                 }
             }
@@ -2136,6 +2153,30 @@ class GeminiTaskLiveWebSocketEngine(
                 res.take(4500) to null
             }
 
+            "app_control" -> {
+                val category = (call.args["category"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                val action = (call.args["action"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                onSkillStatus?.invoke("SKILL • APP", "${category.ifBlank { "app" }}:$action".take(42))
+                val paramsJson = JSONObject().apply {
+                    call.args.forEach { (k, v) ->
+                        val p = v as? JsonPrimitive
+                        if (p != null) {
+                            when {
+                                p.isString -> put(k, p.content)
+                                p.content == "true" || p.content == "false" -> put(k, p.content.toBoolean())
+                                p.content.toIntOrNull() != null -> put(k, p.content.toInt())
+                                p.content.toDoubleOrNull() != null -> put(k, p.content.toDouble())
+                                else -> put(k, p.content)
+                            }
+                        }
+                    }
+                }.toString()
+                val res = runCatching { onAppControl?.invoke(category, action, paramsJson) }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "App control handler unavailable."
+                res.take(4500) to null
+            }
+
             "virtual_browser_open" -> {
                 val url = (call.args["url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 onSkillStatus?.invoke("VIRTUAL BROWSER", "Opening: ${url.take(42)}")
@@ -2507,7 +2548,12 @@ class GeminiTaskLiveWebSocketEngine(
                         val genCfg = JSONObject().put("temperature", 0.2)
                         // Strictly NO maxOutputTokens limit; dynamically follow AI-chosen thinking level (no hardcoding).
                         if (includeThinkingZero) {
-                            val dynamicBudget = com.example.agent.AgentRuntimeState.state.value.currentAiThinkingLevel.geminiThinkingBudget
+                            val levelNow = com.example.agent.AgentRuntimeState.state.value.currentAiThinkingLevel
+                            val dynamicBudget = if (levelNow == com.example.agent.AiThinkingLevel.DEFAULT && skillRound == 0) {
+                                0
+                            } else {
+                                levelNow.geminiThinkingBudget
+                            }
                             genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", dynamicBudget))
                         }
                         val bodyObj = JSONObject()
@@ -2769,6 +2815,7 @@ class GeminiTaskLiveWebSocketEngine(
             TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH,
             "music_control",
             "generate_topic_notes_pdf",
+            "app_control",
             "virtual_browser_open",
             "virtual_browser_inspect",
             "virtual_browser_action",
@@ -2912,7 +2959,12 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
                             for (skillRound in 0..3) {
                                 val genCfg = JSONObject().put("temperature", 0.25)
                                 if (includeThinkingZero) {
-                                    val dynamicBudget = com.example.agent.AgentRuntimeState.state.value.currentAiThinkingLevel.geminiThinkingBudget
+                                    val levelNow = com.example.agent.AgentRuntimeState.state.value.currentAiThinkingLevel
+                                    val dynamicBudget = if (levelNow == com.example.agent.AiThinkingLevel.DEFAULT) {
+                                        0
+                                    } else {
+                                        levelNow.geminiThinkingBudget
+                                    }
                                     genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", dynamicBudget))
                                 }
                                 val bodyObj = JSONObject()
@@ -3570,7 +3622,8 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
             "check_installed_apps",
             "inspect_app",
             "get_detailed_system_state",
-            "generate_topic_notes_pdf"
+            "generate_topic_notes_pdf",
+            "app_control"
         )
 
         internal fun buildPlanModeFunctionDeclarations(): JSONArray {
@@ -3694,11 +3747,28 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
                 .put(
                     fnDecl(
                         name = "generate_topic_notes_pdf",
-                        description = "Research any user-requested topic with live web search + the selected Normal Mode AI model, generate a colourful heading-to-heading PDF, and save it in Notes PDF.",
+                        description = "Create a detailed colourful heading-to-heading PDF for any topic using Normal Mode AI.",
                         parameters = JSONObject()
                             .put("type", "OBJECT")
                             .put("properties", JSONObject().put("topic", JSONObject().put("type", "STRING")))
                             .put("required", JSONArray().put("topic"))
+                    )
+                )
+                .put(
+                    fnDecl(
+                        name = "app_control",
+                        description = "Control all TapMind features & direct Android APIs (volume%, brightness%, torch, DND, SOS, recording, PDFs, docs, band, settings, memory).",
+                        parameters = JSONObject()
+                            .put("type", "OBJECT")
+                            .put(
+                                "properties",
+                                JSONObject()
+                                    .put("category", JSONObject().put("type", "STRING"))
+                                    .put("action", JSONObject().put("type", "STRING"))
+                                    .put("query", JSONObject().put("type", "STRING"))
+                                    .put("content", JSONObject().put("type", "STRING"))
+                            )
+                            .put("required", JSONArray().put("category").put("action"))
                     )
                 )
         }
@@ -3725,6 +3795,7 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
             "set_thinking_level",
             "music_control",
             "generate_topic_notes_pdf",
+            "app_control",
             "virtual_browser_open",
             "virtual_browser_inspect",
             "virtual_browser_action",
@@ -3775,7 +3846,8 @@ GEMINI 4 LIVE TASK + OPTION A FULL-DUPLEX VOICE PROTOCOL:
 0. DUAL CAPABILITY (REAL-TIME CONVERSATION + DEVICE TOOL EXECUTION):
    - You are TapMind running in Task Mode with real-time full-duplex audio (speaking + listening simultaneously over WebSocket) AND full Android phone automation tools.
    - Speak naturally and concisely in friendly Hindi/Hinglish whenever the user talks to you, asks questions, stops you, or receives task completion.
-   - Whenever the user asks you to perform a phone action or screen task, IMMEDIATELY invoke the execution tools (`execute_actions`, `mark_on_screen`, `check_installed_apps`, `inspect_screen_vision`, `inspect_app`, `web_search_live`, `music_control`, `generate_topic_notes_pdf`, `place_call`, `send_sms_message`, `device_clipboard`, `virtual_browser_*`, `wait_and_watch`, `pause_for_user`, `finish_task`) cleanly without stopping the live conversation.
+   - Whenever the user asks you to perform a phone action or screen task, IMMEDIATELY invoke the execution tools (`execute_actions`, `mark_on_screen`, `check_installed_apps`, `inspect_screen_vision`, `inspect_app`, `web_search_live`, `music_control`, `generate_topic_notes_pdf`, `app_control`, `place_call`, `send_sms_message`, `device_clipboard`, `virtual_browser_*`, `wait_and_watch`, `pause_for_user`, `finish_task`) cleanly without stopping the live conversation.
+   - DIRECT ANDROID API FIRST (ZERO SETTINGS-APP DETOUR): For ANY system control supported by Android APIs — volume (exact %, up/down, mute), brightness (exact %, up/down, auto), flashlight/torch, DND, ringer/vibrate, media keys, clipboard, device status — ALWAYS call `app_control(category="direct_system", action="direct_system_api", content='{"category":"audio|brightness|torch|dnd|vibrate|media|clipboard|system_info",...}')` FIRST so it runs instantaneously in the background. Only open Android Settings UI if the API reports unavailable/denied!
 1. STRICT LITERAL USER SCOPE LOCK & ANTI-REPEAT RULE (CRITICAL):
    - Execute ONLY what the user literally requested! NEVER take unrequested extra steps (never perform random searches, never open multiple tabs when 1 was asked, never tap Allow/Continue/Sign-in unless explicitly requested OR required to reach a deeper explicit goal).
    - If the user asks ONLY to open an app (e.g., "केवल Chrome खोलो", "Chrome खोल के रुक जाओ", "only open Chrome"): run `OPEN_APP` and IMMEDIATELY call `finish_task` — do NOT touch permissions, onboarding, or search!
@@ -4356,6 +4428,34 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY:
                             )
                         )
                         .put("required", JSONArray().put("topic"))
+                )
+            )
+
+            // 26. app_control (Full A-to-Z TapMind + Direct Android API control)
+            arr.put(
+                fnDecl(
+                    name = "app_control",
+                    description = "FULL A-to-Z control of TapMind & instant Android Direct System APIs: recording, notes_pdf, sos, documents, band, memory_fields, settings, task_control, chat_history, virtual_browser, mode_nav, screen_highlight, utility, music, and direct_system (`direct_system_api` with JSON in `content`: e.g. {\"category\":\"audio\",\"stream\":\"music\",\"percent\":60} or {\"category\":\"brightness\",\"percent\":45} or {\"category\":\"torch\",\"enabled\":true}). ALWAYS use direct_system_api first for volume/brightness/torch/DND/ringer instead of opening Settings app!",
+                    parameters = JSONObject()
+                        .put("type", "OBJECT")
+                        .put(
+                            "properties",
+                            JSONObject()
+                                .put("category", JSONObject().put("type", "STRING").put("description", "recording|notes_pdf|sos|documents|band|memory_fields|settings|task_control|chat_history|virtual_browser|mode_nav|direct_system|screen_highlight|utility|music"))
+                                .put("action", JSONObject().put("type", "STRING"))
+                                .put("query", JSONObject().put("type", "STRING"))
+                                .put("content", JSONObject().put("type", "STRING").put("description", "JSON payload for direct_system_api, or text content/topic/task blueprint."))
+                                .put("name", JSONObject().put("type", "STRING"))
+                                .put("phone", JSONObject().put("type", "STRING"))
+                                .put("key", JSONObject().put("type", "STRING"))
+                                .put("label", JSONObject().put("type", "STRING"))
+                                .put("enabled", JSONObject().put("type", "BOOLEAN"))
+                                .put("percent", JSONObject().put("type", "NUMBER"))
+                                .put("minutes", JSONObject().put("type", "INTEGER"))
+                                .put("target_tab", JSONObject().put("type", "STRING"))
+                                .put("mode", JSONObject().put("type", "STRING"))
+                        )
+                        .put("required", JSONArray().put("category").put("action"))
                 )
             )
 

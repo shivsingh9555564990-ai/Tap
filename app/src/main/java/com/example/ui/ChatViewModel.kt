@@ -247,11 +247,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (AgentRuntimeState.state.value.activeAppMode == TapMindAppMode.TASK_MODE) {
             TapMindAgentService.prewarmTaskLiveSocket(application)
+        } else if (initialCfg.mode == AiProviderMode.GEMINI_NORMAL_LIVE && isNormalModeUnlocked()) {
+            TapMindAgentService.connectNormalLiveVoiceSession(
+                context = application,
+                startVoiceLoop = PermissionUtils.isMicrophonePermissionGranted(application)
+            )
         }
         AgentRuntimeState.update {
             it.copy(
                 activeModel = initialCfg.shortBadgeLabel(),
-                normalLiveWsModel = initialCfg.selectedModel
+                normalLiveWsModel = initialCfg.selectedModel,
+                isFloatingSkydiveActive = if (bandManager.refreshState().isAppUnlockedForBand) true else it.isFloatingSkydiveActive
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -366,6 +372,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         TapMindAgentService.syncTaskPermanentMicSetting(getApplication(), enabled)
     }
 
+    fun setNormalPermanentMicEnabled(enabled: Boolean) {
+        AgentRuntimeState.setNormalPermanentMicEnabled(getApplication(), enabled)
+        TapMindAgentService.syncNormalPermanentMicSetting(getApplication(), enabled)
+    }
+
     fun isTaskModeUnlocked(): Boolean {
         return bandManager.refreshState().isAppUnlockedForBand
     }
@@ -377,11 +388,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     // Dual-Mode, Auto-Routing & Persistent Normal Live WebSocket Controls
     fun selectAppMode(mode: TapMindAppMode) {
         AgentRuntimeState.setActiveAppMode(getApplication(), mode)
+        val unlockedNow = bandManager.refreshState().isAppUnlockedForBand
         if (mode == TapMindAppMode.TASK_MODE) {
+            val stBefore = AgentRuntimeState.state.value
+            if (stBefore.isNormalLiveWsConnected || stBefore.isNormalLiveWsConnecting || stBefore.isNormalLiveDuplexAudioActive) {
+                TapMindAgentService.disconnectNormalLiveVoiceSession(getApplication())
+            }
             AgentRuntimeState.setTaskSubMode(getApplication(), TaskSubMode.EXECUTE_MODE)
             val permanentMicOn = AgentRuntimeState.state.value.isTaskPermanentMicEnabled
             AgentRuntimeState.setTaskLiveMicMuted(!permanentMicOn)
-            if (isTaskModeUnlocked()) {
+            if (unlockedNow) {
                 AgentRuntimeState.update {
                     it.copy(
                         isFloatingSkydiveActive = true,
@@ -395,19 +411,44 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         } else if (mode == TapMindAppMode.NORMAL_MODE) {
             val st = AgentRuntimeState.state.value
             if (!st.isActiveOrPaused) {
-                AgentRuntimeState.update {
-                    it.copy(
-                        isFloatingSkydiveActive = false,
-                        isFloatingListeningGlow = false,
-                        isFloatingReplyStreaming = false
-                    )
-                }
                 if (st.isTaskLiveDuplexAudioActive ||
                     st.isTaskLiveWsConnected ||
-                    st.isTaskLiveWsConnecting ||
-                    st.isFloatingSkydiveActive
+                    st.isTaskLiveWsConnecting
                 ) {
                     TapMindAgentService.disconnectTaskLiveVoiceSession(getApplication())
+                }
+                if (unlockedNow) {
+                    val normalCfgMode = AiProviderConfigStore.current().mode
+                    val permanentNormalMicOn = AgentRuntimeState.state.value.isNormalPermanentMicEnabled
+                    AgentRuntimeState.setNormalLiveMicMuted(!permanentNormalMicOn)
+                    if (normalCfgMode == AiProviderMode.GEMINI_NORMAL_LIVE) {
+                        AgentRuntimeState.update {
+                            it.copy(
+                                isFloatingSkydiveActive = true,
+                                isFloatingListeningGlow = permanentNormalMicOn &&
+                                    PermissionUtils.isMicrophonePermissionGranted(getApplication()) &&
+                                    !it.isNormalLiveAiStreamingAudio,
+                                isFloatingReplyStreaming = false
+                            )
+                        }
+                    } else {
+                        if (st.isNormalLiveWsConnected || st.isNormalLiveWsConnecting || st.isNormalLiveDuplexAudioActive) {
+                            TapMindAgentService.disconnectNormalLiveVoiceSession(getApplication())
+                        }
+                        AgentRuntimeState.update {
+                            it.copy(
+                                isFloatingSkydiveActive = true,
+                                isNormalLiveWsConnected = false,
+                                isNormalLiveWsConnecting = false,
+                                isNormalLiveDuplexAudioActive = false,
+                                isNormalLiveAiStreamingAudio = false,
+                                isFloatingListeningGlow = permanentNormalMicOn &&
+                                    PermissionUtils.isMicrophonePermissionGranted(getApplication()),
+                                isFloatingReplyStreaming = false
+                            )
+                        }
+                    }
+                    TapMindAgentService.enterFloatingSkydiveMode(getApplication())
                 }
             }
         }
@@ -860,6 +901,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun normalizeDraftForGroq(draftConfig: AiProviderConfig): AiProviderConfig {
         val safeMode = when (draftConfig.mode) {
             AiProviderMode.GEMINI_API -> AiProviderMode.GEMINI_API
+            AiProviderMode.GEMINI_NORMAL_LIVE -> AiProviderMode.GEMINI_NORMAL_LIVE
             AiProviderMode.CUSTOM_BASE_URL -> AiProviderMode.CUSTOM_BASE_URL
             AiProviderMode.GROQ_API,
             AiProviderMode.GEMINI_TASK_LIVE,
@@ -959,6 +1001,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 AiProviderMode.GEMINI_API -> AiProviderMode.GEMINI_API
                 AiProviderMode.GEMINI_PLAN_MODE -> AiProviderMode.GEMINI_PLAN_MODE
                 AiProviderMode.CUSTOM_BASE_URL -> AiProviderMode.CUSTOM_BASE_URL
+                AiProviderMode.GEMINI_NORMAL_LIVE -> {
+                    _providerStatusMessage.value = "Gemini 4 Live (WS) uses ${AiProviderConfig.GEMINI_TASK_LIVE_MODEL} with your Gemini Key Vault."
+                    return@launch
+                }
                 AiProviderMode.GROQ_API,
                 AiProviderMode.GEMINI_TASK_LIVE -> AiProviderMode.GROQ_API
             }
@@ -1162,10 +1208,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val savedCfg = AiProviderConfigStore.current()
         val activeModelId = savedCfg.selectedModel.trim()
         AgentRuntimeState.update {
-            it.copy(
-                activeModel = savedCfg.shortBadgeLabel(),
-                normalLiveWsModel = activeModelId
-            )
+            if (savedCfg.mode == AiProviderMode.GEMINI_NORMAL_LIVE) {
+                it.copy(
+                    activeModel = savedCfg.shortBadgeLabel(),
+                    normalLiveWsModel = activeModelId
+                )
+            } else {
+                it.copy(
+                    activeModel = savedCfg.shortBadgeLabel(),
+                    normalLiveWsModel = activeModelId,
+                    isNormalLiveWsConnected = false,
+                    isNormalLiveWsConnecting = false,
+                    isNormalLiveDuplexAudioActive = false,
+                    isNormalLiveAiStreamingAudio = false,
+                    normalLivePartialTranscript = "",
+                    isFloatingListeningGlow = if (it.activeAppMode != TapMindAppMode.TASK_MODE) false else it.isFloatingListeningGlow
+                )
+            }
         }
         TapMindAgentService.notifyProviderConfigUpdated(getApplication())
 
@@ -1322,6 +1381,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     _providerStatusMessage.value = "Saved Base URL${if (activeModelId.isNotBlank()) " ($activeModelId)" else ""}, model fetch failed: ${err.message ?: "Check Base URL"}"
                 }
                 _isFetchingModels.value = false
+            }
+            return
+        }
+
+        if (savedCfg.mode == AiProviderMode.GEMINI_NORMAL_LIVE) {
+            val hasNormalLiveKey = savedCfg.geminiTaskProfile.primaryApiKey()
+                .takeIf { it.isNotBlank() && !it.startsWith("gsk_") } != null ||
+                savedCfg.geminiNormalProfile.primaryApiKey()
+                    .takeIf { it.isNotBlank() && !it.startsWith("gsk_") } != null
+            _providerStatusMessage.value = if (hasNormalLiveKey) {
+                "✅ Saved Normal AI: Gemini 4 Live (WS) • Direct Voice + All Normal Tools ready!"
+            } else {
+                "⚠️ Saved Gemini 4 Live (WS) — add a Gemini API key (AIza...) in Task or Gemini AI vault to connect."
             }
             return
         }
@@ -1705,6 +1777,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleTaskLiveMicMute() {
         TapMindAgentService.toggleTaskLiveMicMute(getApplication())
+    }
+
+    fun toggleNormalLiveMicMute() {
+        TapMindAgentService.toggleNormalLiveMicMute(getApplication())
     }
 
     fun approveCrossModeBridge() {

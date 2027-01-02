@@ -44,7 +44,8 @@ class TaskLiveAudioDuplexController(
     private val isSocketReadyToSendAudio: () -> Boolean,
     private val onSendMicPcmChunk: (ByteArray) -> Boolean,
     private val onMicCaptureStateChanged: ((isOpen: Boolean) -> Unit)? = null,
-    private val onMicStatusError: ((String) -> Unit)? = null
+    private val onMicStatusError: ((String) -> Unit)? = null,
+    private val forNormalMode: Boolean = false
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -80,17 +81,54 @@ class TaskLiveAudioDuplexController(
     @Volatile
     private var lastMicBlockReason: String = ""
 
+    @Volatile
+    private var isPlaybackOnlySession: Boolean = false
+
     fun startSession() {
+        isPlaybackOnlySession = false
         isActiveSession.set(true)
         isAiSpeakingOrDraining.set(false)
         lastMicBlockReason = ""
         runCatching { bandManager.stopBandScoMic() }
-        AgentRuntimeState.setTaskLiveDuplexAudioActive(true)
+        if (forNormalMode) {
+            AgentRuntimeState.setNormalLiveDuplexAudioActive(true)
+        } else {
+            AgentRuntimeState.setTaskLiveDuplexAudioActive(true)
+        }
         startMicSupervisorWatchdog()
         syncMicCaptureGate()
     }
 
+    /**
+     * Enables live 24kHz PCM playback for text turns when a full voice-mic session isn't active,
+     * without opening the microphone. If a full session is already running, this is a no-op.
+     */
+    fun ensurePlaybackSessionIfIdle() {
+        if (isActiveSession.get()) return
+        isPlaybackOnlySession = true
+        isActiveSession.set(true)
+        isAiSpeakingOrDraining.set(false)
+        if (forNormalMode) {
+            AgentRuntimeState.setNormalLiveDuplexAudioActive(true)
+        } else {
+            AgentRuntimeState.setTaskLiveDuplexAudioActive(true)
+        }
+    }
+
+    /**
+     * Upgrades a text-turn playback-only session (or idle state) into a full duplex voice session
+     * when the user unmutes the live mic chip.
+     */
+    fun upgradeFromPlaybackOnlyToVoiceSession() {
+        if (!isActiveSession.get() || isPlaybackOnlySession) {
+            startSession()
+        } else {
+            syncMicCaptureGate()
+        }
+    }
+
     fun stopSession() {
+        isPlaybackOnlySession = false
         isActiveSession.set(false)
         isAiSpeakingOrDraining.set(false)
         micSupervisorJob?.cancel()
@@ -98,16 +136,25 @@ class TaskLiveAudioDuplexController(
         drainWatchdogJob?.cancel()
         drainWatchdogJob = null
         stopMicLoopAndReleaseRecorder()
-        bandAudioEngine.stopLiveAudioStreamImmediately()
+        bandAudioEngine.stopLiveAudioStreamImmediately(isNormalMode = forNormalMode)
         clearPendingPcmBuffer()
         notifyMicCaptureState(isOpen = false)
         AgentRuntimeState.update {
-            it.copy(
-                isTaskLiveDuplexAudioActive = false,
-                isTaskLiveAiStreamingAudio = false,
-                isFloatingListeningGlow = false,
-                taskLivePartialTranscript = ""
-            )
+            if (forNormalMode) {
+                it.copy(
+                    isNormalLiveDuplexAudioActive = false,
+                    isNormalLiveAiStreamingAudio = false,
+                    isFloatingListeningGlow = false,
+                    normalLivePartialTranscript = ""
+                )
+            } else {
+                it.copy(
+                    isTaskLiveDuplexAudioActive = false,
+                    isTaskLiveAiStreamingAudio = false,
+                    isFloatingListeningGlow = false,
+                    taskLivePartialTranscript = ""
+                )
+            }
         }
     }
 
@@ -140,10 +187,17 @@ class TaskLiveAudioDuplexController(
         lastServerAudioChunkAtMs = System.currentTimeMillis()
         if (!isAiSpeakingOrDraining.getAndSet(true)) {
             AgentRuntimeState.update {
-                it.copy(
-                    isTaskLiveAiStreamingAudio = true,
-                    isFloatingListeningGlow = false
-                )
+                if (forNormalMode) {
+                    it.copy(
+                        isNormalLiveAiStreamingAudio = true,
+                        isFloatingListeningGlow = false
+                    )
+                } else {
+                    it.copy(
+                        isTaskLiveAiStreamingAudio = true,
+                        isFloatingListeningGlow = false
+                    )
+                }
             }
             // Instant speak-time mic auto-close
             stopMicLoopAndReleaseRecorder()
@@ -151,7 +205,11 @@ class TaskLiveAudioDuplexController(
             notifyMicCaptureState(isOpen = false)
             scheduleAudioDrainWatchdog()
         }
-        bandAudioEngine.writeLiveStreamPcmChunk(pcmBytes = pcmBytes, sampleRate = sampleRate)
+        bandAudioEngine.writeLiveStreamPcmChunk(
+            pcmBytes = pcmBytes,
+            sampleRate = sampleRate,
+            isNormalMode = forNormalMode
+        )
     }
 
     private fun scheduleAudioDrainWatchdog() {
@@ -160,9 +218,9 @@ class TaskLiveAudioDuplexController(
             while (isActive && isActiveSession.get() && isAiSpeakingOrDraining.get()) {
                 delay(550L)
                 val idleSinceLastChunk = System.currentTimeMillis() - lastServerAudioChunkAtMs
-                if (idleSinceLastChunk >= 1_650L && isAiSpeakingOrDraining.get()) {
+                if (idleSinceLastChunk >= 3_500L && isAiSpeakingOrDraining.get()) {
                     // Fail-safe: if turnComplete was skipped during toolCall or socket handoff,
-                    // drain audio cleanly and auto-reopen permanent mic in TASK_MODE.
+                    // drain audio cleanly and auto-reopen permanent mic.
                     onServerAudioTurnComplete()
                     break
                 }
@@ -179,20 +237,32 @@ class TaskLiveAudioDuplexController(
         drainWatchdogJob?.cancel()
         drainWatchdogJob = null
         if (!isAiSpeakingOrDraining.get()) {
-            AgentRuntimeState.setTaskLiveAiStreamingAudio(false)
+            if (forNormalMode) {
+                AgentRuntimeState.setNormalLiveAiStreamingAudio(false)
+            } else {
+                AgentRuntimeState.setTaskLiveAiStreamingAudio(false)
+            }
             syncMicCaptureGate()
             return
         }
         scope.launch {
             runCatching {
-                bandAudioEngine.finishLiveStreamTurnAndDrain()
+                bandAudioEngine.finishLiveStreamTurnAndDrain(isNormalMode = forNormalMode)
             }
             isAiSpeakingOrDraining.set(false)
-            AgentRuntimeState.setTaskLiveAiStreamingAudio(false)
-            // Brief acoustic settle so Band speaker echo fades completely before auto-opening mic
-            if (!AgentRuntimeState.state.value.isTaskPermanentMicEnabled) {
-                // Button/Push-to-Talk mode: stay OFF after AI finishes speaking until user taps again.
-                AgentRuntimeState.setTaskLiveMicMuted(true)
+            val st = AgentRuntimeState.state.value
+            if (forNormalMode) {
+                AgentRuntimeState.setNormalLiveAiStreamingAudio(false)
+                if (!st.isNormalPermanentMicEnabled) {
+                    AgentRuntimeState.setNormalLiveMicMuted(true)
+                }
+            } else {
+                AgentRuntimeState.setTaskLiveAiStreamingAudio(false)
+                // Brief acoustic settle so Band speaker echo fades completely before auto-opening mic
+                if (!st.isTaskPermanentMicEnabled) {
+                    // Button/Push-to-Talk mode: stay OFF after AI finishes speaking until user taps again.
+                    AgentRuntimeState.setTaskLiveMicMuted(true)
+                }
             }
             lastReopenAllowedAtMs = System.currentTimeMillis() + POST_SPEECH_SETTLE_MS
             delay(POST_SPEECH_SETTLE_MS)
@@ -203,11 +273,19 @@ class TaskLiveAudioDuplexController(
     fun onServerInterruptedOrCancelled() {
         drainWatchdogJob?.cancel()
         drainWatchdogJob = null
-        bandAudioEngine.stopLiveAudioStreamImmediately()
+        bandAudioEngine.stopLiveAudioStreamImmediately(isNormalMode = forNormalMode)
         isAiSpeakingOrDraining.set(false)
-        AgentRuntimeState.setTaskLiveAiStreamingAudio(false)
-        if (!AgentRuntimeState.state.value.isTaskPermanentMicEnabled) {
-            AgentRuntimeState.setTaskLiveMicMuted(true)
+        val st = AgentRuntimeState.state.value
+        if (forNormalMode) {
+            AgentRuntimeState.setNormalLiveAiStreamingAudio(false)
+            if (!st.isNormalPermanentMicEnabled) {
+                AgentRuntimeState.setNormalLiveMicMuted(true)
+            }
+        } else {
+            AgentRuntimeState.setTaskLiveAiStreamingAudio(false)
+            if (!st.isTaskPermanentMicEnabled) {
+                AgentRuntimeState.setTaskLiveMicMuted(true)
+            }
         }
         lastReopenAllowedAtMs = System.currentTimeMillis() + 80L
         syncMicCaptureGate()
@@ -268,7 +346,9 @@ class TaskLiveAudioDuplexController(
             startMicLoopIfNeeded()
         } else {
             stopMicLoopAndReleaseRecorder()
-            if (AgentRuntimeState.state.value.isTaskLiveMicMuted || isAiSpeakingOrDraining.get()) {
+            val curSt = AgentRuntimeState.state.value
+            val curMuted = if (forNormalMode) curSt.isNormalLiveMicMuted else curSt.isTaskLiveMicMuted
+            if (curMuted || isAiSpeakingOrDraining.get()) {
                 AgentRuntimeState.update { it.copy(isFloatingListeningGlow = false) }
             }
             notifyMicCaptureState(isOpen = false)
@@ -276,16 +356,22 @@ class TaskLiveAudioDuplexController(
     }
 
     private fun shouldMicBeOpenNow(): Boolean {
+        if (isPlaybackOnlySession) return false
         val st = AgentRuntimeState.state.value
         val bandUnlocked = bandManager.refreshState().isAppUnlockedForBand
         val micPermGranted = PermissionUtils.isMicrophonePermissionGranted(context.applicationContext)
-        val isTaskMode = st.activeAppMode == TapMindAppMode.TASK_MODE
+        val isExpectedMode = if (forNormalMode) {
+            st.activeAppMode != TapMindAppMode.TASK_MODE
+        } else {
+            st.activeAppMode == TapMindAppMode.TASK_MODE
+        }
         val isDuplex = isActiveSession.get()
-        val isMuted = st.isTaskLiveMicMuted
-        val isAiBusy = isAiSpeakingOrDraining.get() || st.isTaskLiveAiStreamingAudio
+        val isMuted = if (forNormalMode) st.isNormalLiveMicMuted else st.isTaskLiveMicMuted
+        val isAiBusy = isAiSpeakingOrDraining.get() ||
+            (if (forNormalMode) st.isNormalLiveAiStreamingAudio else st.isTaskLiveAiStreamingAudio)
         val isOtherBusy = st.isRecordingLecture || st.isListeningVoice || st.isWakeWordListening
         val allowed = shouldOpenTaskLiveMic(
-            isTaskModeActive = isTaskMode,
+            isTaskModeActive = isExpectedMode,
             isDuplexSessionActive = isDuplex,
             isBandUnlocked = bandUnlocked,
             hasMicPermission = micPermGranted,
@@ -297,7 +383,7 @@ class TaskLiveAudioDuplexController(
             ""
         } else {
             buildString {
-                if (!isTaskMode) append("not_task_mode ")
+                if (!isExpectedMode) append(if (forNormalMode) "in_task_mode " else "not_task_mode ")
                 if (!isDuplex) append("duplex_inactive ")
                 if (!bandUnlocked) append("band_locked ")
                 if (!micPermGranted) append("no_mic_permission ")
@@ -402,6 +488,8 @@ class TaskLiveAudioDuplexController(
                             delay(15L)
                         }
                     }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
                 } catch (t: Throwable) {
                     Log.w(TAG, "Task Live mic read loop interrupted: ${t.message}")
                     needRecreateRecorder = shouldMicBeOpenNow()

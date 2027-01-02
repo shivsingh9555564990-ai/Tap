@@ -659,6 +659,9 @@ object TapMindDirectAiFallback {
     suspend fun resolveActiveNormalEndpointModelOrFetchLive(): String = withContext(Dispatchers.IO) {
         val currentCfg = AiProviderConfigStore.current()
         val endpoint = AiProviderConfigStore.resolveEndpoint(currentCfg)
+        if (endpoint.mode == AiProviderMode.GEMINI_NORMAL_LIVE) {
+            return@withContext AiProviderConfig.GEMINI_TASK_LIVE_MODEL
+        }
         if (endpoint.mode == AiProviderMode.CUSTOM_BASE_URL && endpoint.selectedModel.isNotBlank()) {
             return@withContext endpoint.selectedModel
         }
@@ -672,7 +675,8 @@ object TapMindDirectAiFallback {
             val chosenCached = when (endpoint.mode) {
                 AiProviderMode.CUSTOM_BASE_URL,
                 AiProviderMode.GEMINI_API,
-                AiProviderMode.GEMINI_PLAN_MODE -> endpoint.selectedModel.ifBlank { cached.first() }
+                AiProviderMode.GEMINI_PLAN_MODE,
+                AiProviderMode.GEMINI_NORMAL_LIVE -> endpoint.selectedModel.ifBlank { cached.first() }
                 AiProviderMode.GROQ_API,
                 AiProviderMode.GEMINI_TASK_LIVE -> pickDefaultGroqModel(cached, endpoint.selectedModel)
             }
@@ -711,7 +715,8 @@ object TapMindDirectAiFallback {
             when (endpoint.mode) {
                 AiProviderMode.CUSTOM_BASE_URL,
                 AiProviderMode.GEMINI_API,
-                AiProviderMode.GEMINI_PLAN_MODE -> endpoint.selectedModel.ifBlank { fetched.models.firstOrNull().orEmpty() }
+                AiProviderMode.GEMINI_PLAN_MODE,
+                AiProviderMode.GEMINI_NORMAL_LIVE -> endpoint.selectedModel.ifBlank { fetched.models.firstOrNull().orEmpty() }
                 AiProviderMode.GROQ_API,
                 AiProviderMode.GEMINI_TASK_LIVE -> pickDefaultGroqModel(fetched.models, endpoint.selectedModel)
             }
@@ -1224,9 +1229,9 @@ object TapMindDirectAiFallback {
                 calls.add(tc)
             }
         }
-        if (calls.isEmpty() && message?.optJSONObject("function_call") != null) {
-            val fc = message.optJSONObject("function_call")!!
-            val fnName = safeJsonString(fc, "name")
+        val legacyFc = message?.optJSONObject("function_call")
+        if (calls.isEmpty() && legacyFc != null) {
+            val fnName = safeJsonString(legacyFc, "name")
             if (fnName.isNotBlank()) {
                 calls.add(
                     JSONObject()
@@ -1236,7 +1241,7 @@ object TapMindDirectAiFallback {
                             "function",
                             JSONObject()
                                 .put("name", fnName)
-                                .put("arguments", safeJsonString(fc, "arguments").ifBlank { "{}" })
+                                .put("arguments", safeJsonString(legacyFc, "arguments").ifBlank { "{}" })
                         )
                 )
             }

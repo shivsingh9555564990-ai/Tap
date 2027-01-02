@@ -272,17 +272,26 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
 
     @SuppressLint("MissingPermission")
     private fun syncConnectedProfileAddresses() {
-        connectedProfileAddresses.clear()
-        if (!hasBluetoothConnectPermission()) return
+        if (!hasBluetoothConnectPermission()) {
+            synchronized(connectedProfileAddresses) {
+                connectedProfileAddresses.clear()
+            }
+            return
+        }
+        val next = HashSet<String>()
         runCatching {
             a2dpProxy?.connectedDevices.orEmpty().forEach { dev ->
-                dev.address?.trim()?.uppercase()?.takeIf { it.isNotBlank() }?.let { connectedProfileAddresses.add(it) }
+                dev.address?.trim()?.uppercase()?.takeIf { it.isNotBlank() }?.let { next.add(it) }
             }
         }
         runCatching {
             headsetProxy?.connectedDevices.orEmpty().forEach { dev ->
-                dev.address?.trim()?.uppercase()?.takeIf { it.isNotBlank() }?.let { connectedProfileAddresses.add(it) }
+                dev.address?.trim()?.uppercase()?.takeIf { it.isNotBlank() }?.let { next.add(it) }
             }
+        }
+        synchronized(connectedProfileAddresses) {
+            connectedProfileAddresses.clear()
+            connectedProfileAddresses.addAll(next)
         }
     }
 
@@ -863,7 +872,9 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
             pairedDevices = sortedPaired,
             statusSummary = summary
         )
-        _state.value = updated
+        if (_state.value != updated) {
+            _state.value = updated
+        }
         if (isAuthorizedConnected || previewBypass) {
             AgentRuntimeState.update {
                 if (it.lastBandAudioBlockedNotice.isNotBlank()) it.copy(lastBandAudioBlockedNotice = "") else it
@@ -884,7 +895,7 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
     companion object {
         private const val TAG = "TapMindBandMgr"
         private const val DISCONNECT_CONFIRM_DELAY_MS = 0L
-        private const val BAND_WATCHDOG_INTERVAL_MS = 100L
+        private const val BAND_WATCHDOG_INTERVAL_MS = 1_500L
         private const val PREFS_NAME = "tapmind_smart_band_prefs"
         private const val KEY_AUTH_BAND_NAME = "authorized_band_name"
         private const val KEY_AUTH_BAND_ADDRESS = "authorized_band_address"

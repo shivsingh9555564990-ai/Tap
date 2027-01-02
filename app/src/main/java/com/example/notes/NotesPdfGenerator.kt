@@ -174,6 +174,7 @@ object NotesPdfGenerator {
 
         val activeModeLabel = when (AiProviderConfigStore.resolveEndpoint().mode) {
             AiProviderMode.GEMINI_API -> "Gemini"
+            AiProviderMode.GEMINI_NORMAL_LIVE -> "Gemini 4 Live"
             AiProviderMode.CUSTOM_BASE_URL -> "SuperAvon"
             AiProviderMode.GROQ_API -> "Groq"
             else -> "Normal AI"

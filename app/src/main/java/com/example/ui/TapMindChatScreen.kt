@@ -415,7 +415,9 @@ fun TapMindChatScreen(
                 viewModel.startLectureRecording()
             }
             when (connectLiveTab) {
-                TapMindNavTab.NORMAL_AI -> viewModel.connectNormalLiveVoiceSession(startVoiceLoop = true)
+                TapMindNavTab.NORMAL_AI -> if (providerConfig.mode == com.example.ai.AiProviderMode.GEMINI_NORMAL_LIVE) {
+                    viewModel.connectNormalLiveVoiceSession(startVoiceLoop = true)
+                }
                 TapMindNavTab.TASK_AGENT -> viewModel.connectTaskLiveVoiceSession(startVoiceLoop = true)
                 else -> Unit
             }
@@ -425,17 +427,92 @@ fun TapMindChatScreen(
     }
 
     var promptedTaskMicThisSession by remember { mutableStateOf(false) }
-    LaunchedEffect(activeTab, bandState.isAppUnlockedForBand, permissionStatus.isMicrophoneEnabled) {
-        if (activeTab == TapMindNavTab.TASK_AGENT && bandState.isAppUnlockedForBand) {
-            val stNow = liveState
-            val needsMicReSync = permissionStatus.isMicrophoneEnabled && !stNow.isTaskLiveVoiceLoopActive && !stNow.isTaskLiveWsConnecting
-            if ((!stNow.isTaskLiveDuplexAudioActive && !stNow.isTaskLiveWsConnecting) || needsMicReSync) {
+    var promptedNormalLiveMicThisSession by remember { mutableStateOf(false) }
+    var userManuallyDisconnectedTask by remember { mutableStateOf(false) }
+    var userManuallyDisconnectedNormal by remember { mutableStateOf(false) }
+    var lastAutoShownOrbTab by remember { mutableStateOf<TapMindNavTab?>(null) }
+
+    LaunchedEffect(activeTab, providerConfig.mode) {
+        if (activeTab == TapMindNavTab.TASK_AGENT) {
+            userManuallyDisconnectedTask = false
+        } else if (activeTab == TapMindNavTab.NORMAL_AI) {
+            userManuallyDisconnectedNormal = false
+        }
+    }
+
+    LaunchedEffect(
+        activeTab,
+        bandState.isAppUnlockedForBand,
+        permissionStatus.isOverlayEnabled,
+        permissionStatus.isAccessibilityEnabled
+    ) {
+        val isChatVoiceTab = activeTab == TapMindNavTab.NORMAL_AI || activeTab == TapMindNavTab.TASK_AGENT
+        if (bandState.isAppUnlockedForBand &&
+            isChatVoiceTab &&
+            (permissionStatus.isAccessibilityEnabled || permissionStatus.isOverlayEnabled)
+        ) {
+            if (lastAutoShownOrbTab != activeTab || !liveState.isFloatingSkydiveActive) {
+                lastAutoShownOrbTab = activeTab
+                com.example.agent.TapMindAgentService.enterFloatingSkydiveMode(context)
+            }
+        } else if (!isChatVoiceTab) {
+            lastAutoShownOrbTab = null
+        }
+    }
+
+    LaunchedEffect(
+        activeTab,
+        bandState.isAppUnlockedForBand,
+        permissionStatus.isMicrophoneEnabled,
+        providerConfig.mode,
+        liveState.isNormalPermanentMicEnabled
+    ) {
+        if (!bandState.isAppUnlockedForBand) return@LaunchedEffect
+        val stNow = com.example.agent.AgentRuntimeState.state.value
+        if (activeTab == TapMindNavTab.TASK_AGENT && !userManuallyDisconnectedTask) {
+            val needsMicReSync = permissionStatus.isMicrophoneEnabled &&
+                stNow.isTaskLiveWsConnected &&
+                !stNow.isTaskLiveVoiceLoopActive
+            if ((!stNow.isTaskLiveWsConnected && !stNow.isTaskLiveWsConnecting) ||
+                (needsMicReSync && !stNow.isTaskLiveWsConnecting)
+            ) {
                 viewModel.connectTaskLiveVoiceSession(startVoiceLoop = true)
             }
             if (!permissionStatus.isMicrophoneEnabled && !promptedTaskMicThisSession) {
                 promptedTaskMicThisSession = true
                 pendingConnectLiveModeAfterMicGrant = TapMindNavTab.TASK_AGENT
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        } else if (activeTab == TapMindNavTab.NORMAL_AI && !userManuallyDisconnectedNormal) {
+            if (providerConfig.mode == com.example.ai.AiProviderMode.GEMINI_NORMAL_LIVE) {
+                val needsMicReSync = permissionStatus.isMicrophoneEnabled &&
+                    stNow.isNormalLiveWsConnected &&
+                    !stNow.isNormalLiveDuplexAudioActive
+                if ((!stNow.isNormalLiveWsConnected && !stNow.isNormalLiveWsConnecting) ||
+                    (needsMicReSync && !stNow.isNormalLiveWsConnecting)
+                ) {
+                    viewModel.connectNormalLiveVoiceSession(startVoiceLoop = true)
+                }
+                if (!permissionStatus.isMicrophoneEnabled && !promptedNormalLiveMicThisSession) {
+                    promptedNormalLiveMicThisSession = true
+                    pendingConnectLiveModeAfterMicGrant = TapMindNavTab.NORMAL_AI
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            } else {
+                if (stNow.isNormalPermanentMicEnabled &&
+                    permissionStatus.isMicrophoneEnabled &&
+                    !stNow.isNormalLiveVoiceLoopActive &&
+                    !stNow.isNormalLiveMicMuted
+                ) {
+                    viewModel.connectNormalLiveVoiceSession(startVoiceLoop = true)
+                } else if (stNow.isNormalPermanentMicEnabled &&
+                    !permissionStatus.isMicrophoneEnabled &&
+                    !promptedNormalLiveMicThisSession
+                ) {
+                    promptedNormalLiveMicThisSession = true
+                    pendingConnectLiveModeAfterMicGrant = TapMindNavTab.NORMAL_AI
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
             }
         }
     }
@@ -885,22 +962,28 @@ fun TapMindChatScreen(
 
                 TapMindNavTab.TASK_AGENT, TapMindNavTab.NORMAL_AI -> {
                     // Clean top UI: all quick controls & actions live inside Settings.
+                    val inTaskButtonMode = !isNormalTab && !liveState.isTaskPermanentMicEnabled
+                    val inNormalLiveMode = isNormalTab && providerConfig.mode == com.example.ai.AiProviderMode.GEMINI_NORMAL_LIVE
                     val activeWsConnected = if (isNormalTab) {
-                        liveState.isNormalLiveWsConnected
+                        inNormalLiveMode && liveState.isNormalLiveWsConnected
                     } else {
                         liveState.isTaskLiveWsConnected
                     }
                     val activeWsConnecting = if (isNormalTab) {
-                        liveState.isNormalLiveWsConnecting
+                        inNormalLiveMode && liveState.isNormalLiveWsConnecting
                     } else {
                         liveState.isTaskLiveWsConnecting
                     }
-                    val inTaskButtonMode = !isNormalTab && !liveState.isTaskPermanentMicEnabled
-                    if (activeWsConnected || activeWsConnecting || liveState.isWakeWordListening || inTaskButtonMode) {
+                    val inNormalButtonMode = isNormalTab && !liveState.isNormalPermanentMicEnabled && inNormalLiveMode
+                    if (activeWsConnected || activeWsConnecting || liveState.isNormalLiveVoiceLoopActive || liveState.isWakeWordListening || inTaskButtonMode || inNormalButtonMode) {
                         val showTaskLiveMicToggle = !isNormalTab && (
                             (liveState.isTaskLiveWsConnected && liveState.isTaskLiveDuplexAudioActive) ||
                                 !liveState.isTaskPermanentMicEnabled
                             )
+                        val showNormalLiveMicToggle = (inNormalLiveMode && (
+                            (liveState.isNormalLiveWsConnected && liveState.isNormalLiveDuplexAudioActive) ||
+                                !liveState.isNormalPermanentMicEnabled
+                            )) || (isNormalTab && (liveState.isNormalLiveVoiceLoopActive || liveState.isNormalLiveMicMuted))
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -912,24 +995,62 @@ fun TapMindChatScreen(
                                 modifier = Modifier
                                     .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(if (activeWsConnected) TapMindSuccessGreen else TapMindCyan)
+                                    .background(if (activeWsConnected || (isNormalTab && liveState.isNormalLiveVoiceLoopActive)) TapMindSuccessGreen else TapMindCyan)
                             )
                             Text(
                                 text = when {
                                     activeWsConnecting -> "Live Voice connecting..."
-                                    activeWsConnected && isNormalTab -> "Live Voice ON • ${liveState.currentAiThinkingLevel.label}"
+                                    activeWsConnected && inNormalLiveMode && liveState.isNormalLiveAiStreamingAudio -> "Gemini 4 Live • AI Speaking"
+                                    activeWsConnected && inNormalLiveMode -> "Gemini 4 Live ON (Direct Voice)"
+                                    isNormalTab && liveState.isNormalLiveVoiceLoopActive -> "Live Voice ON • ${liveState.currentAiThinkingLevel.label}"
                                     activeWsConnected && liveState.isTaskLiveAiStreamingAudio -> "Task Live • AI Speaking"
                                     activeWsConnected -> "Task Live ON • ${liveState.currentAiThinkingLevel.label}"
+                                    inNormalButtonMode -> "Normal Live Button Mode"
                                     else -> "Hey Mind listening..."
                                 },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (activeWsConnected) TapMindSuccessGreen else TapMindCyan,
+                                color = if (activeWsConnected || (isNormalTab && liveState.isNormalLiveVoiceLoopActive)) TapMindSuccessGreen else TapMindCyan,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
-                            if (showTaskLiveMicToggle) {
+                            if (showNormalLiveMicToggle) {
+                                val isMuted = liveState.isNormalLiveMicMuted
+                                FilterChip(
+                                    selected = !isMuted,
+                                    onClick = { viewModel.toggleNormalLiveMicMute() },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("normal_live_mic_mute_chip"),
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (isMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                                            contentDescription = stringResource(R.string.floating_orb_mic_toggle_desc),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = stringResource(
+                                                when {
+                                                    !liveState.isNormalPermanentMicEnabled && isMuted -> R.string.normal_live_mic_chip_tap_to_talk
+                                                    !liveState.isNormalPermanentMicEnabled && !isMuted -> R.string.normal_live_mic_chip_tap_to_send
+                                                    isMuted -> R.string.normal_live_mic_chip_muted
+                                                    else -> R.string.normal_live_mic_chip_live
+                                                }
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = TapMindSuccessGreen.copy(alpha = 0.16f),
+                                        selectedLabelColor = TapMindSuccessGreen,
+                                        selectedLeadingIconColor = TapMindSuccessGreen
+                                    )
+                                )
+                            } else if (showTaskLiveMicToggle) {
                                 val isMuted = liveState.isTaskLiveMicMuted
                                 FilterChip(
                                     selected = !isMuted,
@@ -1328,9 +1449,19 @@ fun TapMindChatScreen(
             onToggleScreenHighlighter = { enabled -> viewModel.setScreenHighlighterEnabled(enabled) },
             isTaskPermanentMicEnabled = liveState.isTaskPermanentMicEnabled,
             onToggleTaskPermanentMic = { enabled -> viewModel.setTaskPermanentMicEnabled(enabled) },
+            isNormalPermanentMicEnabled = liveState.isNormalPermanentMicEnabled,
+            onToggleNormalPermanentMic = { enabled -> viewModel.setNormalPermanentMicEnabled(enabled) },
             isNormalTabActive = isNormalTab,
             isVoiceMuted = liveState.isVoiceMuted,
-            isLiveVoiceConnected = if (isNormalTab) liveState.isNormalLiveWsConnected else liveState.isTaskLiveWsConnected,
+            isLiveVoiceConnected = if (isNormalTab) {
+                if (providerConfig.mode == com.example.ai.AiProviderMode.GEMINI_NORMAL_LIVE) {
+                    liveState.isNormalLiveWsConnected
+                } else {
+                    liveState.isNormalLiveVoiceLoopActive
+                }
+            } else {
+                liveState.isTaskLiveWsConnected
+            },
             isHeyMindEnabled = liveState.isHeyMindWakeWordEnabled,
             isMusicPlaying = musicState.isPlaying,
             sessionsCount = displayedSessions.size,
@@ -1352,22 +1483,36 @@ fun TapMindChatScreen(
             onToggleLiveVoiceAction = {
                 showProviderSheet = false
                 if (isNormalTab) {
-                    if (liveState.isNormalLiveWsConnected) {
+                    val isNormalLiveActiveNow = if (providerConfig.mode == com.example.ai.AiProviderMode.GEMINI_NORMAL_LIVE) {
+                        liveState.isNormalLiveWsConnected
+                    } else {
+                        liveState.isNormalLiveVoiceLoopActive
+                    }
+                    if (isNormalLiveActiveNow) {
+                        userManuallyDisconnectedNormal = true
                         viewModel.disconnectNormalLiveVoiceSession()
                     } else if (!permissionStatus.isMicrophoneEnabled) {
+                        userManuallyDisconnectedNormal = false
                         pendingConnectLiveModeAfterMicGrant = TapMindNavTab.NORMAL_AI
                         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        if (providerConfig.mode == com.example.ai.AiProviderMode.GEMINI_NORMAL_LIVE) {
+                            viewModel.connectNormalLiveVoiceSession(startVoiceLoop = false)
+                        }
                     } else {
+                        userManuallyDisconnectedNormal = false
                         viewModel.connectNormalLiveVoiceSession(startVoiceLoop = true)
                     }
                 } else {
                     if (liveState.isTaskLiveWsConnected && liveState.isTaskLiveDuplexAudioActive) {
+                        userManuallyDisconnectedTask = true
                         viewModel.disconnectTaskLiveVoiceSession()
                     } else if (!permissionStatus.isMicrophoneEnabled) {
+                        userManuallyDisconnectedTask = false
                         pendingConnectLiveModeAfterMicGrant = TapMindNavTab.TASK_AGENT
                         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         viewModel.connectTaskLiveVoiceSession(startVoiceLoop = false)
                     } else {
+                        userManuallyDisconnectedTask = false
                         viewModel.connectTaskLiveVoiceSession(startVoiceLoop = true)
                     }
                 }
@@ -2148,8 +2293,7 @@ private fun ChatSessionsHistorySheet(
                             }
 
                             IconButton(
-                                onClick = { onDeleteSession(session.id) },
-                                modifier = Modifier.size(36.dp)
+                                onClick = { onDeleteSession(session.id) }
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.DeleteOutline,

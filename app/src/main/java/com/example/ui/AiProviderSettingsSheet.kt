@@ -104,6 +104,8 @@ fun AiProviderSettingsSheet(
     onToggleScreenHighlighter: (Boolean) -> Unit = {},
     isTaskPermanentMicEnabled: Boolean = true,
     onToggleTaskPermanentMic: (Boolean) -> Unit = {},
+    isNormalPermanentMicEnabled: Boolean = true,
+    onToggleNormalPermanentMic: (Boolean) -> Unit = {},
     isNormalTabActive: Boolean = true,
     isVoiceMuted: Boolean = false,
     isLiveVoiceConnected: Boolean = false,
@@ -140,6 +142,7 @@ fun AiProviderSettingsSheet(
             when (currentConfig.mode) {
                 AiProviderMode.GEMINI_API -> AiProviderMode.GEMINI_API
                 AiProviderMode.CUSTOM_BASE_URL -> AiProviderMode.CUSTOM_BASE_URL
+                AiProviderMode.GEMINI_NORMAL_LIVE -> AiProviderMode.GEMINI_NORMAL_LIVE
                 else -> AiProviderMode.GROQ_API
             }
         )
@@ -234,11 +237,13 @@ fun AiProviderSettingsSheet(
     var userPickedCustomModel by remember { mutableStateOf(false) }
 
     val isGeminiNormalSelected = selectedNormalProviderMode == AiProviderMode.GEMINI_API
+    val isGeminiNormalLiveSelected = selectedNormalProviderMode == AiProviderMode.GEMINI_NORMAL_LIVE
     val isCustomUrlSelected = selectedNormalProviderMode == AiProviderMode.CUSTOM_BASE_URL
     val isGroqSelected = selectedNormalProviderMode == AiProviderMode.GROQ_API
 
     val selectedModelId = when (selectedNormalProviderMode) {
         AiProviderMode.GEMINI_API -> geminiNormalSelectedModelId
+        AiProviderMode.GEMINI_NORMAL_LIVE -> AiProviderConfig.GEMINI_TASK_LIVE_MODEL
         AiProviderMode.CUSTOM_BASE_URL -> customSelectedModelId
         AiProviderMode.GROQ_API,
         AiProviderMode.GEMINI_TASK_LIVE,
@@ -251,6 +256,7 @@ fun AiProviderSettingsSheet(
                 geminiNormalSelectedModelId = clean
                 userPickedGeminiNormalModel = true
             }
+            AiProviderMode.GEMINI_NORMAL_LIVE -> Unit
             AiProviderMode.CUSTOM_BASE_URL -> {
                 customSelectedModelId = clean
                 userPickedCustomModel = true
@@ -358,6 +364,7 @@ fun AiProviderSettingsSheet(
 
     val availableModels = when (selectedNormalProviderMode) {
         AiProviderMode.GEMINI_API -> availableGeminiNormalModels
+        AiProviderMode.GEMINI_NORMAL_LIVE -> listOf(AiProviderConfig.GEMINI_TASK_LIVE_MODEL)
         AiProviderMode.CUSTOM_BASE_URL -> availableCustomModels
         AiProviderMode.GROQ_API,
         AiProviderMode.GEMINI_TASK_LIVE,
@@ -1323,6 +1330,63 @@ fun AiProviderSettingsSheet(
                 }
             }
 
+            // Normal Mode Permanent Live Mic Toggle Card (only when Gemini 4 Live WS is selected)
+            if (isGeminiNormalLiveSelected) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (isNormalPermanentMicEnabled) TapMindSuccessGreen.copy(alpha = 0.12f)
+                    else TapMindCyan.copy(alpha = 0.10f),
+                    border = BorderStroke(
+                        width = 1.2.dp,
+                        color = if (isNormalPermanentMicEnabled) TapMindSuccessGreen.copy(alpha = 0.7f)
+                        else TapMindCyan.copy(alpha = 0.65f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleNormalPermanentMic(!isNormalPermanentMicEnabled) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isNormalPermanentMicEnabled) Icons.Default.Mic else Icons.Default.MicOff,
+                            contentDescription = null,
+                            tint = if (isNormalPermanentMicEnabled) TapMindSuccessGreen else TapMindCyan,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.normal_permanent_mic_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (isNormalPermanentMicEnabled) R.string.normal_permanent_mic_on_desc
+                                    else R.string.normal_permanent_mic_off_desc
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = isNormalPermanentMicEnabled,
+                            onCheckedChange = onToggleNormalPermanentMic,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                                checkedTrackColor = TapMindSuccessGreen
+                            ),
+                            modifier = Modifier.testTag("normal_permanent_mic_switch")
+                        )
+                    }
+                }
+            }
+
             // Normal AI & Floating Orb Provider Switcher (Groq API vs Gemini AI vs SuperAvon Custom Base URL)
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -1424,7 +1488,11 @@ fun AiProviderSettingsSheet(
                                 )
                             }
                         }
-
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = if (isCustomUrlSelected) TapMindCyan.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
@@ -1460,12 +1528,48 @@ fun AiProviderSettingsSheet(
                                 )
                             }
                         }
+
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isGeminiNormalLiveSelected) TapMindSuccessGreen.copy(alpha = 0.20f) else MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                width = if (isGeminiNormalLiveSelected) 1.6.dp else 1.dp,
+                                color = if (isGeminiNormalLiveSelected) TapMindSuccessGreen else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .clickable { selectedNormalProviderMode = AiProviderMode.GEMINI_NORMAL_LIVE }
+                                .testTag("select_provider_gemini_normal_live_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Mic,
+                                    contentDescription = null,
+                                    tint = if (isGeminiNormalLiveSelected) TapMindSuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Gemini 4 Live",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = if (isGeminiNormalLiveSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                 }
             }
 
             // Active Normal AI & Floating Orb Engine Banner
-            val bannerAccent = if (isGeminiNormalSelected) TapMindSuccessGreen else TapMindCyan
+            val bannerAccent = if (isGeminiNormalSelected || isGeminiNormalLiveSelected) TapMindSuccessGreen else TapMindCyan
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = bannerAccent.copy(alpha = 0.12f),
@@ -1481,6 +1585,7 @@ fun AiProviderSettingsSheet(
                 ) {
                     Icon(
                         imageVector = when {
+                            isGeminiNormalLiveSelected -> Icons.Default.Mic
                             isCustomUrlSelected -> Icons.Default.Public
                             isGeminiNormalSelected -> Icons.Default.Key
                             else -> Icons.Default.Bolt
@@ -1492,6 +1597,7 @@ fun AiProviderSettingsSheet(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = when {
+                                isGeminiNormalLiveSelected -> "Normal AI: Gemini 4 Live (WS) ⚡"
                                 isGeminiNormalSelected -> "Normal AI & Floating Orb: Gemini AI ⚡"
                                 isCustomUrlSelected -> "Normal AI & Floating Orb: SuperAvon URL ⚡"
                                 else -> "Normal AI & Notes PDF: Groq ⚡"
@@ -1514,6 +1620,7 @@ fun AiProviderSettingsSheet(
                         )
                         Text(
                             text = when {
+                                isGeminiNormalLiveSelected -> "Dedicated separate Live WebSocket (reuses Gemini Key Vault). Direct voice streaming only — local TTS muted automatically, works while locked!"
                                 isGeminiNormalSelected -> "Paste your Gemini key below — live models load automatically with zero hardcoding!"
                                 isCustomUrlSelected -> "Normal Mode & Floating Orb requests route to your Base URL (${customBaseUrlInput.trim().ifBlank { AiProviderConfig.CUSTOM_BASE_URL }})."
                                 else -> "Normal AI & Smart Notes PDF fetch available models live from Groq — zero hardcoded models."
@@ -1528,6 +1635,7 @@ fun AiProviderSettingsSheet(
                     ) {
                         Text(
                             text = when {
+                                isGeminiNormalLiveSelected -> "LIVE WS"
                                 isGeminiNormalSelected -> "GEMINI"
                                 isCustomUrlSelected -> "URL"
                                 else -> "GROQ"
@@ -1541,7 +1649,41 @@ fun AiProviderSettingsSheet(
                 }
             }
 
-            if (isGeminiNormalSelected) {
+            if (isGeminiNormalLiveSelected) {
+                val liveKeyCount = currentConfig.geminiTaskProfile.apiKeys.count { it.isNotBlank() && !it.startsWith("gsk_") }
+                    .let { if (it > 0) it else validGeminiNormalKeyCount }
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = TapMindSuccessGreen.copy(alpha = 0.10f),
+                    border = BorderStroke(1.2.dp, TapMindSuccessGreen.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("gemini_normal_live_info_card")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Gemini 4 Live WebSocket (Normal Mode)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (liveKeyCount > 0) {
+                                "• Keys ready from Gemini Key Vault: $liveKeyCount (supports up to 5 concurrent WS sessions per key)\n• Separate single-socket session from Task Mode (silent goAway rotation)\n• Direct streamed AI voice only (local TTS auto-muted — zero double voice)\n• All Normal Mode tools active (Search, Deep Research, Music, App Control, Memory, Direct API)\n• Works even when phone screen is locked"
+                            } else {
+                                "⚠️ Add a Gemini API key in the Task Mode Gemini Key Vault (above) or Gemini AI Normal vault to connect."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else if (isGeminiNormalSelected) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -2223,6 +2365,7 @@ fun AiProviderSettingsSheet(
             }
 
             // Dynamic Live Model Picker Card (ZERO Hardcoded Model Lock!)
+            if (!isGeminiNormalLiveSelected) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
@@ -2437,6 +2580,7 @@ fun AiProviderSettingsSheet(
                     }
                     }
                 }
+            }
             }
 
             Surface(

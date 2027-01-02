@@ -88,6 +88,9 @@ object TapMindMusicCatalogClient {
         "to", "zaroor", "zara", "jara", "abhi", "turant", "fatafat", "accha", "achha",
         "badhiya", "badiya", "top", "best", "good", "nice", "super", "hit", "hits",
         "collection", "jukebox", "playlist", "for", "with", "and", "the", "a", "an",
+        "by", "from", "of", "in", "on", "feat", "ft", "featuring", "mood", "vibe",
+        "vibes", "type", "style", "category", "genre", "singer", "artist", "version",
+        "album", "soundtrack", "ost", "songs", "bajaiye", "chalaiye", "sunaiye",
         "tapmind", "app", "andar", "karo", "krdo", "kar", "do", "de", "dena", "dijiye",
         "bina", "kisi", "youtube", "spotify", "offline", "download", "karna", "hai"
     )
@@ -434,17 +437,20 @@ object TapMindMusicCatalogClient {
         }
 
         // Artist match
+        var matchedArtistOk = false
         if (parsed.matchedArtistPhrase.isNotBlank()) {
             val hasFullArtist = artistNorm.contains(parsed.matchedArtistPhrase) ||
                 titleNorm.contains(parsed.matchedArtistPhrase)
             if (hasFullArtist) {
-                score += 85
+                score += 95
+                matchedArtistOk = true
             } else {
                 val artistHits = parsed.artistTokens.count { combinedNorm.contains(it) }
                 if (artistHits > 0) {
-                    score += artistHits * 30
-                } else if (parsed.hasSpecificSongName) {
-                    score -= 20
+                    score += artistHits * 35
+                    matchedArtistOk = true
+                } else {
+                    score -= if (parsed.hasSpecificSongName) 25 else 45
                 }
             }
         }
@@ -452,7 +458,16 @@ object TapMindMusicCatalogClient {
         // Mood / Genre / Language criteria match
         if (parsed.criteriaTokens.isNotEmpty()) {
             val criteriaHits = parsed.criteriaTokens.count { tok -> combinedNorm.contains(tok) }
-            score += criteriaHits * 22
+            score += criteriaHits * 28
+            if (criteriaHits == parsed.criteriaTokens.size) {
+                score += 35
+            }
+            if (matchedArtistOk && criteriaHits > 0) {
+                score += 40
+            }
+            if (criteriaHits == 0 && !parsed.hasSpecificSongName && !matchedArtistOk) {
+                score -= 55
+            }
         }
 
         // Indian boost when user asked for Indian music
@@ -600,8 +615,8 @@ object TapMindMusicCatalogClient {
                     criteriaSummary = parsed.criteriaSummary
                 )
             }
-            if (!parsed.hasSpecificSongName && rankedNow.isNotEmpty() &&
-                scoreTrackAgainstCriteria(topNow!!, parsed) >= 25
+            if (!parsed.hasSpecificSongName && topNow != null &&
+                scoreTrackAgainstCriteria(topNow, parsed) >= 35
             ) {
                 return@withContext MusicSearchOutcome(
                     tracks = rankedNow,
@@ -911,7 +926,7 @@ object TapMindMusicCatalogClient {
                 }
             }.awaitAll().flatten()
 
-            perItemTracks.take(limit)
+            perItemTracks.take((limit * 3).coerceAtLeast(24))
         }
 
     private fun searchCustomEndpoint(baseUrl: String, query: String, limit: Int): List<TapMindMusicTrack> {

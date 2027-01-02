@@ -108,9 +108,27 @@ object TapMindDirectSystemApi {
         if (trimmed.startsWith("{")) {
             return runCatching {
                 val obj = JSONObject(trimmed)
+                val actionHint = obj.optString("action").trim().lowercase()
                 val cat = obj.optString("category")
                     .ifBlank { obj.optString("type") }
                     .ifBlank { obj.optString("target") }
+                    .ifBlank {
+                        when {
+                            actionHint.contains("vol") || actionHint.contains("audio") ||
+                                actionHint.contains("mute") || actionHint.contains("ringer") ||
+                                actionHint.contains("sound") -> "audio"
+                            actionHint.contains("bright") || actionHint.contains("display") -> "brightness"
+                            actionHint.contains("torch") || actionHint.contains("flash") -> "torch"
+                            actionHint.contains("dnd") || actionHint.contains("disturb") -> "dnd"
+                            actionHint.contains("vibrat") || actionHint.contains("haptic") -> "vibrate"
+                            actionHint.contains("media") || actionHint.contains("playback") -> "media"
+                            actionHint.contains("clip") -> "clipboard"
+                            actionHint.contains("notif") -> "notification"
+                            actionHint.contains("alarm") || actionHint.contains("timer") -> "timer_alarm"
+                            actionHint.contains("info") || actionHint.contains("status") -> "system_info"
+                            else -> ""
+                        }
+                    }
                 dispatchJson(context, cat, obj)
             }.getOrElse { err ->
                 DirectApiOutcome(success = false, message = "Invalid JSON payload: ${err.message}")
@@ -239,9 +257,16 @@ object TapMindDirectSystemApi {
         val maxIdx = am.getStreamMaxVolume(streamType).coerceAtLeast(1)
         val curIdx = am.getStreamVolume(streamType)
 
+        val explicitPercent: Double? = listOf("volume_percent", "percent", "level", "volume", "value")
+            .firstOrNull { params.has(it) && !params.isNull(it) }
+            ?.let { key -> params.optDouble(key, Double.NaN).takeIf { !it.isNaN() } }
+        val explicitDelta: Double? = listOf("delta_percent", "delta")
+            .firstOrNull { params.has(it) && !params.isNull(it) }
+            ?.let { key -> params.optDouble(key, Double.NaN).takeIf { !it.isNaN() } }
+
         when {
-            params.has("volume_percent") -> {
-                val pct = params.optDouble("volume_percent", 50.0)
+            explicitPercent != null -> {
+                val pct = explicitPercent
                 val targetIdx = percentToAudioIndex(pct, minIdx, maxIdx)
                 val err = runCatching {
                     am.setStreamVolume(streamType, targetIdx, 0)
@@ -256,13 +281,23 @@ object TapMindDirectSystemApi {
                 }
                 notes.add("$streamLabel volume set to ${pct.roundToInt().coerceIn(0, 100)}% ($targetIdx/$maxIdx)")
             }
-            params.has("delta_percent") -> {
-                val deltaPct = params.optDouble("delta_percent", 0.0)
+            explicitDelta != null -> {
+                val deltaPct = explicitDelta
                 val span = (maxIdx - minIdx).coerceAtLeast(1)
                 val curPct = ((curIdx - minIdx).toDouble() / span) * 100.0
                 val nextPct = (curPct + deltaPct).coerceIn(0.0, 100.0)
                 val targetIdx = percentToAudioIndex(nextPct, minIdx, maxIdx)
-                runCatching { am.setStreamVolume(streamType, targetIdx, 0) }
+                val err = runCatching {
+                    am.setStreamVolume(streamType, targetIdx, 0)
+                    null
+                }.getOrElse { it }
+                if (err is SecurityException) {
+                    return DirectApiOutcome(
+                        success = false,
+                        message = "Changing $streamLabel volume needs Do Not Disturb Policy Access.",
+                        missingPermissionId = PermissionGateIds.DND_POLICY
+                    )
+                }
                 notes.add("$streamLabel volume adjusted to ${nextPct.roundToInt()}% ($targetIdx/$maxIdx)")
             }
             params.has("adjust") || action in setOf("raise", "lower", "mute", "unmute", "toggle_mute") -> {
@@ -274,7 +309,17 @@ object TapMindDirectSystemApi {
                     adj.contains("lower") || adj.contains("down") || adj.contains("dec") -> AudioManager.ADJUST_LOWER
                     else -> AudioManager.ADJUST_RAISE
                 }
-                runCatching { am.adjustStreamVolume(streamType, dir, 0) }
+                val err = runCatching {
+                    am.adjustStreamVolume(streamType, dir, 0)
+                    null
+                }.getOrElse { it }
+                if (err is SecurityException) {
+                    return DirectApiOutcome(
+                        success = false,
+                        message = "Changing $streamLabel volume needs Do Not Disturb Policy Access.",
+                        missingPermissionId = PermissionGateIds.DND_POLICY
+                    )
+                }
                 val updated = am.getStreamVolume(streamType)
                 notes.add("$streamLabel adjusted ($adj) -> $updated/$maxIdx")
             }
@@ -378,12 +423,38 @@ object TapMindDirectSystemApi {
             notes.add("auto_brightness=$auto")
         }
 
-        if (params.has("percent") || params.has("brightness_percent")) {
-            val pct = if (params.has("percent")) {
-                params.optDouble("percent", 50.0)
-            } else {
-                params.optDouble("brightness_percent", 50.0)
+        val explicitBrightPct: Double? = listOf("percent", "brightness_percent", "level", "value")
+            .firstOrNull { params.has(it) && !params.isNull(it) }
+            ?.let { key -> params.optDouble(key, Double.NaN).takeIf { !it.isNaN() } }
+        val explicitBrightDelta: Double? = listOf("delta_percent", "delta")
+            .firstOrNull { params.has(it) && !params.isNull(it) }
+            ?.let { key -> params.optDouble(key, Double.NaN).takeIf { !it.isNaN() } }
+        val brightAdj = params.optString("adjust").ifBlank { action }.trim().lowercase()
+
+        val targetBrightPct: Double? = when {
+            explicitBrightPct != null -> explicitBrightPct
+            explicitBrightDelta != null -> {
+                val curByte = runCatching {
+                    Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS)
+                }.getOrDefault(128)
+                ((curByte / 255.0) * 100.0) + explicitBrightDelta
             }
+            brightAdj.contains("up") || brightAdj.contains("raise") || brightAdj.contains("inc") || brightAdj.contains("high") -> {
+                val curByte = runCatching {
+                    Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS)
+                }.getOrDefault(128)
+                ((curByte / 255.0) * 100.0) + 15.0
+            }
+            brightAdj.contains("down") || brightAdj.contains("lower") || brightAdj.contains("dec") || brightAdj.contains("dim") || brightAdj.contains("low") -> {
+                val curByte = runCatching {
+                    Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS)
+                }.getOrDefault(128)
+                ((curByte / 255.0) * 100.0) - 15.0
+            }
+            else -> null
+        }
+
+        if (targetBrightPct != null) {
             if (!params.has("auto_brightness")) {
                 Settings.System.putInt(
                     resolver,
@@ -391,9 +462,9 @@ object TapMindDirectSystemApi {
                     Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
                 )
             }
-            val byteVal = percentToBrightnessByte(pct)
+            val byteVal = percentToBrightnessByte(targetBrightPct)
             Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, byteVal)
-            notes.add("brightness=${pct.roundToInt().coerceIn(1, 100)}% ($byteVal/255)")
+            notes.add("brightness=${targetBrightPct.roundToInt().coerceIn(1, 100)}% ($byteVal/255)")
         }
 
         val finalByte = runCatching {

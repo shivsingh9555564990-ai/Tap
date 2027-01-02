@@ -116,4 +116,11 @@
     <string name="ai_pdf_close_desc">Close AI PDF Creator</string>
     <string name="ai_pdf_welcome_title">Kisi bhi topic ka PDF banwayein</string>
     <string name="ai_pdf_welcome_body">Yahan koi bhi topic likh dein — TapMind aapke Normal Mode ke active AI model se detailed research karke colourful heading-to-heading PDF bana kar Notes PDF me save kar dega.</string>
+    <string name="normal_permanent_mic_title">Normal Mode Permanent Live Mic 🎙️</string>
+    <string name="normal_permanent_mic_on_desc">ON: Gemini 4 Live Normal Mode me mic hamesha chalu rahega; AI bolte waqt band hoga aur chup hote hi phir khul jayega.</string>
+    <string name="normal_permanent_mic_off_desc">OFF (Button Mode): Bheed/shor ke liye — button dabakar bolein, dubara dabate hi Normal AI ko bhej dega.</string>
+    <string name="normal_live_mic_chip_live">Normal Live</string>
+    <string name="normal_live_mic_chip_muted">Normal Muted</string>
+    <string name="normal_live_mic_chip_tap_to_talk">Tap to Talk</string>
+    <string name="normal_live_mic_chip_tap_to_send">Tap to Send</string>
 </resources>

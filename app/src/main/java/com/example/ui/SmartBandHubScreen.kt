@@ -193,9 +193,7 @@ fun SmartBandHubScreen(
                         )
                         IconButton(
                             onClick = onClearFeedback,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .testTag("dismiss_band_feedback_button")
+                            modifier = Modifier.testTag("dismiss_band_feedback_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Close,
