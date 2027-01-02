@@ -60,8 +60,13 @@ object TapMindDirectAiFallback {
     private val THINK_TAG_REGEX = Regex("<think>[\\s\\S]*?</think>\\s*", RegexOption.IGNORE_CASE)
     private val ELICITATIONS_GROUP_REGEX = Regex("<ElicitationsGroup\\b[\\s\\S]*?</ElicitationsGroup>\\s*", RegexOption.IGNORE_CASE)
     private val STRAY_ELICITATION_TAG_REGEX = Regex("</?Elicitations?(?:Group)?\\b[^>]*>\\s*", RegexOption.IGNORE_CASE)
+    private val FOLLOW_UP_TAG_REGEX = Regex("<FollowUp\\b[^>]*?/?>\\s*", RegexOption.IGNORE_CASE)
+    private val SSE_DATA_PREFIX_REGEX = Regex("(?i)^data:\\s*")
     private val TOOL_CALL_BLOCK_REGEX = Regex("<tool_call>\\s*([\\s\\S]*?)\\s*</tool_call>", RegexOption.IGNORE_CASE)
-    private val FENCED_JSON_BLOCK_REGEX = Regex("```(?:json)?\\s*(\\{[\\s\\S]*?\\})\\s*```", RegexOption.IGNORE_CASE)
+    private val FENCED_JSON_BLOCK_REGEX = Regex(
+        "```(?:json|tool_call|toolcall|tool|function_call|function)?\\s*(\\{[\\s\\S]*?\\})\\s*```",
+        RegexOption.IGNORE_CASE
+    )
     private val PLAN_COMMAND_TAG_REGEX = Regex(
         "`?\\[\\[\\s*(SAVE_PLAN_CARD|APPEND_PLAN_CARD|CLEAR_PLAN_CARD|EXECUTE_NOW|NORMAL_MODE)\\s*\\]\\]`?",
         RegexOption.IGNORE_CASE
@@ -201,6 +206,7 @@ object TapMindDirectAiFallback {
         var cleaned = THINK_TAG_REGEX.replace(raw, "")
         cleaned = ELICITATIONS_GROUP_REGEX.replace(cleaned, "")
         cleaned = STRAY_ELICITATION_TAG_REGEX.replace(cleaned, "")
+        cleaned = FOLLOW_UP_TAG_REGEX.replace(cleaned, "")
         return cleaned.trim()
     }
 
@@ -938,16 +944,22 @@ object TapMindDirectAiFallback {
                 val reasoningBuf = StringBuilder()
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val parsed = parseGroqChatResponse(obj)
-                    if (parsed.text.isNotEmpty()) contentBuf.append(parsed.text)
                     val choice = obj.optJSONArray("choices")?.optJSONObject(0)
                     val delta = choice?.optJSONObject("delta") ?: choice?.optJSONObject("message")
+                    val piece = when {
+                        delta != null -> extractContentText(delta, "content")
+                            .ifEmpty { safeJsonString(delta, "text") }
+                            .ifEmpty { safeJsonString(delta, "output_text") }
+                        else -> extractContentText(obj, "output_text")
+                    }
+                    if (piece.isNotEmpty()) contentBuf.append(piece)
                     val r = safeJsonString(delta, "reasoning_content")
                         .ifBlank { safeJsonString(delta, "reasoning") }
                         .ifBlank { safeJsonString(delta, "thought") }
                     if (r.isNotEmpty()) reasoningBuf.append(r)
                 }
-                val finalTxt = contentBuf.toString().ifBlank { reasoningBuf.toString() }
+                val finalTxt = sanitizeAiText(contentBuf.toString())
+                    .ifBlank { sanitizeAiText(reasoningBuf.toString()) }
                 if (finalTxt.isNotBlank()) {
                     return JSONObject().put(
                         "choices",
@@ -968,7 +980,7 @@ object TapMindDirectAiFallback {
             for (line in trimmed.lineSequence()) {
                 val cleanLine = line.trim()
                 if (!cleanLine.startsWith("data:", ignoreCase = true)) continue
-                val payload = cleanLine.removePrefix("data:").removePrefix("DATA:").trim()
+                val payload = SSE_DATA_PREFIX_REGEX.replace(cleanLine, "").trim()
                 if (payload.isBlank() || payload == "[DONE]") continue
                 val chunk = runCatching { JSONObject(payload) }.getOrNull() ?: continue
                 lastChunkObj = chunk
@@ -1126,7 +1138,7 @@ object TapMindDirectAiFallback {
         val reqBuilder = Request.Builder()
             .url(buildChatCompletionsUrl(baseUrl))
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
+            .header("Accept", "application/json")
             .post(requestBodyJson.toRequestBody(JSON_MEDIA_TYPE))
         val cleanKey = apiKey.trim()
         if (cleanKey.isNotBlank()) {

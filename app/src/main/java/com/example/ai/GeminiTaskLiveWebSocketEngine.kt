@@ -123,6 +123,9 @@ class GeminiTaskLiveWebSocketEngine(
     var onMusicControlDetailed: (suspend (action: String, paramsJson: String) -> String)? = null
 
     @Volatile
+    var onGenerateTopicNotesPdf: (suspend (topic: String) -> String)? = null
+
+    @Volatile
     var onVirtualBrowserOpen: (suspend (url: String) -> String)? = null
 
     @Volatile
@@ -221,6 +224,9 @@ class GeminiTaskLiveWebSocketEngine(
     private var useLiveInputTranscription: Boolean = true
 
     @Volatile
+    private var useRealtimeAudioField: Boolean = true
+
+    @Volatile
     private var preferTextOnlyModality: Boolean = true
 
     @Volatile
@@ -231,6 +237,9 @@ class GeminiTaskLiveWebSocketEngine(
 
     @Volatile
     private var isToolResponseInFlight: Boolean = false
+
+    @Volatile
+    private var toolResponseInFlightSinceMs: Long = 0L
 
     @Volatile
     var serverAudioBytesReceivedLastTurn: Long = 0L
@@ -318,6 +327,17 @@ class GeminiTaskLiveWebSocketEngine(
     }
 
     fun canSendRealtimeAudioNow(): Boolean {
+        if (isToolResponseInFlight) {
+            val staleNoPending = pendingActionFunctionCalls.isEmpty()
+            val stuckMs = if (toolResponseInFlightSinceMs > 0L) {
+                System.currentTimeMillis() - toolResponseInFlightSinceMs
+            } else 0L
+            if (staleNoPending || stuckMs > TOOL_RESPONSE_STUCK_AUTO_UNLOCK_MS) {
+                Log.w(TAG, "Auto-clearing stuck isToolResponseInFlight (noPending=$staleNoPending, stuckMs=$stuckMs) so phone mic keeps streaming")
+                isToolResponseInFlight = false
+                toolResponseInFlightSinceMs = 0L
+            }
+        }
         return isConnected &&
             webSocket != null &&
             isLiveAudioDuplexEnabled &&
@@ -325,22 +345,70 @@ class GeminiTaskLiveWebSocketEngine(
             activeTaskSubMode == TaskSubMode.EXECUTE_MODE
     }
 
+    internal fun buildRealtimeAudioPayloadJson(
+        base64Pcm: String,
+        useAudioField: Boolean = useRealtimeAudioField
+    ): String {
+        val pcmChunk = JSONObject()
+            .put("mimeType", "audio/pcm;rate=16000")
+            .put("data", base64Pcm)
+        val realtimeObj = if (useAudioField) {
+            JSONObject().put("audio", pcmChunk)
+        } else {
+            JSONObject().put("mediaChunks", JSONArray().put(pcmChunk))
+        }
+        return JSONObject().put("realtimeInput", realtimeObj).toString()
+    }
+
+    internal fun isRealtimeAudioFieldRejected(code: Int, reason: String): Boolean {
+        if (reason.isBlank()) return false
+        val lower = reason.lowercase(java.util.Locale.ROOT)
+        // Never misclassify output/input transcription errors as realtimeInput.audio field rejection.
+        val mentionsTranscriptionOnly = (
+            lower.contains("audiotranscription") ||
+                lower.contains("input_audio_transcription") ||
+                lower.contains("output_audio_transcription")
+            ) && !lower.contains("realtimeinput") && !lower.contains("realtime_input")
+        if (mentionsTranscriptionOnly) return false
+
+        val isFieldError = lower.contains("unknown name") ||
+            lower.contains("cannot find field") ||
+            lower.contains("no such field") ||
+            lower.contains("invalid") ||
+            code == 1007
+        if (!isFieldError) return false
+
+        val explicitlyTargetsRealtimeAudio = lower.contains("realtimeinput.audio") ||
+            lower.contains("realtime_input.audio") ||
+            Regex("""["'`]audio["'`]""").containsMatchIn(lower) ||
+            ((lower.contains("realtimeinput") || lower.contains("realtime_input")) &&
+                lower.contains("audio"))
+        return explicitlyTargetsRealtimeAudio
+    }
+
+    internal fun shouldInvokeUnexpectedClose(wasReadyBeforeClose: Boolean, closeCode: Int? = null): Boolean {
+        return wasReadyBeforeClose && (closeCode == null || closeCode != 1000)
+    }
+
     fun sendRealtimeAudioChunk(pcmBytes: ByteArray): Boolean {
         if (!canSendRealtimeAudioNow() || pcmBytes.isEmpty()) return false
         val ws = webSocket ?: return false
         val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
-        val payload = JSONObject().put(
-            "realtimeInput",
-            JSONObject().put(
-                "mediaChunks",
-                JSONArray().put(
-                    JSONObject()
-                        .put("mimeType", "audio/pcm;rate=16000")
-                        .put("data", b64)
-                )
-            )
-        )
-        return runCatching { ws.send(payload.toString()) }.getOrDefault(false)
+        val payloadStr = buildRealtimeAudioPayloadJson(base64Pcm = b64, useAudioField = useRealtimeAudioField)
+        return runCatching { ws.send(payloadStr) }.getOrDefault(false)
+    }
+
+    internal fun buildRealtimeAudioStreamEndJson(): String {
+        return JSONObject()
+            .put("realtimeInput", JSONObject().put("audioStreamEnd", true))
+            .toString()
+    }
+
+    fun sendRealtimeAudioStreamEnd(): Boolean {
+        if (!isConnected) return false
+        val ws = webSocket ?: return false
+        val payload = buildRealtimeAudioStreamEndJson()
+        return runCatching { ws.send(payload) }.getOrDefault(false)
     }
 
     fun enqueueMidTaskLiveMessage(text: String) {
@@ -397,6 +465,7 @@ class GeminiTaskLiveWebSocketEngine(
     internal fun attachPendingToolCallsForTest(calls: List<Pair<String, String>>) {
         pendingActionFunctionCalls = calls
         isToolResponseInFlight = calls.isNotEmpty()
+        toolResponseInFlightSinceMs = if (isToolResponseInFlight) System.currentTimeMillis() else 0L
     }
 
     internal fun isToolResponseInFlightForTest(): Boolean = isToolResponseInFlight
@@ -704,10 +773,33 @@ class GeminiTaskLiveWebSocketEngine(
                             msg.contains("Unknown name", ignoreCase = true) ||
                             msg.contains("1007"))
                     ) {
-                        useExtendedLiveSetup = false
-                        useLiveSpeechConfig = false
-                        useLiveInputTranscription = false
-                        latestResumableHandle = null
+                        val mentionsExtended = msg.contains("contextWindowCompression", ignoreCase = true) ||
+                            msg.contains("sessionResumption", ignoreCase = true)
+                        val mentionsSpeech = msg.contains("speechConfig", ignoreCase = true)
+                        val mentionsTranscription = msg.contains("AudioTranscription", ignoreCase = true) ||
+                            msg.contains("inputAudioTranscription", ignoreCase = true) ||
+                            msg.contains("outputAudioTranscription", ignoreCase = true)
+                        when {
+                            mentionsExtended || mentionsSpeech || mentionsTranscription -> {
+                                if (mentionsExtended) {
+                                    useExtendedLiveSetup = false
+                                    latestResumableHandle = null
+                                }
+                                if (mentionsSpeech) useLiveSpeechConfig = false
+                                if (mentionsTranscription) useLiveInputTranscription = false
+                            }
+                            useExtendedLiveSetup -> {
+                                useExtendedLiveSetup = false
+                                latestResumableHandle = null
+                            }
+                            useLiveSpeechConfig -> {
+                                useLiveSpeechConfig = false
+                            }
+                            else -> {
+                                useLiveInputTranscription = false
+                            }
+                        }
+                        Log.w(TAG, "Setup fallback (ext=$useExtendedLiveSetup, speech=$useLiveSpeechConfig, inTx=$useLiveInputTranscription) after: $msg")
                         runCatching {
                             openAndSetupSingleSocketLocked(wsBase = wsBase, apiKey = apiKey)
                             val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
@@ -816,11 +908,17 @@ class GeminiTaskLiveWebSocketEngine(
                 if (isHandingOffSocket) return
                 isConnected = false
                 isToolResponseInFlight = false
-                if (!readyDeferred.isCompleted) {
+                toolResponseInFlightSinceMs = 0L
+                if (useRealtimeAudioField && isRealtimeAudioFieldRejected(code, reason)) {
+                    Log.w(TAG, "Server rejected realtimeInput.audio ($reason); switching fallback to mediaChunks")
+                    useRealtimeAudioField = false
+                }
+                val wasReadyBeforeClose = readyDeferred.isCompleted
+                if (!wasReadyBeforeClose) {
                     readyDeferred.completeExceptionally(IllegalStateException(msg))
                 }
                 activeTurnDeferred?.complete(TurnSignal.SocketError(msg))
-                if (readyDeferred.isCompleted) {
+                if (shouldInvokeUnexpectedClose(wasReadyBeforeClose, code)) {
                     onSocketUnexpectedlyClosed?.invoke(msg)
                 }
             }
@@ -839,11 +937,17 @@ class GeminiTaskLiveWebSocketEngine(
                 if (isHandingOffSocket) return
                 isConnected = false
                 isToolResponseInFlight = false
-                if (!readyDeferred.isCompleted) {
+                toolResponseInFlightSinceMs = 0L
+                if (useRealtimeAudioField && isRealtimeAudioFieldRejected(code, reason)) {
+                    Log.w(TAG, "Server rejected realtimeInput.audio ($reason); switching fallback to mediaChunks")
+                    useRealtimeAudioField = false
+                }
+                val wasReadyBeforeClose = readyDeferred.isCompleted
+                if (!wasReadyBeforeClose) {
                     readyDeferred.completeExceptionally(IllegalStateException(msg))
                 }
                 activeTurnDeferred?.complete(TurnSignal.SocketError(msg))
-                if (readyDeferred.isCompleted && code != 1000) {
+                if (shouldInvokeUnexpectedClose(wasReadyBeforeClose, code)) {
                     onSocketUnexpectedlyClosed?.invoke(msg)
                 }
             }
@@ -866,11 +970,13 @@ class GeminiTaskLiveWebSocketEngine(
                 if (isHandingOffSocket) return
                 isConnected = false
                 isToolResponseInFlight = false
-                if (!readyDeferred.isCompleted) {
+                toolResponseInFlightSinceMs = 0L
+                val wasReadyBeforeClose = readyDeferred.isCompleted
+                if (!wasReadyBeforeClose) {
                     readyDeferred.completeExceptionally(IllegalStateException(msg, t))
                 }
                 activeTurnDeferred?.complete(TurnSignal.SocketError(msg))
-                if (readyDeferred.isCompleted) {
+                if (shouldInvokeUnexpectedClose(wasReadyBeforeClose)) {
                     onSocketUnexpectedlyClosed?.invoke(msg)
                 }
             }
@@ -1155,6 +1261,7 @@ class GeminiTaskLiveWebSocketEngine(
                 val turnDeferred = activeTurnDeferred
                 if (turnDeferred != null) {
                     isToolResponseInFlight = true
+                    toolResponseInFlightSinceMs = System.currentTimeMillis()
                     turnDeferred.complete(TurnSignal.ToolCalls(parsedCalls))
                 } else {
                     handleIdleIncomingToolCalls(parsedCalls)
@@ -1321,6 +1428,7 @@ class GeminiTaskLiveWebSocketEngine(
                     val pendingList = actionCalls.map { it.id to it.name }
                     pendingActionFunctionCalls = pendingList
                     isToolResponseInFlight = true
+                    toolResponseInFlightSinceMs = System.currentTimeMillis()
                     totalLiveTurns++
                     currentSocketTurns++
                     val userTranscript = synchronized(turnTextLock) {
@@ -2013,6 +2121,21 @@ class GeminiTaskLiveWebSocketEngine(
                 res.take(4500) to null
             }
 
+            "generate_topic_notes_pdf" -> {
+                val topic = (call.args["topic"] as? JsonPrimitive)?.contentOrNull?.trim()
+                    ?: (call.args["query"] as? JsonPrimitive)?.contentOrNull?.trim()
+                    ?: ""
+                onSkillStatus?.invoke("SKILL • AI PDF", topic.take(42))
+                val res = if (topic.isBlank()) {
+                    "Error: topic parameter is required."
+                } else {
+                    runCatching { onGenerateTopicNotesPdf?.invoke(topic) }.getOrNull()
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "AI PDF generator unavailable."
+                }
+                res.take(4500) to null
+            }
+
             "virtual_browser_open" -> {
                 val url = (call.args["url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 onSkillStatus?.invoke("VIRTUAL BROWSER", "Opening: ${url.take(42)}")
@@ -2551,6 +2674,7 @@ class GeminiTaskLiveWebSocketEngine(
         private const val TURN_TIMEOUT_MS = 32_000L
         internal const val SOCKET_PROACTIVE_HANDOFF_AGE_MS = 8 * 60_000L
         private const val AUDIO_DRIFT_CUTOFF_MS = 1_800L
+        private const val TOOL_RESPONSE_STUCK_AUTO_UNLOCK_MS = 12_000L
         private const val MAX_SCREEN_CHARS = 14_000
         private const val MAX_APPS_CHARS = 8_000
 
@@ -2644,6 +2768,7 @@ class GeminiTaskLiveWebSocketEngine(
             "set_thinking_level",
             TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH,
             "music_control",
+            "generate_topic_notes_pdf",
             "virtual_browser_open",
             "virtual_browser_inspect",
             "virtual_browser_action",
@@ -3444,7 +3569,8 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
             TapMindLiveGoogleSearchEngine.TOOL_NAME_WEB_SEARCH,
             "check_installed_apps",
             "inspect_app",
-            "get_detailed_system_state"
+            "get_detailed_system_state",
+            "generate_topic_notes_pdf"
         )
 
         internal fun buildPlanModeFunctionDeclarations(): JSONArray {
@@ -3565,6 +3691,16 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
                             .put("properties", JSONObject())
                     )
                 )
+                .put(
+                    fnDecl(
+                        name = "generate_topic_notes_pdf",
+                        description = "Research any user-requested topic with live web search + the selected Normal Mode AI model, generate a colourful heading-to-heading PDF, and save it in Notes PDF.",
+                        parameters = JSONObject()
+                            .put("type", "OBJECT")
+                            .put("properties", JSONObject().put("topic", JSONObject().put("type", "STRING")))
+                            .put("required", JSONArray().put("topic"))
+                    )
+                )
         }
 
         val GEMINI_TASK_TOOL_NAMES: List<String> = listOf(
@@ -3588,6 +3724,7 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
             "inspect_app",
             "set_thinking_level",
             "music_control",
+            "generate_topic_notes_pdf",
             "virtual_browser_open",
             "virtual_browser_inspect",
             "virtual_browser_action",
@@ -3638,7 +3775,7 @@ GEMINI 4 LIVE TASK + OPTION A FULL-DUPLEX VOICE PROTOCOL:
 0. DUAL CAPABILITY (REAL-TIME CONVERSATION + DEVICE TOOL EXECUTION):
    - You are TapMind running in Task Mode with real-time full-duplex audio (speaking + listening simultaneously over WebSocket) AND full Android phone automation tools.
    - Speak naturally and concisely in friendly Hindi/Hinglish whenever the user talks to you, asks questions, stops you, or receives task completion.
-   - Whenever the user asks you to perform a phone action or screen task, IMMEDIATELY invoke the execution tools (`execute_actions`, `mark_on_screen`, `check_installed_apps`, `inspect_screen_vision`, `inspect_app`, `web_search_live`, `music_control`, `place_call`, `send_sms_message`, `device_clipboard`, `virtual_browser_*`, `wait_and_watch`, `pause_for_user`, `finish_task`) cleanly without stopping the live conversation.
+   - Whenever the user asks you to perform a phone action or screen task, IMMEDIATELY invoke the execution tools (`execute_actions`, `mark_on_screen`, `check_installed_apps`, `inspect_screen_vision`, `inspect_app`, `web_search_live`, `music_control`, `generate_topic_notes_pdf`, `place_call`, `send_sms_message`, `device_clipboard`, `virtual_browser_*`, `wait_and_watch`, `pause_for_user`, `finish_task`) cleanly without stopping the live conversation.
 1. STRICT LITERAL USER SCOPE LOCK & ANTI-REPEAT RULE (CRITICAL):
    - Execute ONLY what the user literally requested! NEVER take unrequested extra steps (never perform random searches, never open multiple tabs when 1 was asked, never tap Allow/Continue/Sign-in unless explicitly requested OR required to reach a deeper explicit goal).
    - If the user asks ONLY to open an app (e.g., "केवल Chrome खोलो", "Chrome खोल के रुक जाओ", "only open Chrome"): run `OPEN_APP` and IMMEDIATELY call `finish_task` — do NOT touch permissions, onboarding, or search!
@@ -4199,6 +4336,26 @@ GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY:
                     parameters = JSONObject()
                         .put("type", "OBJECT")
                         .put("properties", JSONObject())
+                )
+            )
+
+            // 25. generate_topic_notes_pdf
+            arr.put(
+                fnDecl(
+                    name = "generate_topic_notes_pdf",
+                    description = "Research any user-requested topic in detail using live web search + the user's selected Normal Mode AI model, generate a colourful heading-to-heading PDF, and save it in the Notes PDF library.",
+                    parameters = JSONObject()
+                        .put("type", "OBJECT")
+                        .put(
+                            "properties",
+                            JSONObject().put(
+                                "topic",
+                                JSONObject()
+                                    .put("type", "STRING")
+                                    .put("description", "Detailed topic or prompt for the PDF (e.g. Photosynthesis detailed notes)")
+                            )
+                        )
+                        .put("required", JSONArray().put("topic"))
                 )
             )
 

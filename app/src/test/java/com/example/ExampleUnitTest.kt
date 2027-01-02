@@ -92,9 +92,10 @@ class ExampleUnitTest {
         assertEquals("AQ.test_gemini_key_1", restored?.geminiTaskProfile?.primaryApiKey())
         assertEquals("gemini-4-live", restored?.geminiTaskProfile?.selectedModel)
 
-        // Silent Tool-Only + Plan/Execute Gemini 4 Live engine declares 25 task tools (including dynamic thinking, music & selective virtual browser!)
+        // Silent Tool-Only + Plan/Execute Gemini 4 Live engine declares 26 task tools (including dynamic thinking, music, AI PDF & selective virtual browser!)
         val geminiTools = com.example.ai.GeminiTaskLiveWebSocketEngine.GEMINI_TASK_TOOL_NAMES
-        assertEquals(25, geminiTools.size)
+        assertEquals(26, geminiTools.size)
+        assertTrue(geminiTools.contains("generate_topic_notes_pdf"))
         assertFalse(geminiTools.contains("chat_reply"))
         assertTrue(geminiTools.contains("execute_actions"))
         assertTrue(geminiTools.contains("finish_task"))

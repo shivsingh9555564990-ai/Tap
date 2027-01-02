@@ -99,4 +99,21 @@
     <string name="floating_orb_mic_toggle_desc">Toggle live task microphone mute</string>
     <string name="task_live_mic_chip_live">Mic Live</string>
     <string name="task_live_mic_chip_muted">Mic Muted</string>
+    <string name="task_live_mic_chip_tap_to_talk">Tap to Talk</string>
+    <string name="task_live_mic_chip_tap_to_send">Tap to Send</string>
+    <string name="floating_orb_mic_tap_to_talk">TAP</string>
+    <string name="floating_orb_mic_tap_to_send">SEND</string>
+    <string name="task_permanent_mic_title">Task Mode Permanent Live Mic 🎙️</string>
+    <string name="task_permanent_mic_on_desc">ON: Mic hamesha chalu rahega; sirf AI bolte waqt band hoga aur chup hote hi phir khul jayega.</string>
+    <string name="task_permanent_mic_off_desc">OFF (Button Mode): Bheed/shor ke liye — button dabakar bolein, dubara dabate hi AI ko bhej dega.</string>
+    <string name="ai_pdf_circle_label">AI PDF</string>
+    <string name="ai_pdf_circle_desc">Open AI PDF Creator chat</string>
+    <string name="ai_pdf_empty_hint">Kisi bhi topic par detailed colourful heading-to-heading PDF banwane ke liye neeche AI PDF par tap karein.</string>
+    <string name="ai_pdf_chat_title">AI PDF Creator</string>
+    <string name="ai_pdf_chat_subtitle">Detailed Research • Colourful Heading-to-Heading PDF</string>
+    <string name="ai_pdf_input_hint">Topic likhein (e.g. Photosynthesis detailed notes)…</string>
+    <string name="ai_pdf_send_desc">Generate AI PDF</string>
+    <string name="ai_pdf_close_desc">Close AI PDF Creator</string>
+    <string name="ai_pdf_welcome_title">Kisi bhi topic ka PDF banwayein</string>
+    <string name="ai_pdf_welcome_body">Yahan koi bhi topic likh dein — TapMind aapke Normal Mode ke active AI model se detailed research karke colourful heading-to-heading PDF bana kar Notes PDF me save kar dega.</string>
 </resources>

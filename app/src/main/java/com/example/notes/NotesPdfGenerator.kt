@@ -9,7 +9,10 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import androidx.core.content.FileProvider
+import com.example.ai.AiProviderConfigStore
+import com.example.ai.AiProviderMode
 import com.example.ai.TapMindDirectAiFallback
+import com.example.ai.TapMindLiveGoogleSearchEngine
 import com.example.data.LectureNoteEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -133,6 +136,98 @@ object NotesPdfGenerator {
         )
     }
 
+    /**
+     * Generates a deeply researched, colorful heading-to-heading PDF for any user topic
+     * using STRICTLY the currently selected Normal Mode AI provider and model.
+     * Saved inside the same `notes_pdfs` library as recorded lecture notes.
+     */
+    suspend fun generateTopicNoteEntityWithNormalAi(
+        context: Context,
+        topicPrompt: String,
+        onProgress: (suspend (String) -> Unit)? = null
+    ): Pair<LectureNoteEntity, GeneratedNotesPdfResult> = withContext(Dispatchers.IO) {
+        val generated = generateNotesPdfFromTopicWithNormalAi(
+            context = context,
+            topicPrompt = topicPrompt,
+            onProgress = onProgress
+        )
+        val entity = LectureNoteEntity(
+            title = generated.notes.title,
+            subject = generated.notes.subject.ifBlank { "AI Research PDF" },
+            durationSeconds = 0,
+            summaryMarkdown = generated.notes.toReadablePreview(),
+            spokenSummaryHindi = generated.notes.summary.ifBlank {
+                "${generated.notes.title} का डिटेल्ड पीडीएफ तैयार होकर Notes PDF में सेव हो गया है।"
+            },
+            pdfFilePath = generated.pdfFile.absolutePath
+        )
+        entity to generated
+    }
+
+    suspend fun generateNotesPdfFromTopicWithNormalAi(
+        context: Context,
+        topicPrompt: String,
+        onProgress: (suspend (String) -> Unit)? = null
+    ): GeneratedNotesPdfResult = withContext(Dispatchers.IO) {
+        val cleanTopic = topicPrompt.trim()
+        require(cleanTopic.isNotBlank()) { "Please enter a topic to generate a PDF." }
+
+        val activeModeLabel = when (AiProviderConfigStore.resolveEndpoint().mode) {
+            AiProviderMode.GEMINI_API -> "Gemini"
+            AiProviderMode.CUSTOM_BASE_URL -> "SuperAvon"
+            AiProviderMode.GROQ_API -> "Groq"
+            else -> "Normal AI"
+        }
+
+        onProgress?.invoke("🔎 '$cleanTopic' पर डिटेल्ड रिसर्च कर रहा हूँ...")
+        val researchDigest = runCatching {
+            TapMindLiveGoogleSearchEngine.searchLiveGoogle(cleanTopic).toToolPayloadText()
+        }.getOrDefault("").trim().take(6_500)
+
+        onProgress?.invoke("🧠 $activeModeLabel से डिटेल्ड हेडिंग-टू-हेडिंग नोट्स बना रहा हूँ...")
+        val systemPrompt = buildTopicResearchPdfSystemPrompt()
+        val userPayload = buildString {
+            appendLine("USER TOPIC / PDF REQUEST:")
+            appendLine(cleanTopic)
+            if (researchDigest.isNotBlank()) {
+                appendLine()
+                appendLine("LIVE WEB RESEARCH CONTEXT (verify & weave relevant facts accurately):")
+                appendLine(researchDigest)
+            }
+            appendLine()
+            appendLine("Return ONLY the valid JSON object with thorough, heading-to-heading, strictly relevant content.")
+        }
+
+        val (rawReply, usedModel) = TapMindDirectAiFallback.generateTextWithUserKey(
+            systemPrompt = systemPrompt,
+            userPrompt = userPayload,
+            enableGoogleSearch = true,
+            temperature = 0.25
+        )
+        val parsedNotes = parseStructuredNotesJson(rawReply).let { parsed ->
+            val cleanTitle = parsed.title.takeIf {
+                it.isNotBlank() && !it.equals("Smart Study Notes", ignoreCase = true)
+            } ?: cleanTopic.take(80)
+            parsed.copy(
+                title = cleanTitle,
+                subject = parsed.subject.ifBlank { "AI Research PDF" }
+            )
+        }
+
+        onProgress?.invoke("🎨 कलरफुल हेडिंग-टू-हेडिंग PDF तैयार हो रहा है...")
+        val pdfFile = createStyledPdfFile(
+            context = context,
+            notes = parsedNotes,
+            durationSeconds = 0,
+            sourceLabel = "AI PDF • $activeModeLabel"
+        )
+        GeneratedNotesPdfResult(
+            notes = parsedNotes,
+            pdfFile = pdfFile,
+            modelUsed = usedModel
+        )
+    }
+
     fun buildOpenPdfIntent(context: Context, pdfFilePath: String): Intent? {
         val file = File(pdfFilePath)
         if (!file.exists()) return null
@@ -197,7 +292,7 @@ object NotesPdfGenerator {
     ): Pair<StructuredLectureNotes, String> = withContext(Dispatchers.IO) {
         require(audioFile.exists() && audioFile.length() > 0L) { "Audio recording is empty." }
 
-        if (!TapMindDirectAiFallback.hasUserDirectApiKey()) {
+        if (!TapMindDirectAiFallback.hasAnyAudioTranscriptionKey()) {
             throw IllegalStateException(TapMindDirectAiFallback.missingSetupGuidanceHindi())
         }
 
@@ -221,9 +316,10 @@ object NotesPdfGenerator {
                     onProgress?.invoke("🎙️ ऑडियो ट्रांसक्रिप्शन हो रहा है...")
                 }
                 val chunkMime = mimeTypeForAudioFile(chunk.file)
-                val (transcriptText, usedWhisper) = TapMindDirectAiFallback.transcribeAudioFileWithUserKey(
+                val (transcriptText, usedWhisper) = TapMindDirectAiFallback.transcribePushToTalkAudioFile(
                     audioFile = chunk.file,
-                    mimeType = chunkMime
+                    mimeType = chunkMime,
+                    languageTag = "hi-IN"
                 )
                 whisperLabel = usedWhisper
                 if (transcriptText.isNotBlank()) {
@@ -287,10 +383,20 @@ object NotesPdfGenerator {
             return buildTranscriptFallbackNotes("", durationSeconds, partLabel) to "Transcript"
         }
         return try {
-            val (rawText, usedModel) = TapMindDirectAiFallback.synthesizeNotesChunkWithUserKey(
-                systemPrompt = systemPrompt,
-                userContent = "${segmentPrefix}${clean}\n\nReturn ONLY the valid JSON object with complete, high-value notes."
-            )
+            val activeEndpoint = AiProviderConfigStore.resolveEndpoint()
+            val (rawText, usedModel) = if (activeEndpoint.mode == AiProviderMode.GROQ_API && activeEndpoint.apiKeys.isNotEmpty()) {
+                TapMindDirectAiFallback.synthesizeNotesChunkWithUserKey(
+                    systemPrompt = systemPrompt,
+                    userContent = "${segmentPrefix}${clean}\n\nReturn ONLY the valid JSON object containing strictly what was spoken, organized heading-to-heading in detail."
+                )
+            } else {
+                TapMindDirectAiFallback.generateTextWithUserKey(
+                    systemPrompt = systemPrompt,
+                    userPrompt = "${segmentPrefix}${clean}\n\nReturn ONLY the valid JSON object containing strictly what was spoken, organized heading-to-heading in detail.",
+                    enableGoogleSearch = false,
+                    temperature = 0.2
+                )
+            }
             parseStructuredNotesJson(rawText) to usedModel
         } catch (ce: CancellationException) {
             throw ce
@@ -315,32 +421,57 @@ object NotesPdfGenerator {
         }
     }
 
-    private fun buildNotesSystemPrompt(durationSeconds: Int): String = """
-You are an expert, deeply intelligent academic and personal note-maker.
-Listen carefully to the ENTIRE audio transcript segment (total recording duration: ${durationSeconds}s) and craft complete, clear, well-organized, high-value notes.
+    internal fun buildNotesSystemPrompt(durationSeconds: Int): String = """
+You are a precision academic note-maker converting a verbatim spoken audio recording (duration: ${durationSeconds}s) into clean, detailed, heading-to-heading study notes.
 
-CRITICAL QUALITY RULES (ZERO ARTIFICIAL LIMITS!):
-1. DO NOT OVER-COMPRESS OR STRIP IMPORTANT INFORMATION:
-   - Never shrink a detailed explanation (for example, 50+ words of real teaching/facts) down into 1-2 vague lines!
-   - Keep EVERY meaningful concept, fact, step, date, name, formula, definition, comparison, example, exception, and takeaway mentioned in the recording.
-   - Remove ONLY genuine filler ("umm", "haan", silence, repeated throat clearing, off-topic background chatter).
-2. ZERO FIXED HEADINGS — CHOOSE YOUR OWN DYNAMIC SECTIONS:
-   - Do NOT force fixed headings like "Key Highlights" or "Quick Revision Q&A" unless they truly fit the content!
-   - Invent as many natural, meaningful section headings as the topic genuinely calls for.
-3. ZERO LENGTH, BULLET, SENTENCE, OR TOKEN LIMITS:
-   - Write as many sections and as many detailed points per section as needed to capture 100% of the useful substance cleanly and accurately.
-   - Use the same natural language spoken in the audio (Hindi Devanagari, Hinglish, or English).
-4. Return ONLY a valid JSON object (no markdown fences) with this flexible schema:
+STRICT FAITHFULNESS RULES (ZERO GARBAGE / ZERO FLUFF):
+1. INCLUDE ONLY WHAT WAS ACTUALLY SPOKEN:
+   - Never add unrelated facts, outside lectures, filler introductions, motivational quotes, generic disclaimers, or fabricated examples that were NOT in the recording!
+   - If the recording mentions a concept, step, name, date, number, formula, definition, comparison, or explanation, preserve 100% of it in rich, clear detail.
+   - Strip ONLY genuine noise/fillers ("umm", "aaa", throat clearing, repeated stutters, off-topic background chatter).
+2. CLEAN, DETAILED HEADING-TO-HEADING STRUCTURE:
+   - Group related spoken statements under clear, crisp, logical section headings matching the exact flow of the speech.
+   - Do NOT invent empty or forced sections like "Quick Revision Q&A" or "Fun Facts" unless the speaker actually asked/covered them.
+   - Write in the exact natural language spoken (Hindi Devanagari, Hinglish, or English).
+3. Return ONLY a valid JSON object (no markdown fences, no extra commentary outside JSON):
 {
-  "title": "Clear, descriptive title matching the actual lecture/recording",
-  "subject": "Detected subject or topic category",
-  "summary": "Clear overview of what the recording covers",
+  "title": "Concise, accurate title strictly from what was spoken",
+  "subject": "Short topic/category label",
+  "summary": "Direct 2-3 line overview covering ONLY the core message spoken",
   "sections": [
     {
-      "heading": "Dynamic AI-chosen section heading #1",
+      "heading": "Clear Heading #1 matching spoken topic",
       "points": [
-        "Detailed, crystal-clear point capturing complete useful knowledge...",
-        "Another complete point with exact facts/formulas/examples..."
+        "Detailed, faithful point preserving every fact/step/example spoken...",
+        "Next detailed spoken point..."
+      ]
+    }
+  ]
+}
+    """.trimIndent()
+
+    internal fun buildTopicResearchPdfSystemPrompt(): String = """
+You are an expert researcher and textbook author creating a comprehensive, crystal-clear, colorful heading-to-heading study PDF on the exact topic requested by the user.
+
+STRICT QUALITY RULES:
+1. DEEP & COMPLETE RESEARCH:
+   - Cover the requested topic thoroughly from fundamentals to advanced insights, key mechanisms, real-world examples, facts, data/dates, comparisons, advantages/limitations, and practical takeaways — zero fluff or off-topic filler!
+2. CLEAN HEADING-TO-HEADING ORGANIZATION:
+   - Break the guide into logical, well-named sections (typically 5–10 rich headings) where each heading has multiple detailed, scannable bullet points.
+   - Match the user's preferred language (Devanagari Hindi, Hinglish, or English; keep technical terms clear).
+3. ZERO GARBAGE / ZERO MARKDOWN CLUTTER:
+   - Do NOT include AI disclaimers, chatty openers ("Here is your PDF!"), markdown code fences, or unrelated topics.
+4. Return ONLY a valid JSON object with this exact schema:
+{
+  "title": "Clear, compelling document title",
+  "subject": "Topic category (e.g. Science, History, Tech, Exam Notes)",
+  "summary": "Clear, informative executive overview (2-4 crisp sentences)",
+  "sections": [
+    {
+      "heading": "Descriptive Section Heading",
+      "points": [
+        "Rich, well-explained point with accurate facts/examples/steps...",
+        "Additional detailed point..."
       ]
     }
   ]
@@ -539,13 +670,15 @@ CRITICAL QUALITY RULES (ZERO ARTIFICIAL LIMITS!):
     }
 
     /**
-     * Renders a crisp, clean, unlimited multi-page A4 PDF with fully dynamic AI-chosen sections
-     * and zero artificial text truncation.
+     * Renders a crisp, colorful, heading-to-heading multi-page A4 PDF with zero artificial truncation.
+     * Each section uses a distinct cohesive color banner, matching soft tinted card, left accent bar,
+     * and colorful bullets so notes read like a professionally designed study handbook.
      */
     fun createStyledPdfFile(
         context: Context,
         notes: StructuredLectureNotes,
-        durationSeconds: Int
+        durationSeconds: Int,
+        sourceLabel: String = ""
     ): File {
         val dir = File(context.filesDir, "notes_pdfs").apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -559,54 +692,77 @@ CRITICAL QUALITY RULES (ZERO ARTIFICIAL LIMITS!):
 
         val pageWidth = 595 // A4 width at 72 dpi
         val pageHeight = 842 // A4 height at 72 dpi
-        val marginX = 42f
+        val marginX = 38f
         val contentWidth = pageWidth - (marginX * 2f)
-        val bottomMargin = 52f
+        val bottomMargin = 50f
+
+        data class SectionPalette(val headerHex: String, val tintHex: String, val borderHex: String)
+        val sectionPalettes = listOf(
+            SectionPalette("#0D6E8A", "#EEF7FA", "#B8DCE7"), // Deep Teal
+            SectionPalette("#3949AB", "#EFF1FA", "#C3CAE9"), // Royal Indigo
+            SectionPalette("#1B7F5C", "#ECF7F2", "#B7DEC9"), // Emerald Green
+            SectionPalette("#C46A08", "#FDF4EA", "#EBD0B0"), // Warm Amber
+            SectionPalette("#6E3EA1", "#F4EEFA", "#D3BEEB"), // Plum Violet
+            SectionPalette("#B83B5E", "#FBEFF2", "#E6BAC6")  // Deep Coral
+        )
 
         val headerBgPaint = Paint().apply {
             color = Color.parseColor("#0B1F3A")
             style = Paint.Style.FILL
         }
-        val accentStripePaint = Paint().apply {
+        val headerAccentTopPaint = Paint().apply {
             color = Color.parseColor("#00C8FF")
+            style = Paint.Style.FILL
+        }
+        val headerAccentRightPaint = Paint().apply {
+            color = Color.parseColor("#1B7F5C")
             style = Paint.Style.FILL
         }
         val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 18f
+            textSize = 18.5f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
         val subtitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#B8E3FF")
-            textSize = 10.5f
+            textSize = 10f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
         }
-        val sectionTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#0B4F8A")
-            textSize = 12.5f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#193D66")
+            style = Paint.Style.FILL
         }
-        val sectionDividerPaint = Paint().apply {
-            color = Color.parseColor("#D5E7F7")
-            strokeWidth = 1f
+        val sectionHeadingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 11.8f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
         val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1D2430")
-            textSize = 11f
+            color = Color.parseColor("#1C2430")
+            textSize = 10.6f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
         }
-        val bulletDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#0095D9")
-            textSize = 11.5f
+        val summaryLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0B5A8C")
+            textSize = 9.5f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
-        val summaryBgPaint = Paint().apply {
-            color = Color.parseColor("#F1F8FF")
+        val summaryBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#EEF6FF")
             style = Paint.Style.FILL
+        }
+        val summaryBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#BDD8F5")
+            style = Paint.Style.STROKE
+            strokeWidth = 0.9f
         }
         val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#6E7B8B")
-            textSize = 9f
+            textSize = 8.8f
+        }
+        val footerLinePaint = Paint().apply {
+            color = Color.parseColor("#DCE6F2")
+            strokeWidth = 0.8f
         }
 
         val pdf = PdfDocument()
@@ -617,17 +773,21 @@ CRITICAL QUALITY RULES (ZERO ARTIFICIAL LIMITS!):
 
         val dateLabel = SimpleDateFormat("dd MMM yyyy • hh:mm a", Locale.getDefault()).format(Date())
         val durFormatted = String.format(Locale.US, "%02d:%02d", durationSeconds / 60, durationSeconds % 60)
+        val effectiveSource = sourceLabel.ifBlank {
+            if (durationSeconds > 0) "Audio $durFormatted" else "AI Research PDF"
+        }
 
         fun drawFooter(c: Canvas, pageNum: Int) {
+            c.drawLine(marginX, pageHeight - 38f, pageWidth - marginX, pageHeight - 38f, footerLinePaint)
             c.drawText(
-                "TapMind Smart Notes  •  $dateLabel  •  Audio $durFormatted",
+                "TapMind Notes  •  $effectiveSource  •  $dateLabel",
                 marginX,
-                pageHeight - 24f,
+                pageHeight - 22f,
                 footerPaint
             )
             val pageText = "Page $pageNum"
             val tw = footerPaint.measureText(pageText)
-            c.drawText(pageText, pageWidth - marginX - tw, pageHeight - 24f, footerPaint)
+            c.drawText(pageText, pageWidth - marginX - tw, pageHeight - 22f, footerPaint)
         }
 
         fun startNewPage() {
@@ -636,8 +796,9 @@ CRITICAL QUALITY RULES (ZERO ARTIFICIAL LIMITS!):
             pageNumber++
             currentPage = pdf.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create())
             canvas = currentPage.canvas
-            canvas.drawRect(0f, 0f, pageWidth.toFloat(), 6f, accentStripePaint)
-            y = 44f
+            canvas.drawRect(0f, 0f, pageWidth * 0.65f, 5f, headerAccentTopPaint)
+            canvas.drawRect(pageWidth * 0.65f, 0f, pageWidth.toFloat(), 5f, headerAccentRightPaint)
+            y = 38f
         }
 
         fun ensureSpace(neededHeight: Float) {
@@ -646,82 +807,130 @@ CRITICAL QUALITY RULES (ZERO ARTIFICIAL LIMITS!):
             }
         }
 
-        // Dynamic multi-line header banner (NEVER truncates title!)
-        val wrappedTitleLines = wrapText(notes.title, titlePaint, contentWidth)
-        val headerHeight = (54f + wrappedTitleLines.size * 22f).coerceAtLeast(88f)
+        // Dynamic multi-line colorful hero header banner
+        val wrappedTitleLines = wrapText(notes.title, titlePaint, contentWidth - 16f)
+        val headerHeight = (62f + wrappedTitleLines.size * 23f).coerceAtLeast(94f)
         canvas.drawRect(0f, 0f, pageWidth.toFloat(), headerHeight, headerBgPaint)
-        canvas.drawRect(0f, headerHeight - 4f, pageWidth.toFloat(), headerHeight, accentStripePaint)
+        canvas.drawRect(0f, headerHeight - 5f, pageWidth * 0.68f, headerHeight, headerAccentTopPaint)
+        canvas.drawRect(pageWidth * 0.68f, headerHeight - 5f, pageWidth.toFloat(), headerHeight, headerAccentRightPaint)
 
-        var titleY = 32f
+        // Subject pill badge
+        val badgeText = "${notes.subject.ifBlank { "Notes" }}  •  $effectiveSource"
+        val badgeW = (subtitlePaint.measureText(badgeText) + 18f).coerceAtMost(contentWidth)
+        val badgeRect = RectF(marginX, 16f, marginX + badgeW, 33f)
+        canvas.drawRoundRect(badgeRect, 8f, 8f, badgeBgPaint)
+        canvas.drawText(badgeText, marginX + 9f, 28f, subtitlePaint)
+
+        var titleY = 56f
         for (line in wrappedTitleLines) {
             canvas.drawText(line, marginX, titleY, titlePaint)
-            titleY += 22f
+            titleY += 23f
         }
-        canvas.drawText(
-            "${notes.subject}  •  Duration $durFormatted  •  $dateLabel",
-            marginX,
-            headerHeight - 14f,
-            subtitlePaint
-        )
-        y = headerHeight + 22f
+        canvas.drawText(dateLabel, marginX, headerHeight - 13f, subtitlePaint)
+        y = headerHeight + 18f
 
-        // Overview / Summary box (auto-paginated if long)
+        // Overview / Summary box (auto-paginated cleanly if long)
         if (notes.summary.isNotBlank()) {
-            val summaryLines = wrapText(notes.summary, bodyPaint, contentWidth - 22f)
-            val boxHeight = (summaryLines.size * 15.5f) + 20f
+            val summaryLines = wrapText(notes.summary, bodyPaint, contentWidth - 28f)
+            val boxHeight = (summaryLines.size * 15f) + 32f
             if (y + boxHeight <= pageHeight - bottomMargin) {
-                val rect = RectF(marginX, y - 6f, pageWidth - marginX, y - 6f + boxHeight)
-                canvas.drawRoundRect(rect, 8f, 8f, summaryBgPaint)
-                canvas.drawRect(marginX, y - 6f, marginX + 4f, y - 6f + boxHeight, accentStripePaint)
-                var sy = y + 10f
+                val rect = RectF(marginX, y, pageWidth - marginX, y + boxHeight)
+                canvas.drawRoundRect(rect, 9f, 9f, summaryBgPaint)
+                canvas.drawRoundRect(rect, 9f, 9f, summaryBorderPaint)
+                val barRect = RectF(marginX, y, marginX + 5f, y + boxHeight)
+                canvas.drawRoundRect(barRect, 3f, 3f, headerAccentTopPaint)
+                canvas.drawText("OVERVIEW", marginX + 14f, y + 15f, summaryLabelPaint)
+                var sy = y + 30f
                 for (line in summaryLines) {
-                    canvas.drawText(line, marginX + 12f, sy, bodyPaint)
-                    sy += 15.5f
+                    canvas.drawText(line, marginX + 14f, sy, bodyPaint)
+                    sy += 15f
                 }
-                y = rect.bottom + 18f
+                y = rect.bottom + 16f
             } else {
+                ensureSpace(18f)
+                canvas.drawText("OVERVIEW", marginX, y + 10f, summaryLabelPaint)
+                y += 22f
                 for (line in summaryLines) {
                     ensureSpace(16f)
                     canvas.drawText(line, marginX, y, bodyPaint)
-                    y += 15.5f
+                    y += 15f
                 }
                 y += 12f
             }
         }
 
-        fun drawDynamicSection(heading: String, items: List<String>) {
+        fun drawColorfulSection(sectionIndex: Int, heading: String, items: List<String>) {
             if (heading.isBlank() && items.isEmpty()) return
+            val pal = sectionPalettes[sectionIndex % sectionPalettes.size]
+            val secColor = Color.parseColor(pal.headerHex)
+            val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(pal.tintHex)
+                style = Paint.Style.FILL
+            }
+            val secBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(pal.borderHex)
+                style = Paint.Style.STROKE
+                strokeWidth = 0.8f
+            }
+            val secFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = secColor
+                style = Paint.Style.FILL
+            }
+            val bulletPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = secColor
+                style = Paint.Style.FILL
+            }
+
             if (heading.isNotBlank()) {
-                val headingLines = wrapText(heading, sectionTitlePaint, contentWidth)
-                ensureSpace(headingLines.size * 17f + 26f)
-                for (hLine in headingLines) {
-                    canvas.drawText(hLine, marginX, y, sectionTitlePaint)
-                    y += 16.5f
+                val headingText = "${sectionIndex + 1}.  $heading"
+                val hLines = wrapText(headingText, sectionHeadingPaint, contentWidth - 22f)
+                val bannerH = (hLines.size * 15.5f) + 12f
+                ensureSpace(bannerH + 28f)
+                val bannerRect = RectF(marginX, y, pageWidth - marginX, y + bannerH)
+                canvas.drawRoundRect(bannerRect, 7f, 7f, secFillPaint)
+                var hy = y + 17f
+                for (hLine in hLines) {
+                    canvas.drawText(hLine, marginX + 12f, hy, sectionHeadingPaint)
+                    hy += 15.5f
                 }
-                y -= 10f
-                canvas.drawLine(marginX, y, pageWidth - marginX, y, sectionDividerPaint)
-                y += 16f
+                y = bannerRect.bottom + 7f
             }
+
             for (item in items) {
-                val wrapped = wrapText(item, bodyPaint, contentWidth - 18f)
+                val wrapped = wrapText(item, bodyPaint, contentWidth - 32f)
                 if (wrapped.isEmpty()) continue
-                // Paginate line-by-line cleanly so even very long detailed points NEVER get clipped!
-                wrapped.forEachIndexed { idx, line ->
-                    ensureSpace(17f)
-                    if (idx == 0) {
-                        canvas.drawText("•", marginX + 2f, y, bulletDotPaint)
+                val cardH = (wrapped.size * 15f) + 10f
+                if (cardH <= pageHeight - bottomMargin - 60f) {
+                    ensureSpace(cardH + 4f)
+                    val cardRect = RectF(marginX, y, pageWidth - marginX, y + cardH)
+                    canvas.drawRoundRect(cardRect, 5f, 5f, tintPaint)
+                    canvas.drawRoundRect(cardRect, 5f, 5f, secBorderPaint)
+                    canvas.drawRect(marginX, y + 3f, marginX + 3.5f, y + cardH - 3f, secFillPaint)
+                    canvas.drawCircle(marginX + 13f, y + 11.5f, 2.3f, bulletPaint)
+                    var py = y + 15.5f
+                    for (line in wrapped) {
+                        canvas.drawText(line, marginX + 22f, py, bodyPaint)
+                        py += 15f
                     }
-                    canvas.drawText(line, marginX + 16f, y, bodyPaint)
-                    y += 15.5f
+                    y = cardRect.bottom + 5f
+                } else {
+                    wrapped.forEachIndexed { idx, line ->
+                        ensureSpace(16f)
+                        if (idx == 0) {
+                            canvas.drawCircle(marginX + 8f, y - 3.5f, 2.3f, bulletPaint)
+                        }
+                        canvas.drawText(line, marginX + 18f, y, bodyPaint)
+                        y += 15f
+                    }
+                    y += 4f
                 }
-                y += 5f
             }
-            y += 10f
+            y += 12f
         }
 
         val activeSections = notes.resolvedSections()
-        for (section in activeSections) {
-            drawDynamicSection(section.heading, section.points)
+        activeSections.forEachIndexed { idx, section ->
+            drawColorfulSection(idx, section.heading, section.points)
         }
 
         drawFooter(canvas, pageNumber)

@@ -195,6 +195,10 @@ fun TapMindChatScreen(
     val activeNormalSessionId by viewModel.activeNormalSessionId.collectAsStateWithLifecycle()
     val memories by viewModel.memories.collectAsStateWithLifecycle()
     val lectureNotes by viewModel.lectureNotes.collectAsStateWithLifecycle()
+    val aiPdfMessages by viewModel.aiPdfMessages.collectAsStateWithLifecycle()
+    val isGeneratingAiPdf by viewModel.isGeneratingAiPdf.collectAsStateWithLifecycle()
+    val aiPdfProgressLine by viewModel.aiPdfProgressLine.collectAsStateWithLifecycle()
+    val activeNormalModelLabel by viewModel.activeNormalModelLabel.collectAsStateWithLifecycle()
     val liveState by viewModel.agentLiveState.collectAsStateWithLifecycle()
     val bandState by viewModel.bandState.collectAsStateWithLifecycle()
     val maleVoiceState by viewModel.maleVoiceState.collectAsStateWithLifecycle()
@@ -424,7 +428,7 @@ fun TapMindChatScreen(
     LaunchedEffect(activeTab, bandState.isAppUnlockedForBand, permissionStatus.isMicrophoneEnabled) {
         if (activeTab == TapMindNavTab.TASK_AGENT && bandState.isAppUnlockedForBand) {
             val stNow = liveState
-            val needsMicReSync = permissionStatus.isMicrophoneEnabled && !stNow.isTaskLiveVoiceLoopActive
+            val needsMicReSync = permissionStatus.isMicrophoneEnabled && !stNow.isTaskLiveVoiceLoopActive && !stNow.isTaskLiveWsConnecting
             if ((!stNow.isTaskLiveDuplexAudioActive && !stNow.isTaskLiveWsConnecting) || needsMicReSync) {
                 viewModel.connectTaskLiveVoiceSession(startVoiceLoop = true)
             }
@@ -666,6 +670,8 @@ fun TapMindChatScreen(
                                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             } else if (activeTab == TapMindNavTab.NORMAL_AI) {
                                 viewModel.triggerNormalVoiceTurn()
+                            } else if (!liveState.isTaskPermanentMicEnabled) {
+                                viewModel.toggleTaskLiveMicMute()
                             } else {
                                 val voiceIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                                     putExtra(
@@ -843,6 +849,11 @@ fun TapMindChatScreen(
                         liveState = liveState,
                         lectureNotes = lectureNotes,
                         permissionStatus = permissionStatus,
+                        aiPdfMessages = aiPdfMessages,
+                        isGeneratingAiPdf = isGeneratingAiPdf,
+                        aiPdfProgressLine = aiPdfProgressLine,
+                        activeNormalModelLabel = activeNormalModelLabel,
+                        onGenerateAiTopicPdf = { viewModel.generateAiTopicPdf(it) },
                         onRequestRecordingPermissions = {
                             val missing = PermissionUtils.getMissingLectureRecordingPermissions(
                                 context = context,
@@ -884,10 +895,12 @@ fun TapMindChatScreen(
                     } else {
                         liveState.isTaskLiveWsConnecting
                     }
-                    if (activeWsConnected || activeWsConnecting || liveState.isWakeWordListening) {
-                        val showTaskLiveMicToggle = !isNormalTab &&
-                            liveState.isTaskLiveWsConnected &&
-                            liveState.isTaskLiveDuplexAudioActive
+                    val inTaskButtonMode = !isNormalTab && !liveState.isTaskPermanentMicEnabled
+                    if (activeWsConnected || activeWsConnecting || liveState.isWakeWordListening || inTaskButtonMode) {
+                        val showTaskLiveMicToggle = !isNormalTab && (
+                            (liveState.isTaskLiveWsConnected && liveState.isTaskLiveDuplexAudioActive) ||
+                                !liveState.isTaskPermanentMicEnabled
+                            )
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -934,8 +947,12 @@ fun TapMindChatScreen(
                                     label = {
                                         Text(
                                             text = stringResource(
-                                                if (isMuted) R.string.task_live_mic_chip_muted
-                                                else R.string.task_live_mic_chip_live
+                                                when {
+                                                    !liveState.isTaskPermanentMicEnabled && isMuted -> R.string.task_live_mic_chip_tap_to_talk
+                                                    !liveState.isTaskPermanentMicEnabled && !isMuted -> R.string.task_live_mic_chip_tap_to_send
+                                                    isMuted -> R.string.task_live_mic_chip_muted
+                                                    else -> R.string.task_live_mic_chip_live
+                                                }
                                             ),
                                             style = MaterialTheme.typography.labelSmall,
                                             maxLines = 1
@@ -1246,6 +1263,55 @@ fun TapMindChatScreen(
         )
     }
 
+    val pendingBridge = liveState.pendingCrossModeBridgeRequest
+    if (pendingBridge != null) {
+        val fromLabel = if (pendingBridge.fromMode == TapMindAppMode.TASK_MODE) "Task Mode" else "Normal Mode"
+        val toLabel = if (pendingBridge.toMode == TapMindAppMode.TASK_MODE) "Task Mode" else "Normal Mode"
+        AlertDialog(
+            onDismissRequest = { viewModel.rejectCrossModeBridge() },
+            title = {
+                Text(
+                    text = "परमिशन चाहिए: $fromLabel → $toLabel",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "AI बिना आपकी अनुमति के $fromLabel से $toLabel में यह मैसेज भेजना चाहता है:",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(
+                            text = pendingBridge.content,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.approveCrossModeBridge() },
+                    modifier = Modifier.testTag("cross_mode_allow_button")
+                ) {
+                    Text("Allow & Send")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { viewModel.rejectCrossModeBridge() },
+                    modifier = Modifier.testTag("cross_mode_deny_button")
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     if (showProviderSheet) {
         AiProviderSettingsSheet(
             currentConfig = providerConfig,
@@ -1260,6 +1326,8 @@ fun TapMindChatScreen(
             onToggleDemoMaxStreaming = { enabled -> viewModel.setDemoMaxStreamingEnabled(enabled) },
             isScreenHighlighterEnabled = liveState.isScreenHighlighterEnabled,
             onToggleScreenHighlighter = { enabled -> viewModel.setScreenHighlighterEnabled(enabled) },
+            isTaskPermanentMicEnabled = liveState.isTaskPermanentMicEnabled,
+            onToggleTaskPermanentMic = { enabled -> viewModel.setTaskPermanentMicEnabled(enabled) },
             isNormalTabActive = isNormalTab,
             isVoiceMuted = liveState.isVoiceMuted,
             isLiveVoiceConnected = if (isNormalTab) liveState.isNormalLiveWsConnected else liveState.isTaskLiveWsConnected,

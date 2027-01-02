@@ -74,6 +74,11 @@ fun NotesPdfScreen(
     liveState: AgentLiveState,
     lectureNotes: List<LectureNoteEntity>,
     permissionStatus: PermissionStatusReport,
+    aiPdfMessages: List<AiPdfChatMessage> = emptyList(),
+    isGeneratingAiPdf: Boolean = false,
+    aiPdfProgressLine: String = "",
+    activeNormalModelLabel: String = "",
+    onGenerateAiTopicPdf: (String) -> Unit = {},
     onRequestRecordingPermissions: () -> Unit,
     onSelectMicSource: (LectureMicSource) -> Unit,
     onStartRecording: () -> Unit,
@@ -84,6 +89,7 @@ fun NotesPdfScreen(
     val context = LocalContext.current
     var expandedNoteId by remember { mutableStateOf<Long?>(null) }
     var pendingDeleteNote by remember { mutableStateOf<LectureNoteEntity?>(null) }
+    var showAiPdfChat by remember { mutableStateOf(false) }
 
     pendingDeleteNote?.let { targetNote ->
         AlertDialog(
@@ -115,11 +121,12 @@ fun NotesPdfScreen(
         )
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .testTag("notes_pdf_screen"),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 92.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // 1. Live Class / Meeting Recorder Hero Card
@@ -349,6 +356,17 @@ fun NotesPdfScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        AiPdfCircleBadgeButton(
+                            onClick = { showAiPdfChat = true },
+                            sizeDp = 70,
+                            modifier = Modifier.testTag("ai_pdf_empty_circle_button")
+                        )
+                        Text(
+                            text = androidx.compose.ui.res.stringResource(com.example.R.string.ai_pdf_empty_hint),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TapMindCyan
+                        )
                     }
                 }
             }
@@ -476,6 +494,30 @@ fun NotesPdfScreen(
                     }
                 }
             }
+        }
+    }
+
+        if (lectureNotes.isNotEmpty() && !showAiPdfChat) {
+            AiPdfCircleBadgeButton(
+                onClick = { showAiPdfChat = true },
+                sizeDp = 62,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp)
+                    .testTag("ai_pdf_circle_fab")
+            )
+        }
+
+        if (showAiPdfChat) {
+            AiPdfCreatorOverlay(
+                messages = aiPdfMessages,
+                isGenerating = isGeneratingAiPdf,
+                progressLine = aiPdfProgressLine,
+                activeNormalModelLabel = activeNormalModelLabel,
+                onGenerateTopicPdf = onGenerateAiTopicPdf,
+                onReadNoteOnBand = onReadNoteOnBand,
+                onClose = { showAiPdfChat = false }
+            )
         }
     }
 }

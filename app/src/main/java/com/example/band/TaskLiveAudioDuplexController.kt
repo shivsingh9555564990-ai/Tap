@@ -2,10 +2,13 @@ package com.example.band
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.os.Build
 import android.util.Log
 import com.example.agent.AgentRuntimeState
 import com.example.agent.PermissionUtils
@@ -32,7 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - **Floating Orb Mic Mute Support**:
  *   * Immediately pauses mic capture when [AgentLiveState.isTaskLiveMicMuted] is true while leaving any running task untouched.
  * - **Protocol-Safe Pre-Send Buffering**:
- *   * Buffers up to ~2.5s of PCM chunks while a `toolResponse` is mid-flight so `1007/1008` protocol collisions never happen.
+ *   * Buffers up to ~6.0s of PCM chunks while a `toolResponse` is mid-flight so `1007/1008` protocol collisions never happen.
  */
 class TaskLiveAudioDuplexController(
     private val context: Context,
@@ -40,7 +43,8 @@ class TaskLiveAudioDuplexController(
     private val bandAudioEngine: TapMindBandAudioEngine,
     private val isSocketReadyToSendAudio: () -> Boolean,
     private val onSendMicPcmChunk: (ByteArray) -> Boolean,
-    private val onMicCaptureStateChanged: ((isOpen: Boolean) -> Unit)? = null
+    private val onMicCaptureStateChanged: ((isOpen: Boolean) -> Unit)? = null,
+    private val onMicStatusError: ((String) -> Unit)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -55,13 +59,17 @@ class TaskLiveAudioDuplexController(
     private var drainWatchdogJob: Job? = null
 
     @Volatile
+    private var micSupervisorJob: Job? = null
+
+    @Volatile
     private var micJob: Job? = null
 
     @Volatile
     private var activeAudioRecord: AudioRecord? = null
 
-    @Volatile
-    private var activeAec: AcousticEchoCanceler? = null
+    private val aecByRecorder = java.util.Collections.synchronizedMap(
+        java.util.IdentityHashMap<AudioRecord, AcousticEchoCanceler>()
+    )
 
     private val pendingPcmLock = Any()
     private val pendingPcmBuffer = ArrayDeque<ByteArray>()
@@ -69,16 +77,24 @@ class TaskLiveAudioDuplexController(
     @Volatile
     private var lastReopenAllowedAtMs: Long = 0L
 
+    @Volatile
+    private var lastMicBlockReason: String = ""
+
     fun startSession() {
         isActiveSession.set(true)
         isAiSpeakingOrDraining.set(false)
+        lastMicBlockReason = ""
+        runCatching { bandManager.stopBandScoMic() }
         AgentRuntimeState.setTaskLiveDuplexAudioActive(true)
+        startMicSupervisorWatchdog()
         syncMicCaptureGate()
     }
 
     fun stopSession() {
         isActiveSession.set(false)
         isAiSpeakingOrDraining.set(false)
+        micSupervisorJob?.cancel()
+        micSupervisorJob = null
         drainWatchdogJob?.cancel()
         drainWatchdogJob = null
         stopMicLoopAndReleaseRecorder()
@@ -92,6 +108,26 @@ class TaskLiveAudioDuplexController(
                 isFloatingListeningGlow = false,
                 taskLivePartialTranscript = ""
             )
+        }
+    }
+
+    private fun startMicSupervisorWatchdog() {
+        if (micSupervisorJob?.isActive == true) return
+        micSupervisorJob = scope.launch {
+            while (isActive && isActiveSession.get()) {
+                delay(MIC_SUPERVISOR_INTERVAL_MS)
+                if (!isActiveSession.get()) break
+                val needRestart = shouldSupervisorRestartMic(
+                    isSessionActive = isActiveSession.get(),
+                    isAiSpeaking = isAiSpeakingOrDraining.get(),
+                    shouldMicBeOpen = shouldMicBeOpenNow(),
+                    isMicJobActive = micJob?.isActive == true
+                )
+                if (needRestart) {
+                    Log.i(TAG, "Task phone mic supervisor auto-reopening mic (stays ON during silence)")
+                    startMicLoopIfNeeded()
+                }
+            }
         }
     }
 
@@ -154,6 +190,10 @@ class TaskLiveAudioDuplexController(
             isAiSpeakingOrDraining.set(false)
             AgentRuntimeState.setTaskLiveAiStreamingAudio(false)
             // Brief acoustic settle so Band speaker echo fades completely before auto-opening mic
+            if (!AgentRuntimeState.state.value.isTaskPermanentMicEnabled) {
+                // Button/Push-to-Talk mode: stay OFF after AI finishes speaking until user taps again.
+                AgentRuntimeState.setTaskLiveMicMuted(true)
+            }
             lastReopenAllowedAtMs = System.currentTimeMillis() + POST_SPEECH_SETTLE_MS
             delay(POST_SPEECH_SETTLE_MS)
             syncMicCaptureGate()
@@ -166,8 +206,35 @@ class TaskLiveAudioDuplexController(
         bandAudioEngine.stopLiveAudioStreamImmediately()
         isAiSpeakingOrDraining.set(false)
         AgentRuntimeState.setTaskLiveAiStreamingAudio(false)
+        if (!AgentRuntimeState.state.value.isTaskPermanentMicEnabled) {
+            AgentRuntimeState.setTaskLiveMicMuted(true)
+        }
         lastReopenAllowedAtMs = System.currentTimeMillis() + 80L
         syncMicCaptureGate()
+    }
+
+    /**
+     * Stops microphone capture immediately in Task Mode Push-to-Talk (Button Mode),
+     * flushes any remaining buffered PCM audio chunks so the tail of speech is never clipped,
+     * and invokes [onStreamEnd] to signal `realtimeInput.audioStreamEnd: true` to Gemini Live.
+     */
+    fun finishPushToTalkAndFlush(onStreamEnd: () -> Unit) {
+        stopMicLoopAndReleaseRecorder()
+        AgentRuntimeState.update { it.copy(isFloatingListeningGlow = false) }
+        notifyMicCaptureState(isOpen = false)
+        val chunks = synchronized(pendingPcmLock) {
+            val list = ArrayList<ByteArray>(pendingPcmBuffer.size)
+            while (pendingPcmBuffer.isNotEmpty()) {
+                list.add(pendingPcmBuffer.removeFirst())
+            }
+            list
+        }
+        if (chunks.isNotEmpty() && isSocketReadyToSendAudio()) {
+            for (chunk in chunks) {
+                onSendMicPcmChunk(chunk)
+            }
+        }
+        runCatching { onStreamEnd() }
     }
 
     fun flushBufferedMicChunksIfReady() {
@@ -212,15 +279,44 @@ class TaskLiveAudioDuplexController(
         val st = AgentRuntimeState.state.value
         val bandUnlocked = bandManager.refreshState().isAppUnlockedForBand
         val micPermGranted = PermissionUtils.isMicrophonePermissionGranted(context.applicationContext)
-        return shouldOpenTaskLiveMic(
-            isTaskModeActive = st.activeAppMode == TapMindAppMode.TASK_MODE,
-            isDuplexSessionActive = isActiveSession.get(),
+        val isTaskMode = st.activeAppMode == TapMindAppMode.TASK_MODE
+        val isDuplex = isActiveSession.get()
+        val isMuted = st.isTaskLiveMicMuted
+        val isAiBusy = isAiSpeakingOrDraining.get() || st.isTaskLiveAiStreamingAudio
+        val isOtherBusy = st.isRecordingLecture || st.isListeningVoice || st.isWakeWordListening
+        val allowed = shouldOpenTaskLiveMic(
+            isTaskModeActive = isTaskMode,
+            isDuplexSessionActive = isDuplex,
             isBandUnlocked = bandUnlocked,
             hasMicPermission = micPermGranted,
-            isMicMutedByUser = st.isTaskLiveMicMuted,
-            isAiStreamingOrPlaying = isAiSpeakingOrDraining.get() || st.isTaskLiveAiStreamingAudio,
-            isOtherCaptureBusy = st.isRecordingLecture || st.isListeningVoice || st.isWakeWordListening
+            isMicMutedByUser = isMuted,
+            isAiStreamingOrPlaying = isAiBusy,
+            isOtherCaptureBusy = isOtherBusy
         )
+        val reason = if (allowed) {
+            ""
+        } else {
+            buildString {
+                if (!isTaskMode) append("not_task_mode ")
+                if (!isDuplex) append("duplex_inactive ")
+                if (!bandUnlocked) append("band_locked ")
+                if (!micPermGranted) append("no_mic_permission ")
+                if (isMuted) append("muted_by_user ")
+                if (isAiBusy) append("ai_speaking ")
+                if (st.isRecordingLecture) append("recording_lecture ")
+                if (st.isListeningVoice) append("listening_voice ")
+                if (st.isWakeWordListening) append("wake_word_busy ")
+            }.trim()
+        }
+        if (reason != lastMicBlockReason) {
+            lastMicBlockReason = reason
+            if (reason.isNotEmpty()) {
+                Log.i(TAG, "Task phone mic gated ($reason)")
+            } else {
+                Log.i(TAG, "Task phone mic gate OPEN (using built-in mobile mic)")
+            }
+        }
+        return allowed
     }
 
     @SuppressLint("MissingPermission")
@@ -246,6 +342,9 @@ class TaskLiveAudioDuplexController(
                     initFailureCount++
                     val backoffMs = (240L * initFailureCount).coerceAtMost(900L)
                     Log.w(TAG, "AudioRecord unavailable for Task Live Mic (attempt $initFailureCount); auto-retrying in ${backoffMs}ms")
+                    if (initFailureCount == 3 || initFailureCount % 8 == 0) {
+                        onMicStatusError?.invoke("Phone mic busy hai — auto-retry chal raha hai...")
+                    }
                     notifyMicCaptureState(isOpen = false)
                     delay(backoffMs)
                     continue
@@ -257,6 +356,9 @@ class TaskLiveAudioDuplexController(
                     initFailureCount++
                     val backoffMs = (240L * initFailureCount).coerceAtMost(900L)
                     Log.w(TAG, "AudioRecord startRecording failed (attempt $initFailureCount); auto-retrying in ${backoffMs}ms")
+                    if (initFailureCount == 3 || initFailureCount % 8 == 0) {
+                        onMicStatusError?.invoke("Phone mic start nahi ho paya — auto-retry chal raha hai...")
+                    }
                     releaseRecorder(recorder)
                     if (activeAudioRecord === recorder) activeAudioRecord = null
                     notifyMicCaptureState(isOpen = false)
@@ -322,10 +424,12 @@ class TaskLiveAudioDuplexController(
 
     @SuppressLint("MissingPermission")
     private fun createRecorderWithEchoGuard(bufferSizeBytes: Int): AudioRecord? {
-        // Prefer standard MIC first because VOICE_COMMUNICATION puts many devices & emulators
-        // into in-call communication HAL routing which mutes/attenuates USAGE_MEDIA AudioTrack output.
+        // Always route input to the phone's built-in mic (never Bluetooth speaker/SCO, which may have no mic).
+        runCatching { bandManager.stopBandScoMic() }
+        val builtInMic = findPreferredBuiltInMicDevice(context)
         val sources = listOf(
             MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.VOICE_COMMUNICATION
         )
         for (src in sources) {
@@ -339,7 +443,13 @@ class TaskLiveAudioDuplexController(
                 )
             }.getOrNull()
             if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
-                attachAecIfSupported(candidate.audioSessionId)
+                if (builtInMic != null) {
+                    runCatching {
+                        val pinned = candidate.setPreferredDevice(builtInMic)
+                        Log.i(TAG, "Pinned Task Live Mic to built-in phone mic (${builtInMic.productName}): $pinned")
+                    }
+                }
+                attachAecIfSupported(candidate)
                 return candidate
             }
             runCatching { candidate?.release() }
@@ -347,13 +457,18 @@ class TaskLiveAudioDuplexController(
         return null
     }
 
-    private fun attachAecIfSupported(audioSessionId: Int) {
+    private fun attachAecIfSupported(recorder: AudioRecord) {
         runCatching {
-            activeAec?.release()
-            activeAec = null
             if (AcousticEchoCanceler.isAvailable()) {
-                activeAec = AcousticEchoCanceler.create(audioSessionId)?.apply {
+                val created = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply {
                     enabled = true
+                }
+                if (created != null) {
+                    val previous = aecByRecorder.put(recorder, created)
+                    runCatching {
+                        previous?.enabled = false
+                        previous?.release()
+                    }
                 }
             }
         }
@@ -369,12 +484,12 @@ class TaskLiveAudioDuplexController(
     }
 
     private fun releaseRecorder(rec: AudioRecord?) {
-        runCatching {
-            activeAec?.enabled = false
-            activeAec?.release()
-            activeAec = null
-        }
         if (rec == null) return
+        val ownedAec = aecByRecorder.remove(rec)
+        runCatching {
+            ownedAec?.enabled = false
+            ownedAec?.release()
+        }
         runCatching {
             if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 rec.stop()
@@ -400,7 +515,49 @@ class TaskLiveAudioDuplexController(
         const val INPUT_SAMPLE_RATE_HZ = 16_000
         const val INPUT_CHUNK_BYTES = 3_200 // 100ms mono PCM-16 at 16kHz
         const val POST_SPEECH_SETTLE_MS = 140L
-        const val MAX_BUFFERED_CHUNKS = 25 // ~2.5 seconds max buffered while a toolResponse is in flight
+        const val MIC_SUPERVISOR_INTERVAL_MS = 450L
+        const val MAX_BUFFERED_CHUNKS = 60 // ~6.0 seconds max buffered while a toolResponse is in flight
+        const val PHONE_MIC_PREFERRED_ORDER_HINT = "builtin_mic_only"
+
+        /**
+         * Pure invariant check for the permanent keep-alive supervisor:
+         * restarts Task Mode's phone mic anytime the user is silent and AI is NOT speaking.
+         */
+        fun shouldSupervisorRestartMic(
+            isSessionActive: Boolean,
+            isAiSpeaking: Boolean,
+            shouldMicBeOpen: Boolean,
+            isMicJobActive: Boolean
+        ): Boolean = isSessionActive && !isAiSpeaking && shouldMicBeOpen && !isMicJobActive
+
+        /**
+         * Determines whether entering/resuming Task Mode should automatically open the mic.
+         * ON = permanent mic (current behavior); OFF = wait for button press (Push-to-Talk).
+         */
+        fun shouldAutoOpenTaskMic(isPermanentMicEnabled: Boolean): Boolean = isPermanentMicEnabled
+
+        /**
+         * Selects the mobile phone's built-in microphone input device so connected Bluetooth
+         * speakers (which often lack a mic or advertise broken SCO) never steal voice input.
+         */
+        fun findPreferredBuiltInMicDevice(context: Context): AudioDeviceInfo? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+            val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                ?: return null
+            val inputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS) }.getOrNull()
+                ?: return null
+            return selectBuiltInMicFromList(inputs.toList())
+        }
+
+        internal fun selectBuiltInMicFromList(devices: List<AudioDeviceInfo>): AudioDeviceInfo? {
+            val builtIns = devices.filter { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+            if (builtIns.isEmpty()) return null
+            // Prefer the primary/bottom microphone when address metadata is exposed
+            return builtIns.firstOrNull {
+                val addr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) it.address else ""
+                addr.contains("bottom", ignoreCase = true) || addr.contains("primary", ignoreCase = true)
+            } ?: builtIns.first()
+        }
 
         /**
          * Pure decision gate determining whether the continuous Task Live microphone should be open.

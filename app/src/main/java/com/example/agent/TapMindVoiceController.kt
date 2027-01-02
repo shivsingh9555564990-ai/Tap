@@ -153,10 +153,11 @@ class TapMindVoiceController(private val context: Context) {
         return standard to false
     }
 
-    private fun isLocalTtsSuppressedNow(): Boolean {
+    private fun isLocalTtsSuppressedNow(allowInTaskButtonMode: Boolean = false): Boolean {
         val st = AgentRuntimeState.state.value
-        return st.isVoiceMuted ||
-            st.activeAppMode == TapMindAppMode.TASK_MODE ||
+        if (st.isVoiceMuted) return true
+        if (allowInTaskButtonMode && !st.isTaskPermanentMicEnabled) return false
+        return st.activeAppMode == TapMindAppMode.TASK_MODE ||
             st.isTaskLiveDuplexAudioActive
     }
 
@@ -203,14 +204,20 @@ class TapMindVoiceController(private val context: Context) {
     suspend fun speakDevanagariAndWait(
         devanagariText: String,
         flushQueue: Boolean = false,
-        languageTag: String = "hi-IN"
+        languageTag: String = "hi-IN",
+        bypassTaskModeSuppression: Boolean = false
     ): Boolean {
         val cleanText = if (languageTag.startsWith("en", ignoreCase = true)) {
             devanagariText.trim().replace(Regex("[*_`~#\\[\\]<>]"), " ").replace(Regex("\\s+"), " ").trim()
         } else {
             normalizeToClearDevanagariSpeech(devanagariText)
         }
-        if (cleanText.isBlank() || isLocalTtsSuppressedNow()) {
+        val suppressed = if (bypassTaskModeSuppression) {
+            AgentRuntimeState.state.value.isVoiceMuted
+        } else {
+            isLocalTtsSuppressedNow()
+        }
+        if (cleanText.isBlank() || suppressed) {
             return false
         }
         return bandAudioEngine.speakAndWait(
@@ -244,9 +251,10 @@ class TapMindVoiceController(private val context: Context) {
     fun playToneAndSpeakNonBlocking(
         tone: BandCueTone,
         devanagariText: String,
-        flushQueue: Boolean = false
+        flushQueue: Boolean = false,
+        allowInTaskButtonMode: Boolean = false
     ) {
-        if (isLocalTtsSuppressedNow()) return
+        if (isLocalTtsSuppressedNow(allowInTaskButtonMode = allowInTaskButtonMode)) return
         val cleanText = normalizeToClearDevanagariSpeech(devanagariText)
         bandAudioEngine.enqueueNonBlocking(
             cleanText = cleanText,
@@ -259,9 +267,10 @@ class TapMindVoiceController(private val context: Context) {
     suspend fun playToneAndSpeakAndWait(
         tone: BandCueTone,
         devanagariText: String,
-        flushQueue: Boolean = false
+        flushQueue: Boolean = false,
+        allowInTaskButtonMode: Boolean = false
     ): Boolean {
-        if (isLocalTtsSuppressedNow()) return false
+        if (isLocalTtsSuppressedNow(allowInTaskButtonMode = allowInTaskButtonMode)) return false
         val cleanText = normalizeToClearDevanagariSpeech(devanagariText)
         return bandAudioEngine.speakAndWait(
             cleanText = cleanText,

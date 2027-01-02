@@ -41,6 +41,7 @@ import com.example.data.NormalMemoryEntity
 import com.example.music.MusicPlayerUiState
 import com.example.music.TapMindMusicPlayerManager
 import com.example.music.TapMindMusicTrack
+import com.example.notes.NotesPdfGenerator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -48,6 +49,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -126,6 +128,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val virtualBrowserState: StateFlow<VirtualBrowserUiState> = virtualBrowser.uiState
 
     val providerConfig: StateFlow<AiProviderConfig> = AiProviderConfigStore.config
+
+    val activeNormalModelLabel: StateFlow<String> = AiProviderConfigStore.config
+        .map { cfg -> AiProviderConfigStore.resolveEndpoint(cfg).providerLabel }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = AiProviderConfigStore.resolveEndpoint().providerLabel
+        )
+
+    private val aiPdfMsgIdGen = AtomicLong(1L)
+    private val _aiPdfMessages = MutableStateFlow<List<AiPdfChatMessage>>(emptyList())
+    val aiPdfMessages: StateFlow<List<AiPdfChatMessage>> = _aiPdfMessages.asStateFlow()
+
+    private val _isGeneratingAiPdf = MutableStateFlow(false)
+    val isGeneratingAiPdf: StateFlow<Boolean> = _isGeneratingAiPdf.asStateFlow()
+
+    private val _aiPdfProgressLine = MutableStateFlow("")
+    val aiPdfProgressLine: StateFlow<String> = _aiPdfProgressLine.asStateFlow()
 
     private val _fetchedModelsByProvider = MutableStateFlow<Map<AiProviderMode, List<String>>>(emptyMap())
     val fetchedModelsByProvider: StateFlow<Map<AiProviderMode, List<String>>> = _fetchedModelsByProvider.asStateFlow()
@@ -341,6 +361,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setTaskPermanentMicEnabled(enabled: Boolean) {
+        AgentRuntimeState.setTaskPermanentMicEnabled(getApplication(), enabled)
+        TapMindAgentService.syncTaskPermanentMicSetting(getApplication(), enabled)
+    }
+
     fun isTaskModeUnlocked(): Boolean {
         return bandManager.refreshState().isAppUnlockedForBand
     }
@@ -354,14 +379,36 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         AgentRuntimeState.setActiveAppMode(getApplication(), mode)
         if (mode == TapMindAppMode.TASK_MODE) {
             AgentRuntimeState.setTaskSubMode(getApplication(), TaskSubMode.EXECUTE_MODE)
-            AgentRuntimeState.setTaskLiveMicMuted(false)
+            val permanentMicOn = AgentRuntimeState.state.value.isTaskPermanentMicEnabled
+            AgentRuntimeState.setTaskLiveMicMuted(!permanentMicOn)
             if (isTaskModeUnlocked()) {
+                AgentRuntimeState.update {
+                    it.copy(
+                        isFloatingSkydiveActive = true,
+                        isFloatingListeningGlow = permanentMicOn &&
+                            PermissionUtils.isMicrophonePermissionGranted(getApplication()) &&
+                            !it.isTaskLiveAiStreamingAudio
+                    )
+                }
                 TapMindAgentService.connectTaskLiveVoiceSession(getApplication(), startVoiceLoop = true)
             }
         } else if (mode == TapMindAppMode.NORMAL_MODE) {
             val st = AgentRuntimeState.state.value
-            if ((st.isTaskLiveDuplexAudioActive || st.isTaskLiveWsConnected) && !st.isActiveOrPaused) {
-                TapMindAgentService.disconnectTaskLiveVoiceSession(getApplication())
+            if (!st.isActiveOrPaused) {
+                AgentRuntimeState.update {
+                    it.copy(
+                        isFloatingSkydiveActive = false,
+                        isFloatingListeningGlow = false,
+                        isFloatingReplyStreaming = false
+                    )
+                }
+                if (st.isTaskLiveDuplexAudioActive ||
+                    st.isTaskLiveWsConnected ||
+                    st.isTaskLiveWsConnecting ||
+                    st.isFloatingSkydiveActive
+                ) {
+                    TapMindAgentService.disconnectTaskLiveVoiceSession(getApplication())
+                }
             }
         }
     }
@@ -575,6 +622,70 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun readNoteAloudOnBand(note: LectureNoteEntity) {
         val toSpeak = note.spokenSummaryHindi.ifBlank { note.summaryMarkdown.take(500) }
         TapMindAgentService.speakStrictlyOnBand(getApplication(), toSpeak, languageTag = "hi-IN")
+    }
+
+    fun generateAiTopicPdf(topicPrompt: String) {
+        val cleanTopic = topicPrompt.trim()
+        if (cleanTopic.isBlank() || _isGeneratingAiPdf.value) return
+        val userMsg = AiPdfChatMessage(
+            id = aiPdfMsgIdGen.getAndIncrement(),
+            isUser = true,
+            text = cleanTopic
+        )
+        _aiPdfMessages.value = _aiPdfMessages.value + userMsg
+        _isGeneratingAiPdf.value = true
+        _aiPdfProgressLine.value = "🔎 '$cleanTopic' par research shuru ho rahi hai..."
+
+        viewModelScope.launch {
+            try {
+                val (entity, generated) = NotesPdfGenerator.generateTopicNoteEntityWithNormalAi(
+                    context = getApplication(),
+                    topicPrompt = cleanTopic,
+                    onProgress = { line ->
+                        _aiPdfProgressLine.value = line
+                    }
+                )
+                val insertedId = withContext(Dispatchers.IO) {
+                    repository.saveLectureNote(entity)
+                }
+                val savedEntity = entity.copy(id = insertedId)
+                val sectionsCount = generated.notes.resolvedSections().size
+                val summarySnippet = generated.notes.summary.take(260)
+                val replyText = buildString {
+                    appendLine("📄 ${savedEntity.title} (${savedEntity.subject})")
+                    appendLine("$sectionsCount colourful heading-to-heading sections ready & saved in Notes PDF!")
+                    if (summarySnippet.isNotBlank()) {
+                        appendLine()
+                        append(summarySnippet)
+                    }
+                }.trim()
+                _aiPdfMessages.value = _aiPdfMessages.value + AiPdfChatMessage(
+                    id = aiPdfMsgIdGen.getAndIncrement(),
+                    isUser = false,
+                    text = replyText,
+                    savedNote = savedEntity,
+                    modelUsed = generated.modelUsed
+                )
+                if (!AgentRuntimeState.state.value.isVoiceMuted) {
+                    TapMindAgentService.speakStrictlyOnBand(
+                        getApplication(),
+                        "${savedEntity.title} का कलरफुल पीडीएफ तैयार होकर सेव हो गया है।",
+                        languageTag = "hi-IN"
+                    )
+                }
+            } catch (e: Throwable) {
+                val errText = e.message?.take(220).orEmpty().ifBlank { "PDF banane me error aaya." }
+                _aiPdfMessages.value = _aiPdfMessages.value + AiPdfChatMessage(
+                    id = aiPdfMsgIdGen.getAndIncrement(),
+                    isUser = false,
+                    text = "⚠️ माफ़ कीजिए, PDF नहीं बन सका: $errText",
+                    isError = true
+                )
+            } finally {
+                _isGeneratingAiPdf.value = false
+                _aiPdfProgressLine.value = ""
+            }
+        }
     }
 
     // Study Timer, Offline Utility & Emergency SOS
@@ -1594,6 +1705,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleTaskLiveMicMute() {
         TapMindAgentService.toggleTaskLiveMicMute(getApplication())
+    }
+
+    fun approveCrossModeBridge() {
+        TapMindAgentService.approvePendingCrossModeBridge(getApplication())
+    }
+
+    fun rejectCrossModeBridge() {
+        TapMindAgentService.rejectPendingCrossModeBridge()
     }
 
     fun toggleHeyMindWakeWord() {

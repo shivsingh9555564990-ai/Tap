@@ -651,12 +651,24 @@ class OnScreenHudOverlay(
         micMuteTouchContainer?.visibility = if (showMicBtn) View.VISIBLE else View.GONE
         if (showMicBtn) {
             val isMutedNow = latestTaskLiveMicMuted
-            val micBgColor = if (isMutedNow) Color.parseColor("#E67F1D1D") else Color.parseColor("#E6064E3B")
-            val micStrokeColor = if (isMutedNow) Color.parseColor("#FB7185") else Color.parseColor("#34D399")
-            val micLabel = if (isMutedNow) {
-                "🔇 ${context.getString(R.string.floating_orb_mic_muted)}"
-            } else {
-                "🎙️ ${context.getString(R.string.floating_orb_mic_live)}"
+            val isPermanentMic = AgentRuntimeState.state.value.isTaskPermanentMicEnabled
+            val micBgColor = when {
+                !isPermanentMic && isMutedNow -> Color.parseColor("#E60F172A")
+                !isPermanentMic && !isMutedNow -> Color.parseColor("#E6064E3B")
+                isMutedNow -> Color.parseColor("#E67F1D1D")
+                else -> Color.parseColor("#E6064E3B")
+            }
+            val micStrokeColor = when {
+                !isPermanentMic && isMutedNow -> Color.parseColor("#38BDF8")
+                !isPermanentMic && !isMutedNow -> Color.parseColor("#34D399")
+                isMutedNow -> Color.parseColor("#FB7185")
+                else -> Color.parseColor("#34D399")
+            }
+            val micLabel = when {
+                !isPermanentMic && isMutedNow -> "🎙️ ${context.getString(R.string.floating_orb_mic_tap_to_talk)}"
+                !isPermanentMic && !isMutedNow -> "📤 ${context.getString(R.string.floating_orb_mic_tap_to_send)}"
+                isMutedNow -> "🔇 ${context.getString(R.string.floating_orb_mic_muted)}"
+                else -> "🎙️ ${context.getString(R.string.floating_orb_mic_live)}"
             }
             val bg = micMuteBackgroundDrawable ?: GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -668,10 +680,11 @@ class OnScreenHudOverlay(
                 text = micLabel
                 background = bg
             }
-            micMuteTouchContainer?.contentDescription = if (isMutedNow) {
-                "Microphone muted. Tap to unmute live voice."
-            } else {
-                "Microphone live. Tap to mute live voice."
+            micMuteTouchContainer?.contentDescription = when {
+                !isPermanentMic && isMutedNow -> "Tap to speak in Task Mode."
+                !isPermanentMic && !isMutedNow -> "Listening. Tap again to send."
+                isMutedNow -> "Microphone muted. Tap to unmute live voice."
+                else -> "Microphone live. Tap to mute live voice."
             }
         }
 

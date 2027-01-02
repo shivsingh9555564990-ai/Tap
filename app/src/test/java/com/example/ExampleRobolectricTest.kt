@@ -543,9 +543,10 @@ class ExampleRobolectricTest {
         assertEquals("gemini-3.5-flash", after.geminiPlanProfile.selectedModel)
 
         val tools = com.example.ai.GeminiTaskLiveWebSocketEngine.buildPlanModeOpenAiTools()
-        assertEquals(8, tools.length())
+        assertEquals(9, tools.length())
         assertTrue(tools.toString().length < 3500)
         assertTrue(tools.toString().contains("get_detailed_system_state"))
+        assertTrue(tools.toString().contains("generate_topic_notes_pdf"))
         val firstTool = tools.getJSONObject(0)
         assertEquals("function", firstTool.getString("type"))
         val params = firstTool.getJSONObject("function").getJSONObject("parameters")
@@ -650,6 +651,29 @@ class ExampleRobolectricTest {
         assertEquals(1, normalCalls.size)
         assertEquals("app_control", normalCalls[0].second)
         assertEquals("Opening app:", com.example.ai.TapMindDirectAiFallback.cleanBaseUrlAssistantText(fencedNormal, com.example.ai.NormalLiveWebSocketEngine.NORMAL_EMBEDDED_TOOL_NAMES))
+
+        val fencedToolCallMusic = """
+            ```tool_call
+            {"name": "music_control", "arguments": {"action": "play_music", "index": 1, "track_id": "aud_p9gJY"}}
+            ```
+        """.trimIndent()
+        val musicCalls = com.example.ai.TapMindDirectAiFallback.extractEmbeddedToolCalls(
+            rawText = fencedToolCallMusic,
+            allowedToolNames = com.example.ai.NormalLiveWebSocketEngine.NORMAL_EMBEDDED_TOOL_NAMES,
+            idPrefix = "music"
+        )
+        assertEquals(1, musicCalls.size)
+        assertEquals("music_control", musicCalls[0].second)
+        assertEquals("play_music", musicCalls[0].third.optString("action"))
+        assertEquals(1, musicCalls[0].third.optInt("index"))
+        assertEquals("aud_p9gJY", musicCalls[0].third.optString("track_id"))
+        assertEquals(
+            "",
+            com.example.ai.TapMindDirectAiFallback.cleanBaseUrlAssistantText(
+                fencedToolCallMusic,
+                com.example.ai.NormalLiveWebSocketEngine.NORMAL_EMBEDDED_TOOL_NAMES
+            )
+        )
 
         val strayJson = """
             ```json
@@ -1980,7 +2004,187 @@ class ExampleRobolectricTest {
         assertFalse(isolatedCopy.isRecycled)
         isolatedCopy.recycle()
     }
+
+    @Test
+    fun `task live audio uses modern realtimeInput audio payload with mediaChunks fallback and unlocks stuck tool gate`() {
+        val engine = com.example.ai.GeminiTaskLiveWebSocketEngine(apiKeys = listOf("AIzaTestKey123"))
+
+        val modernJson = org.json.JSONObject(engine.buildRealtimeAudioPayloadJson("QUJD", useAudioField = true))
+        val modernRealtime = modernJson.getJSONObject("realtimeInput")
+        assertTrue(modernRealtime.has("audio"))
+        assertFalse(modernRealtime.has("mediaChunks"))
+        assertEquals("audio/pcm;rate=16000", modernRealtime.getJSONObject("audio").getString("mimeType"))
+        assertEquals("QUJD", modernRealtime.getJSONObject("audio").getString("data"))
+
+        val fallbackJson = org.json.JSONObject(engine.buildRealtimeAudioPayloadJson("QUJD", useAudioField = false))
+        val fallbackRealtime = fallbackJson.getJSONObject("realtimeInput")
+        assertTrue(fallbackRealtime.has("mediaChunks"))
+        assertEquals(
+            "audio/pcm;rate=16000",
+            fallbackRealtime.getJSONArray("mediaChunks").getJSONObject(0).getString("mimeType")
+        )
+
+        assertEquals(60, com.example.band.TaskLiveAudioDuplexController.MAX_BUFFERED_CHUNKS)
+        assertEquals("builtin_mic_only", com.example.band.TaskLiveAudioDuplexController.PHONE_MIC_PREFERRED_ORDER_HINT)
+
+        // Supervisor keeps Task Mode phone mic permanently alive during silence whenever AI isn't speaking
+        assertTrue(
+            com.example.band.TaskLiveAudioDuplexController.shouldSupervisorRestartMic(
+                isSessionActive = true,
+                isAiSpeaking = false,
+                shouldMicBeOpen = true,
+                isMicJobActive = false
+            )
+        )
+        assertFalse(
+            com.example.band.TaskLiveAudioDuplexController.shouldSupervisorRestartMic(
+                isSessionActive = true,
+                isAiSpeaking = true,
+                shouldMicBeOpen = true,
+                isMicJobActive = false
+            )
+        )
+        assertFalse(
+            com.example.band.TaskLiveAudioDuplexController.shouldSupervisorRestartMic(
+                isSessionActive = true,
+                isAiSpeaking = false,
+                shouldMicBeOpen = true,
+                isMicJobActive = true
+            )
+        )
+        assertFalse(
+            com.example.band.TaskLiveAudioDuplexController.shouldSupervisorRestartMic(
+                isSessionActive = false,
+                isAiSpeaking = false,
+                shouldMicBeOpen = true,
+                isMicJobActive = false
+            )
+        )
+
+        // Ensure stuck isToolResponseInFlight with no pending calls clears automatically
+        val fakeWs = object : okhttp3.WebSocket {
+            override fun request(): okhttp3.Request = okhttp3.Request.Builder().url("https://example.com").build()
+            override fun queueSize(): Long = 0L
+            override fun send(text: String): Boolean = true
+            override fun send(bytes: okio.ByteString): Boolean = true
+            override fun close(code: Int, reason: String?): Boolean = true
+            override fun cancel() {}
+        }
+        engine.attachSocketStateForTest(fakeWs)
+        engine.attachPendingToolCallsForTest(listOf("call_1" to "execute_actions"))
+        assertTrue(engine.isToolResponseInFlightForTest())
+        assertFalse(engine.canSendRealtimeAudioNow())
+
+        // Selective realtimeInput.audio fallback & duplicate-reconnect guard
+        assertTrue(
+            engine.isRealtimeAudioFieldRejected(
+                1007,
+                "Invalid JSON payload received. Unknown name \"audio\" at 'realtime_input': Cannot find field."
+            )
+        )
+        assertTrue(
+            engine.isRealtimeAudioFieldRejected(
+                1007,
+                "realtimeInput.audio is not supported"
+            )
+        )
+        assertFalse(
+            engine.isRealtimeAudioFieldRejected(
+                1007,
+                "Unknown name \"outputAudioTranscription\" at 'setup': Cannot find field."
+            )
+        )
+        assertFalse(
+            engine.isRealtimeAudioFieldRejected(
+                1007,
+                "Invalid value at 'setup.input_audio_transcription'"
+            )
+        )
+        assertFalse(engine.shouldInvokeUnexpectedClose(wasReadyBeforeClose = false, closeCode = 1007))
+        assertFalse(engine.shouldInvokeUnexpectedClose(wasReadyBeforeClose = true, closeCode = 1000))
+        assertTrue(engine.shouldInvokeUnexpectedClose(wasReadyBeforeClose = true, closeCode = 1006))
+        assertTrue(engine.shouldInvokeUnexpectedClose(wasReadyBeforeClose = true, closeCode = null))
+
+        // Task Mode Push-to-Talk (Button Mode) audioStreamEnd payload & permanent mic toggle
+        val streamEndJson = org.json.JSONObject(engine.buildRealtimeAudioStreamEndJson())
+        assertTrue(streamEndJson.getJSONObject("realtimeInput").getBoolean("audioStreamEnd"))
+        assertTrue(com.example.band.TaskLiveAudioDuplexController.shouldAutoOpenTaskMic(isPermanentMicEnabled = true))
+        assertFalse(com.example.band.TaskLiveAudioDuplexController.shouldAutoOpenTaskMic(isPermanentMicEnabled = false))
+
+        // Normal Mode leaked <FollowUp .../> tag stripping & 2-step retry narration
+        val strippedFollowUp = com.example.ai.TapMindDirectAiFallback.stripReasoningThinkTags(
+            "Hello!\n<FollowUp label=\"More info?\" query=\"Tell me more\"/>"
+        )
+        assertEquals("Hello!", strippedFollowUp)
+
+        val sseMixedCase = com.example.ai.TapMindDirectAiFallback.parseChatCompletionPayload(
+            "Data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\nData: {\"choices\":[{\"delta\":{\"content\":\"there!\"}}]}\nData: [DONE]"
+        )
+        assertEquals("Hi there!", com.example.ai.TapMindDirectAiFallback.parseGroqChatResponse(sseMixedCase).text)
+
+        assertEquals(2, com.example.ai.NormalLiveWebSocketEngine.MAX_EMPTY_REPLY_RETRIES)
+        val (disp1, spoken1) = com.example.ai.NormalLiveWebSocketEngine.retryAnnouncementForAttempt(1)
+        val (disp2, spoken2) = com.example.ai.NormalLiveWebSocketEngine.retryAnnouncementForAttempt(2)
+        assertTrue(disp1.contains("1/2") && spoken1.contains("पहली बार"))
+        assertTrue(disp2.contains("2/2") && spoken2.contains("दूसरी बार"))
+        assertFalse(spoken1 == spoken2)
+
+        // Cross-mode permission gate holds message until explicit Allow/Cancel
+        com.example.agent.AgentRuntimeState.clearPendingCrossModeBridgeRequest()
+        org.junit.Assert.assertNull(com.example.agent.AgentRuntimeState.state.value.pendingCrossModeBridgeRequest)
+        val bridgeReq = com.example.agent.PendingCrossModeBridgeRequest(
+            fromMode = com.example.agent.TapMindAppMode.NORMAL_MODE,
+            toMode = com.example.agent.TapMindAppMode.TASK_MODE,
+            actionType = "dispatch_to_task_mode",
+            label = "Open WhatsApp",
+            content = "Send hello on WhatsApp"
+        )
+        com.example.agent.AgentRuntimeState.requestCrossModeBridgePermission(bridgeReq)
+        assertEquals(
+            "Send hello on WhatsApp",
+            com.example.agent.AgentRuntimeState.state.value.pendingCrossModeBridgeRequest?.content
+        )
+        com.example.agent.AgentRuntimeState.clearPendingCrossModeBridgeRequest()
+        org.junit.Assert.assertNull(com.example.agent.AgentRuntimeState.state.value.pendingCrossModeBridgeRequest)
+
+        com.example.ai.GeminiTaskLiveWebSocketEngine.resetGlobalSocketTrackingForTest()
+    }
+
+    @Test
+    fun `ai topic pdf prompt and dual mode tool registration are properly wired`() {
+        val prompt = com.example.notes.NotesPdfGenerator.buildTopicResearchPdfSystemPrompt()
+        assertTrue(prompt.contains("sections"))
+        assertTrue(prompt.contains("heading"))
+        assertTrue(prompt.contains("points"))
+
+        val recordingPrompt = com.example.notes.NotesPdfGenerator.buildNotesSystemPrompt(120)
+        assertTrue(recordingPrompt.contains("ONLY"))
+        assertTrue(recordingPrompt.contains("sections"))
+
+        assertTrue(
+            com.example.ai.NormalLiveWebSocketEngine.APP_CONTROL_ACTIONS
+                .contains("generate_topic_notes_pdf")
+        )
+        assertTrue(
+            com.example.ai.GeminiTaskLiveWebSocketEngine.GEMINI_TASK_TOOL_NAMES
+                .contains("generate_topic_notes_pdf")
+        )
+        assertTrue(
+            com.example.ai.GeminiTaskLiveWebSocketEngine.PLAN_MODE_SKILL_NAMES
+                .contains("generate_topic_notes_pdf")
+        )
+        val lightDecls = com.example.ai.GeminiTaskLiveWebSocketEngine
+            .buildLightweightPlanModeFunctionDeclarations()
+        val hasTopicToolInLight = (0 until lightDecls.length()).any { idx ->
+            lightDecls.optJSONObject(idx)?.optString("name") == "generate_topic_notes_pdf"
+        }
+        assertTrue(hasTopicToolInLight)
+
+        val fullDecls = com.example.ai.GeminiTaskLiveWebSocketEngine
+            .buildGeminiTaskFunctionDeclarations()
+        val hasTopicToolInFull = (0 until fullDecls.length()).any { idx ->
+            fullDecls.optJSONObject(idx)?.optString("name") == "generate_topic_notes_pdf"
+        }
+        assertTrue(hasTopicToolInFull)
+    }
 }
-
-
-

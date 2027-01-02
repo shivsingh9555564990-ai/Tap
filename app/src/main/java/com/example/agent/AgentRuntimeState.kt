@@ -193,6 +193,7 @@ data class AgentLiveState(
     val isTaskLiveVoiceLoopActive: Boolean = false,
     val isTaskLiveDuplexAudioActive: Boolean = false,
     val isTaskLiveMicMuted: Boolean = false,
+    val isTaskPermanentMicEnabled: Boolean = true,
     val isTaskLiveAiStreamingAudio: Boolean = false,
     val taskLivePartialTranscript: String = "",
     val taskLiveWsModel: String = "",
@@ -224,7 +225,8 @@ data class AgentLiveState(
     val queuedPlanBatchesCount: Int = 0,
     val isTaskModeTestingBypassEnabled: Boolean = false,
     val isNormalModeTestingBypassEnabled: Boolean = false,
-    val lastTaskError: String = ""
+    val lastTaskError: String = "",
+    val pendingCrossModeBridgeRequest: PendingCrossModeBridgeRequest? = null
 ) {
     val isActiveOrPaused: Boolean
         get() = status == AgentRunStatus.PLANNING ||
@@ -233,6 +235,15 @@ data class AgentLiveState(
             status == AgentRunStatus.ASKING_USER_VOICE ||
             status == AgentRunStatus.PAUSED
 }
+
+data class PendingCrossModeBridgeRequest(
+    val id: Long = System.currentTimeMillis(),
+    val fromMode: TapMindAppMode,
+    val toMode: TapMindAppMode,
+    val actionType: String,
+    val label: String,
+    val content: String
+)
 
 object AgentRuntimeState {
     private const val PREFS_NAME = "tapmind_upfront_user_vault"
@@ -252,6 +263,7 @@ object AgentRuntimeState {
     private const val KEY_TASK_SUB_MODE = "tapmind_task_sub_mode"
     private const val KEY_TASK_MODE_TESTING_BYPASS = "tapmind_task_mode_testing_bypass"
     private const val KEY_NORMAL_MODE_TESTING_BYPASS = "tapmind_normal_mode_testing_bypass"
+    private const val KEY_TASK_PERMANENT_MIC_ENABLED = "tapmind_task_permanent_mic_enabled"
 
     private val vaultJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -451,6 +463,7 @@ object AgentRuntimeState {
             val savedDemoMaxStreaming = prefs.getBoolean(KEY_DEMO_MAX_STREAMING, false)
             val savedVisionPower = prefs.getBoolean(KEY_VISION_POWER_ENABLED, false)
             val savedScreenHighlighter = prefs.getBoolean(KEY_SCREEN_HIGHLIGHTER_ENABLED, true)
+            val savedTaskPermanentMic = prefs.getBoolean(KEY_TASK_PERMANENT_MIC_ENABLED, true)
             val savedOfflineLang = runCatching {
                 OfflineVoiceLanguage.valueOf(prefs.getString(KEY_OFFLINE_VOICE_LANG, OfflineVoiceLanguage.HINDI.name).orEmpty())
             }.getOrDefault(OfflineVoiceLanguage.HINDI)
@@ -562,6 +575,7 @@ object AgentRuntimeState {
                 isDemoMaxStreamingEnabled = savedDemoMaxStreaming && savedVisionPower,
                 isVisionPowerEnabled = savedVisionPower,
                 isScreenHighlighterEnabled = savedScreenHighlighter,
+                isTaskPermanentMicEnabled = savedTaskPermanentMic,
                 offlineSpeechActiveLang = savedOfflineLang,
                 taskSubMode = savedTaskSubMode,
                 isTaskModeTestingBypassEnabled = false,
@@ -844,6 +858,23 @@ object AgentRuntimeState {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_SCREEN_HIGHLIGHTER_ENABLED, enabled)
+                .apply()
+        }
+    }
+
+    fun setTaskPermanentMicEnabled(context: Context, enabled: Boolean) {
+        ensureVaultLoaded(context)
+        val cur = _state.value
+        _state.value = cur.copy(
+            isTaskPermanentMicEnabled = enabled,
+            isTaskLiveMicMuted = if (!enabled) true else false,
+            isFloatingListeningGlow = if (!enabled) false else cur.isFloatingListeningGlow
+        )
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_TASK_PERMANENT_MIC_ENABLED, enabled)
                 .apply()
         }
     }
@@ -1276,6 +1307,14 @@ object AgentRuntimeState {
             isTaskLiveAiStreamingAudio = streaming,
             isSpeaking = streaming || _state.value.isSpeaking
         )
+    }
+
+    fun requestCrossModeBridgePermission(request: PendingCrossModeBridgeRequest) {
+        _state.value = _state.value.copy(pendingCrossModeBridgeRequest = request)
+    }
+
+    fun clearPendingCrossModeBridgeRequest() {
+        _state.value = _state.value.copy(pendingCrossModeBridgeRequest = null)
     }
 
     fun setTaskLiveDuplexAudioActive(active: Boolean) {

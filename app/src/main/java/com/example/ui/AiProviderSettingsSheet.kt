@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.RecordVoiceOver
@@ -101,6 +102,8 @@ fun AiProviderSettingsSheet(
     onToggleDemoMaxStreaming: (Boolean) -> Unit = {},
     isScreenHighlighterEnabled: Boolean = true,
     onToggleScreenHighlighter: (Boolean) -> Unit = {},
+    isTaskPermanentMicEnabled: Boolean = true,
+    onToggleTaskPermanentMic: (Boolean) -> Unit = {},
     isNormalTabActive: Boolean = true,
     isVoiceMuted: Boolean = false,
     isLiveVoiceConnected: Boolean = false,
@@ -1261,6 +1264,61 @@ fun AiProviderSettingsSheet(
                             checkedTrackColor = TapMindSuccessGreen
                         ),
                         modifier = Modifier.testTag("screen_highlighter_switch")
+                    )
+                }
+            }
+
+            // Task Mode Permanent Live Mic Toggle Card (ON = always-on mic, OFF = tap button to talk & send)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = if (isTaskPermanentMicEnabled) TapMindSuccessGreen.copy(alpha = 0.12f)
+                else TapMindCyan.copy(alpha = 0.10f),
+                border = BorderStroke(
+                    width = 1.2.dp,
+                    color = if (isTaskPermanentMicEnabled) TapMindSuccessGreen.copy(alpha = 0.7f)
+                    else TapMindCyan.copy(alpha = 0.65f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggleTaskPermanentMic(!isTaskPermanentMicEnabled) }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isTaskPermanentMicEnabled) Icons.Default.Mic else Icons.Default.MicOff,
+                        contentDescription = null,
+                        tint = if (isTaskPermanentMicEnabled) TapMindSuccessGreen else TapMindCyan,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.task_permanent_mic_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(
+                                if (isTaskPermanentMicEnabled) R.string.task_permanent_mic_on_desc
+                                else R.string.task_permanent_mic_off_desc
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = isTaskPermanentMicEnabled,
+                        onCheckedChange = onToggleTaskPermanentMic,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                            checkedTrackColor = TapMindSuccessGreen
+                        ),
+                        modifier = Modifier.testTag("task_permanent_mic_switch")
                     )
                 }
             }
