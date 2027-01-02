@@ -36,6 +36,7 @@ import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.lang.ref.WeakReference
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -72,6 +73,18 @@ class GeminiTaskLiveWebSocketEngine(
 
     @Volatile
     private var webSocket: WebSocket? = null
+
+    @Volatile
+    private var stagedWebSocket: WebSocket? = null
+
+    @Volatile
+    private var stagedSetupDeferred: CompletableDeferred<Unit>? = null
+
+    @Volatile
+    private var isHandingOffSocket: Boolean = false
+
+    @Volatile
+    private var isBackgroundHandoffInProgress: Boolean = false
 
     @Volatile
     private var setupDeferred: CompletableDeferred<Unit>? = null
@@ -161,6 +174,9 @@ class GeminiTaskLiveWebSocketEngine(
 
     @Volatile
     var onSocketUnexpectedlyClosed: ((reason: String) -> Unit)? = null
+
+    @Volatile
+    var taskContinuityStateProvider: (suspend () -> String)? = null
 
     private val duplexBgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val idleToolDispatchMutex = Mutex()
@@ -344,6 +360,40 @@ class GeminiTaskLiveWebSocketEngine(
         return items.joinToString("\n")
     }
 
+    internal fun peekMidTaskLiveMessages(): String {
+        if (midTaskLiveGuidanceQueue.isEmpty()) return ""
+        return midTaskLiveGuidanceQueue.toList().filter { it.isNotBlank() }.joinToString("\n")
+    }
+
+    internal fun shouldProactivelyRotateSocket(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (!isConnected || webSocket == null) return false
+        if (serverGoAwayRequested) return true
+        val openedAt = socketOpenedAtMs
+        return openedAt > 0L && (nowMs - openedAt) >= SOCKET_PROACTIVE_HANDOFF_AGE_MS
+    }
+
+    internal fun attachSocketStateForTest(
+        ws: WebSocket?,
+        openedAtMs: Long = System.currentTimeMillis(),
+        goAway: Boolean = false
+    ) {
+        webSocket = ws
+        isConnected = ws != null
+        socketOpenedAtMs = openedAtMs
+        serverGoAwayRequested = goAway
+        if (ws != null) {
+            registerActiveGlobalSocket(ws, this)
+        }
+    }
+
+    internal fun attachStagedSocketForTest(ws: WebSocket?, ready: CompletableDeferred<Unit>?) {
+        stagedWebSocket = ws
+        stagedSetupDeferred = ready
+        if (ws != null) {
+            registerStagedGlobalSocket(ws)
+        }
+    }
+
     fun clearPendingToolCallAckFromIdleAdoption() {
         pendingActionFunctionCalls = emptyList()
         isToolResponseInFlight = false
@@ -356,7 +406,21 @@ class GeminiTaskLiveWebSocketEngine(
     suspend fun sendDirectLiveConversationText(text: String): Boolean = mutex.withLock {
         val clean = text.trim()
         if (clean.isBlank()) return@withLock false
-        if (isConnected && serverGoAwayRequested) {
+        activeTaskSubMode = TaskSubMode.EXECUTE_MODE
+        if (!isLiveAudioDuplexEnabled) {
+            isLiveAudioDuplexEnabled = true
+            preferTextOnlyModality = false
+            if (isConnected) {
+                closeSocketOnlyLocked()
+                pendingActionFunctionCalls = emptyList()
+                isToolResponseInFlight = false
+                latestResumableHandle = null
+                historySeededOnCurrentSocket = false
+            }
+        }
+        if (shouldProactivelyRotateSocket()) {
+            rotateSocketWithPreHandoffLocked()
+        } else if (isConnected && serverGoAwayRequested) {
             closeSocketOnlyLocked()
             pendingActionFunctionCalls = emptyList()
             isToolResponseInFlight = false
@@ -592,6 +656,7 @@ class GeminiTaskLiveWebSocketEngine(
     }
 
     private suspend fun openAndSetupSingleSocketLocked(wsBase: String, apiKey: String) {
+        closeOtherGlobalSockets(exceptEngine = this, exceptWs = null)
         val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
         val fullUrl = "$wsBase?key=$encodedKey"
         val readyDeferred = CompletableDeferred<Unit>()
@@ -602,7 +667,23 @@ class GeminiTaskLiveWebSocketEngine(
             .url(fullUrl)
             .build()
 
-        val listener = object : WebSocketListener() {
+        val listener = createManagedWebSocketListener(readyDeferred)
+        val ws = wsHttpClient.newWebSocket(request, listener)
+        webSocket = ws
+        registerActiveGlobalSocket(ws, this)
+
+        val completed = withTimeoutOrNull(SETUP_TIMEOUT_MS) {
+            readyDeferred.await()
+            true
+        }
+        if (completed != true) {
+            closeSocketOnlyLocked()
+            throw IllegalStateException("Gemini 4 Live setup timed out after ${SETUP_TIMEOUT_MS}ms")
+        }
+    }
+
+    internal fun createManagedWebSocketListener(readyDeferred: CompletableDeferred<Unit>): WebSocketListener {
+        return object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 val setupPayload = buildSetupPayloadJson()
                 val sent = ws.send(setupPayload)
@@ -612,15 +693,36 @@ class GeminiTaskLiveWebSocketEngine(
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
+                if (ws === stagedWebSocket) {
+                    handleStagedSocketFrame(text)
+                    return
+                }
+                if (ws !== webSocket) return
                 handleIncomingServerFrame(text)
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                handleIncomingServerFrame(bytes.utf8())
+                val raw = bytes.utf8()
+                if (ws === stagedWebSocket) {
+                    handleStagedSocketFrame(raw)
+                    return
+                }
+                if (ws !== webSocket) return
+                handleIncomingServerFrame(raw)
             }
 
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                unregisterGlobalSocket(ws)
                 val msg = "WebSocket closing ($code): $reason"
+                if (ws === stagedWebSocket) {
+                    if (!readyDeferred.isCompleted) {
+                        readyDeferred.completeExceptionally(IllegalStateException(msg))
+                    }
+                    stagedSetupDeferred?.completeExceptionally(IllegalStateException(msg))
+                    return
+                }
+                if (ws !== webSocket) return
+                if (isHandingOffSocket) return
                 isConnected = false
                 isToolResponseInFlight = false
                 if (!readyDeferred.isCompleted) {
@@ -633,7 +735,17 @@ class GeminiTaskLiveWebSocketEngine(
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                unregisterGlobalSocket(ws)
                 val msg = "WebSocket closed ($code): $reason"
+                if (ws === stagedWebSocket) {
+                    if (!readyDeferred.isCompleted) {
+                        readyDeferred.completeExceptionally(IllegalStateException(msg))
+                    }
+                    stagedSetupDeferred?.completeExceptionally(IllegalStateException(msg))
+                    return
+                }
+                if (ws !== webSocket) return
+                if (isHandingOffSocket) return
                 isConnected = false
                 isToolResponseInFlight = false
                 if (!readyDeferred.isCompleted) {
@@ -646,11 +758,21 @@ class GeminiTaskLiveWebSocketEngine(
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                unregisterGlobalSocket(ws)
                 val httpCode = response?.code
                 val msg = buildString {
                     if (httpCode != null) append("HTTP $httpCode: ")
                     append(t.message ?: t.javaClass.simpleName)
                 }
+                if (ws === stagedWebSocket) {
+                    if (!readyDeferred.isCompleted) {
+                        readyDeferred.completeExceptionally(IllegalStateException(msg, t))
+                    }
+                    stagedSetupDeferred?.completeExceptionally(IllegalStateException(msg, t))
+                    return
+                }
+                if (ws !== webSocket) return
+                if (isHandingOffSocket) return
                 isConnected = false
                 isToolResponseInFlight = false
                 if (!readyDeferred.isCompleted) {
@@ -662,17 +784,224 @@ class GeminiTaskLiveWebSocketEngine(
                 }
             }
         }
+    }
 
-        val ws = wsHttpClient.newWebSocket(request, listener)
-        webSocket = ws
+    private fun handleStagedSocketFrame(rawFrame: String) {
+        if (rawFrame.isBlank()) return
+        val root = runCatching { jsonParser.parseToJsonElement(rawFrame).jsonObject }.getOrNull() ?: return
+        if (root["setupComplete"] != null) {
+            stagedSetupDeferred?.complete(Unit)
+            return
+        }
+        val resumptionUpdate = root["sessionResumptionUpdate"] as? JsonObject
+        if (resumptionUpdate != null) {
+            val isResumable = (resumptionUpdate["resumable"] as? JsonPrimitive)?.contentOrNull
+                ?.equals("true", ignoreCase = true) == true
+            val newHandle = (resumptionUpdate["newHandle"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            if (isResumable && newHandle.isNotBlank()) {
+                latestResumableHandle = newHandle
+            }
+        }
+        val errorObj = root["error"] as? JsonObject
+        if (errorObj != null) {
+            val errMsg = (errorObj["message"] as? JsonPrimitive)?.contentOrNull ?: rawFrame.take(220)
+            stagedSetupDeferred?.completeExceptionally(IllegalStateException(errMsg))
+        }
+    }
+
+    private suspend fun openAndSetupStagedSocketCandidateLocked(wsBase: String, apiKey: String): WebSocket {
+        val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
+        val fullUrl = "$wsBase?key=$encodedKey"
+        val readyDeferred = CompletableDeferred<Unit>()
+        stagedSetupDeferred = readyDeferred
+
+        val request = Request.Builder()
+            .url(fullUrl)
+            .build()
+
+        val listener = createManagedWebSocketListener(readyDeferred)
+        val newWs = wsHttpClient.newWebSocket(request, listener)
+        stagedWebSocket = newWs
+        registerStagedGlobalSocket(newWs)
 
         val completed = withTimeoutOrNull(SETUP_TIMEOUT_MS) {
             readyDeferred.await()
             true
         }
         if (completed != true) {
-            closeSocketOnlyLocked()
-            throw IllegalStateException("Gemini 4 Live setup timed out after ${SETUP_TIMEOUT_MS}ms")
+            if (stagedWebSocket === newWs) stagedWebSocket = null
+            stagedSetupDeferred = null
+            unregisterGlobalSocket(newWs)
+            runCatching { newWs.close(1000, "TapMind staged handoff timeout") }
+            throw IllegalStateException("Gemini 4 Live staged handoff timed out after ${SETUP_TIMEOUT_MS}ms")
+        }
+        return newWs
+    }
+
+    /**
+     * Coordinated Pre-Handoff WebSocket Rotation:
+     * 1. Keeps the current socket live while opening & verifying the replacement socket first.
+     * 2. Transfers current chat history, active screen/task continuity, and pending user guidance.
+     * 3. Atomically swaps to the new socket (clearing stale toolCall IDs from the old session),
+     *    then closes the old socket cleanly without interrupting the running screen task.
+     */
+    private suspend fun rotateSocketWithPreHandoffLocked(): Boolean {
+        val oldWs = webSocket
+        if (oldWs == null || !isConnected || cleanKeys.isEmpty()) return false
+
+        val orderedKeyIndices = buildOrderedKeyIndices()
+            .filterNot { deadKeyIndices.contains(it) }
+            .ifEmpty { buildOrderedKeyIndices() }
+        val endpoints = listOf(
+            AiProviderConfig.GEMINI_LIVE_WS_V1BETA,
+            AiProviderConfig.GEMINI_LIVE_WS_V1ALPHA
+        )
+
+        var preparedWs: WebSocket? = null
+        var preparedKeyIdx = activeKeyIndex
+        var usedResumptionHandle = false
+
+        outer@ for (keyIdx in orderedKeyIndices) {
+            val apiKey = cleanKeys[keyIdx]
+            for (wsBase in endpoints) {
+                val t0 = System.currentTimeMillis()
+                try {
+                    val attemptedResume = !latestResumableHandle.isNullOrBlank() && useExtendedLiveSetup
+                    val candidate = openAndSetupStagedSocketCandidateLocked(wsBase = wsBase, apiKey = apiKey)
+                    connectLatencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                    preparedWs = candidate
+                    preparedKeyIdx = keyIdx
+                    usedResumptionHandle = attemptedResume
+                    break@outer
+                } catch (ce: CancellationException) {
+                    stagedWebSocket?.let { sws ->
+                        unregisterGlobalSocket(sws)
+                        runCatching { sws.close(1000, "TapMind pre-handoff cancelled") }
+                    }
+                    stagedWebSocket = null
+                    stagedSetupDeferred = null
+                    throw ce
+                } catch (err: Throwable) {
+                    val msg = err.message.orEmpty()
+                    Log.w(TAG, "Pre-handoff connect attempt failed (Key#${keyIdx + 1}): $msg")
+                    if (!latestResumableHandle.isNullOrBlank() &&
+                        (msg.contains("handle", ignoreCase = true) ||
+                            msg.contains("resump", ignoreCase = true) ||
+                            msg.contains("1007") ||
+                            msg.contains("not found", ignoreCase = true))
+                    ) {
+                        latestResumableHandle = null
+                        runCatching {
+                            val candidate = openAndSetupStagedSocketCandidateLocked(wsBase = wsBase, apiKey = apiKey)
+                            connectLatencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                            preparedWs = candidate
+                            preparedKeyIdx = keyIdx
+                            usedResumptionHandle = false
+                        }.onSuccess {
+                            break@outer
+                        }
+                    }
+                    if (msg.contains("401") || msg.contains("403") || msg.contains("API_KEY_INVALID", ignoreCase = true)) {
+                        deadKeyIndices.add(keyIdx)
+                        break
+                    }
+                }
+            }
+        }
+
+        val newWs = preparedWs
+        if (newWs == null) {
+            stagedWebSocket = null
+            stagedSetupDeferred = null
+            return false
+        }
+
+        // Transfer ALL active data BEFORE closing oldWs
+        if (!usedResumptionHandle) {
+            seedFullHistoryIfNeededLocked(newWs, forceSeed = true)
+        }
+        val continuityText = runCatching { taskContinuityStateProvider?.invoke() }.getOrNull().orEmpty().trim()
+        val queuedLiveGuidance = peekMidTaskLiveMessages().trim()
+        val combinedHandoffBrief = buildString {
+            if (continuityText.isNotBlank()) {
+                append(continuityText)
+            }
+            if (queuedLiveGuidance.isNotBlank()) {
+                if (isNotEmpty()) append("\n")
+                append("QUEUED_LIVE_USER_GUIDANCE:\n")
+                append(queuedLiveGuidance)
+            }
+        }.trim()
+        if (combinedHandoffBrief.isNotBlank()) {
+            val continuityPayload = JSONObject().put(
+                "clientContent",
+                JSONObject()
+                    .put(
+                        "turns",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("role", "user")
+                                .put(
+                                    "parts",
+                                    JSONArray().put(
+                                        JSONObject().put(
+                                            "text",
+                                            "[PRE_HANDOFF_TASK_CONTINUITY] Seamless socket handoff while task stays live on the exact current screen. Continue seamlessly from the current step and apply any queued user guidance WITHOUT restarting from Step 1 (do NOT reply yet):\n$combinedHandoffBrief"
+                                        )
+                                    )
+                                )
+                        )
+                    )
+                    .put("turnComplete", false)
+            )
+            runCatching { newWs.send(continuityPayload.toString()) }
+        }
+
+        // Atomic swap -> clear old socket's pending toolCall IDs (prevents 1007 Invalid toolCall.id on new WS)
+        isHandingOffSocket = true
+        try {
+            stagedWebSocket = null
+            stagedSetupDeferred = null
+            pendingActionFunctionCalls = emptyList()
+            isToolResponseInFlight = false
+            webSocket = newWs
+            registerActiveGlobalSocket(newWs, this)
+            isConnected = true
+            serverGoAwayRequested = false
+            socketOpenedAtMs = System.currentTimeMillis()
+            currentSocketTurns = 0
+            historySeededOnCurrentSocket = true
+            lastConnectUsedResumptionHandle = usedResumptionHandle
+            _needsContextRehydrate = false
+            if (preparedKeyIdx != activeKeyIndex) {
+                activeKeyIndex = preparedKeyIdx
+                onActiveKeyRotated(preparedKeyIdx)
+            }
+            onToolResponseDispatched?.invoke()
+            runCatching { oldWs.close(1000, "TapMind coordinated pre-handoff complete") }
+            unregisterGlobalSocket(oldWs)
+            Log.i(TAG, "Coordinated pre-handoff swapped cleanly to new socket (key#${preparedKeyIdx + 1}, resumed=$usedResumptionHandle)")
+            return true
+        } finally {
+            isHandingOffSocket = false
+        }
+    }
+
+    private fun triggerBackgroundPreHandoffIfIdle() {
+        if (isBackgroundHandoffInProgress || isHandingOffSocket) return
+        isBackgroundHandoffInProgress = true
+        duplexBgScope.launch {
+            try {
+                mutex.withLock {
+                    if (activeTurnDeferred == null && shouldProactivelyRotateSocket()) {
+                        rotateSocketWithPreHandoffLocked()
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Background pre-handoff skipped/failed: ${t.message}")
+            } finally {
+                isBackgroundHandoffInProgress = false
+            }
         }
     }
 
@@ -697,12 +1026,15 @@ class GeminiTaskLiveWebSocketEngine(
             }
         }
 
-        // 1c. Server GoAway warning (server will close this socket soon — trigger clean rotation before next turn)
+        // 1c. Server GoAway warning (server will close this socket soon — trigger coordinated pre-handoff!)
         val goAwayObj = root["goAway"] as? JsonObject
         if (goAwayObj != null) {
             val timeLeft = (goAwayObj["timeLeft"] as? JsonPrimitive)?.contentOrNull.orEmpty()
             serverGoAwayRequested = true
-            Log.i(TAG, "Gemini 4 Live server goAway received (timeLeft=$timeLeft); will rotate cleanly before next turn")
+            Log.i(TAG, "Gemini 4 Live server goAway received (timeLeft=$timeLeft); scheduling coordinated pre-handoff")
+            if (activeTurnDeferred == null && !isBackgroundHandoffInProgress && !isHandingOffSocket) {
+                triggerBackgroundPreHandoffIfIdle()
+            }
         }
 
         // 2. Server-side error payload
@@ -1061,11 +1393,12 @@ class GeminiTaskLiveWebSocketEngine(
                 append("MODE: EXECUTE_MODE (SILENT TOOL-ONLY EXECUTION)\n")
             }
             append("ORIGINAL_USER_GOAL: \"$goal\"\n")
+            if (liveGuidance.isNotBlank()) {
+                append("[LIVE_USER_INTERJECTION_WHILE_TASK_RUNNING — TOP PRIORITY OVER ORIGINAL_USER_GOAL]:\n${liveGuidance.take(2500)}\n")
+                append("IMMEDIATE_LIVE_INSTRUCTION_RULE: Apply the live user instruction above RIGHT NOW on this exact live screen! If they asked to click/open/type/back/scroll something specific, do that immediately on THIS step; if they asked to switch/change what you are doing, replace remaining milestones (`updatedMilestones`) cleanly from this screen without restarting.\n")
+            }
             append("STEP #$stepNumber | APP: $currentPackage | MECH_OK: $lastStepSucceeded\n")
             append("GROUND_TRUTH_DIFF: ${lastActionOutcome.take(3500)}\n")
-            if (liveGuidance.isNotBlank()) {
-                append("[LIVE_USER_INTERJECTION_WHILE_TASK_RUNNING]:\n${liveGuidance.take(2500)}\n")
-            }
             if (checklistProgress.isNotBlank()) append("LIVE_PLAN_CHECKLIST:\n${checklistProgress.take(4500)}\n")
             if (loopWarning.isNotBlank()) append("STUCK_ALERT: ${loopWarning.take(1200)}\n")
             if (failedElementsBlacklist.isNotEmpty()) {
@@ -1109,14 +1442,17 @@ class GeminiTaskLiveWebSocketEngine(
 
         for (attempt in 1..2) {
             try {
-                // Single persistent WebSocket stays alive continuously across Plan Mode, Execute Mode, and all tasks!
-                // Reconnect ONLY when the server sends `goAway` or the socket actually drops.
-                if (isConnected && serverGoAwayRequested) {
-                    Log.i(TAG, "Rotating Gemini 4 Live socket cleanly due to server goAway (socketTurns=$currentSocketTurns)")
-                    closeSocketOnlyLocked()
-                    pendingActionFunctionCalls = emptyList()
-                    serverGoAwayRequested = false
-                    currentSocketTurns = 0
+                // Strictly 1 live Task WebSocket at a time. When goAway / proactive age threshold triggers,
+                // run coordinated pre-handoff: open new socket FIRST, transfer data, swap atomically, then close old socket!
+                if (shouldProactivelyRotateSocket()) {
+                    Log.i(TAG, "Coordinated pre-handoff rotating socket (turns=$currentSocketTurns, goAway=$serverGoAwayRequested)")
+                    val handedOff = rotateSocketWithPreHandoffLocked()
+                    if (!handedOff && serverGoAwayRequested) {
+                        closeSocketOnlyLocked()
+                        pendingActionFunctionCalls = emptyList()
+                        serverGoAwayRequested = false
+                        currentSocketTurns = 0
+                    }
                 }
                 if (!isConnected || webSocket == null) {
                     connectLocked()
@@ -1706,8 +2042,8 @@ class GeminiTaskLiveWebSocketEngine(
      * WebSocket (never mixing messages from other chat sessions). A New Chat with empty history skips
      * sending any history payload altogether for instant, lightweight startup.
      */
-    private suspend fun seedFullHistoryIfNeededLocked(ws: WebSocket) {
-        if (historySeededOnCurrentSocket) return
+    private suspend fun seedFullHistoryIfNeededLocked(ws: WebSocket, forceSeed: Boolean = false) {
+        if (!forceSeed && historySeededOnCurrentSocket) return
         historySeededOnCurrentSocket = true
         if (!isLiveAudioDuplexEnabled) return
 
@@ -1835,6 +2171,14 @@ class GeminiTaskLiveWebSocketEngine(
     }
 
     private fun closeSocketOnlyLocked() {
+        val staged = stagedWebSocket
+        stagedWebSocket = null
+        stagedSetupDeferred?.cancel()
+        stagedSetupDeferred = null
+        if (staged != null) {
+            unregisterGlobalSocket(staged)
+            runCatching { staged.close(1000, "TapMind staged closed") }
+        }
         val ws = webSocket
         webSocket = null
         isConnected = false
@@ -1844,7 +2188,23 @@ class GeminiTaskLiveWebSocketEngine(
         activeTurnDeferred?.cancel()
         activeTurnDeferred = null
         if (ws != null) {
+            unregisterGlobalSocket(ws)
             runCatching { ws.close(1000, "TapMind closed") }
+        }
+    }
+
+    internal fun forceDetachClosedSocketFromGlobalLock(targetWs: WebSocket?) {
+        val ws = webSocket
+        if (ws != null && (targetWs == null || ws === targetWs)) {
+            webSocket = null
+            isConnected = false
+            isToolResponseInFlight = false
+            setupDeferred?.cancel()
+            setupDeferred = null
+            activeTurnDeferred?.cancel()
+            activeTurnDeferred = null
+            unregisterGlobalSocket(ws)
+            runCatching { ws.close(1000, "Superseded by single-socket lock") }
         }
     }
 
@@ -2093,9 +2453,81 @@ class GeminiTaskLiveWebSocketEngine(
         private const val TAG = "Gemini4LiveTaskWS"
         private const val SETUP_TIMEOUT_MS = 8_000L
         private const val TURN_TIMEOUT_MS = 32_000L
+        internal const val SOCKET_PROACTIVE_HANDOFF_AGE_MS = 8 * 60_000L
         private const val AUDIO_DRIFT_CUTOFF_MS = 1_800L
         private const val MAX_SCREEN_CHARS = 14_000
         private const val MAX_APPS_CHARS = 8_000
+
+        private val globalSocketLock = Any()
+        private var activeGlobalSocketRef: WeakReference<WebSocket>? = null
+        private var activeGlobalEngineRef: WeakReference<GeminiTaskLiveWebSocketEngine>? = null
+        private val trackedGlobalSockets = java.util.Collections.newSetFromMap(java.util.WeakHashMap<WebSocket, Boolean>())
+
+        @Volatile
+        var activeGlobalOpenSocketCount: Int = 0
+            private set
+
+        internal fun registerActiveGlobalSocket(ws: WebSocket, engine: GeminiTaskLiveWebSocketEngine) {
+            synchronized(globalSocketLock) {
+                val prevWs = activeGlobalSocketRef?.get()
+                val prevEngine = activeGlobalEngineRef?.get()
+                if (prevWs != null && prevWs !== ws) {
+                    if (prevEngine != null && prevEngine !== engine) {
+                        prevEngine.forceDetachClosedSocketFromGlobalLock(prevWs)
+                    } else {
+                        trackedGlobalSockets.remove(prevWs)
+                        runCatching { prevWs.close(1000, "Superseded by single-socket lock") }
+                    }
+                }
+                activeGlobalSocketRef = WeakReference(ws)
+                activeGlobalEngineRef = WeakReference(engine)
+                trackedGlobalSockets.add(ws)
+                activeGlobalOpenSocketCount = trackedGlobalSockets.size
+            }
+        }
+
+        internal fun registerStagedGlobalSocket(ws: WebSocket) {
+            synchronized(globalSocketLock) {
+                trackedGlobalSockets.add(ws)
+                activeGlobalOpenSocketCount = trackedGlobalSockets.size
+            }
+        }
+
+        internal fun unregisterGlobalSocket(ws: WebSocket) {
+            synchronized(globalSocketLock) {
+                trackedGlobalSockets.remove(ws)
+                if (activeGlobalSocketRef?.get() === ws) {
+                    activeGlobalSocketRef = null
+                    activeGlobalEngineRef = null
+                }
+                activeGlobalOpenSocketCount = trackedGlobalSockets.size
+            }
+        }
+
+        internal fun closeOtherGlobalSockets(exceptEngine: GeminiTaskLiveWebSocketEngine?, exceptWs: WebSocket?) {
+            synchronized(globalSocketLock) {
+                val prevEngine = activeGlobalEngineRef?.get()
+                val prevWs = activeGlobalSocketRef?.get()
+                if (prevEngine != null && prevEngine !== exceptEngine) {
+                    prevEngine.forceDetachClosedSocketFromGlobalLock(null)
+                } else if (prevWs != null && prevWs !== exceptWs) {
+                    trackedGlobalSockets.remove(prevWs)
+                    runCatching { prevWs.close(1000, "Single WebSocket lock closed prior socket") }
+                    activeGlobalSocketRef = null
+                    activeGlobalEngineRef = null
+                }
+                activeGlobalOpenSocketCount = trackedGlobalSockets.size
+            }
+        }
+
+        internal fun resetGlobalSocketTrackingForTest() {
+            synchronized(globalSocketLock) {
+                trackedGlobalSockets.clear()
+                activeGlobalSocketRef = null
+                activeGlobalEngineRef = null
+                activeGlobalOpenSocketCount = 0
+            }
+        }
 
         private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -3111,10 +3543,12 @@ GEMINI 4 LIVE TASK + OPTION A FULL-DUPLEX VOICE PROTOCOL:
    - You are TapMind running in Task Mode with real-time full-duplex audio (speaking + listening simultaneously over WebSocket) AND full Android phone automation tools.
    - Speak naturally and concisely in friendly Hindi/Hinglish whenever the user talks to you, asks questions, or chats casually.
    - Whenever the user asks you to perform a phone action or screen task, IMMEDIATELY invoke the execution tools (`execute_actions`, `mark_on_screen`, `check_installed_apps`, `inspect_screen_vision`, `inspect_app`, `web_search_live`, `music_control`, `place_call`, `send_sms_message`, `device_clipboard`, `virtual_browser_*`, `wait_and_watch`, `pause_for_user`, `finish_task`) cleanly without stopping the live conversation.
-1. MID-TASK INTERRUPTION & CONTINUITY RULE (CRITICAL):
+1. MID-TASK INTERRUPTION, INSTANT ACTION & LIVE REDIRECTION RULE (CRITICAL):
    - If the user speaks or types while a task is ALREADY running (`[LIVE_USER_INTERJECTION_WHILE_TASK_RUNNING]`):
-     * NEVER abandon or stop the running task unless the user explicitly asks to stop/cancel/pause it!
-     * Keep executing the current task smoothly AND answer the user concisely or dynamically adjust steps (`updatedMilestones`, `addMilestones`, `removeMilestoneIndices`) to incorporate their guidance on the exact live screen!
+     * NEVER abandon, cancel, or restart from Step 1 — stay right on the EXACT current live screen (`LIVE_SCREEN_UI`)!
+     * If the user instructs a specific immediate UI action ("ye click karo", "back dabao", "scroll neeche", "ispe tap karo", etc.), execute that requested action IMMEDIATELY on this very next step on the current screen!
+     * If the user redirects/switches what to do ("isko chhod ke wo karo", "instead do ..."), immediately pivot cleanly on THIS screen by updating remaining milestones (`updatedMilestones`, `planChangeReason`) and executing the new direction right away!
+     * Otherwise keep executing the current task smoothly while answering concisely.
 2. DIRECT PACKAGE APP LAUNCH & SEQUENTIAL VERIFICATION:
    - Open apps via `OPEN_APP` with exact package name FIRST (`check_installed_apps` if unsure).
    - Trust `CURRENT_SCREEN_UI` / `LIVE_SCREEN_UI` JSON mid-task; use `inspect_screen_vision` strictly for verification — never guess completion!

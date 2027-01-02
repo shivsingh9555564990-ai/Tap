@@ -354,7 +354,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         AgentRuntimeState.setActiveAppMode(getApplication(), mode)
         if (mode == TapMindAppMode.TASK_MODE) {
             AgentRuntimeState.setTaskSubMode(getApplication(), TaskSubMode.EXECUTE_MODE)
-            TapMindAgentService.prewarmTaskLiveSocket(getApplication())
+            if (isTaskModeUnlocked()) {
+                TapMindAgentService.connectTaskLiveVoiceSession(getApplication(), startVoiceLoop = true)
+            }
+        } else if (mode == TapMindAppMode.NORMAL_MODE) {
+            val st = AgentRuntimeState.state.value
+            if ((st.isTaskLiveDuplexAudioActive || st.isTaskLiveWsConnected) && !st.isActiveOrPaused) {
+                TapMindAgentService.disconnectTaskLiveVoiceSession(getApplication())
+            }
         }
     }
 

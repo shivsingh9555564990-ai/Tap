@@ -59,22 +59,25 @@ data class BluetoothBandState(
     val connectedAudioDeviceAddress: String = "",
     val isAnyBluetoothAudioConnected: Boolean = false,
     val isAuthorizedBandConnected: Boolean = false,
+    val isPreviewEmulatorBypassActive: Boolean = false,
     val isBandScoMicActive: Boolean = false,
     val pairedDevices: List<PairedBandDevice> = emptyList(),
     val statusSummary: String = "Unverified • Connect Mini boost 4 (41:42:1B:85:1D:85)"
 ) {
     /**
-     * Audio output is strictly allowed ONLY when Mini boost 4 (41:42:1B:85:1D:85) is verified connected.
-     * Phone built-in speaker and any unauthorized Bluetooth device are NEVER allowed.
+     * Audio output is strictly allowed ONLY when Mini boost 4 (41:42:1B:85:1D:85) is verified connected
+     * (or inside Android Studio Preview Emulator testing environment).
+     * Real physical phone built-in speaker and unauthorized Bluetooth devices are NEVER allowed.
      */
     val isAudioOutputPermitted: Boolean
-        get() = isAuthorizedBandConnected
+        get() = isAuthorizedBandConnected || isPreviewEmulatorBypassActive
 
     /**
-     * Entire app unlock requires verified hardware MAC match (41:42:1B:85:1D:85).
+     * Entire app unlock requires verified hardware MAC match (41:42:1B:85:1D:85),
+     * or Preview Emulator environment for testing.
      */
     val isAppUnlockedForBand: Boolean
-        get() = isAuthorizedBandConnected
+        get() = isAuthorizedBandConnected || isPreviewEmulatorBypassActive
 }
 
 /**
@@ -678,6 +681,13 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
     }
 
     /**
+     * True when authorized Mini boost 4 is connected OR app is running strictly inside Android Preview Emulator.
+     */
+    fun isOutputAudioPermittedNow(): Boolean {
+        return findAuthorizedBluetoothOutputDevice() != null || isPreviewEmulatorEnvironment()
+    }
+
+    /**
      * Finds connected Bluetooth SCO/BLE input microphone ONLY for authorized MAC (41:42:1B:85:1D:85).
      */
     fun findBluetoothInputDevice(): AudioDeviceInfo? {
@@ -825,8 +835,11 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
                 .thenBy { it.name.lowercase() }
         )
 
+        val previewBypass = isPreviewEmulatorEnvironment()
+
         val summary = when {
             isAuthorizedConnected -> "🎧 $authName ($authAddr) Verified • BT Audio Only"
+            previewBypass -> "🧪 Preview Emulator Unlocked • Mic & Live Ready"
             !hasPerm -> "🔒 BLUETOOTH_CONNECT Permission Required"
             allBtOutputs.isNotEmpty() -> {
                 "🔒 Unverified Device (${connectedName.ifBlank { "Unknown" }}) • Connect $authName ($authAddr)"
@@ -845,12 +858,13 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
             connectedAudioDeviceAddress = connectedAddr,
             isAnyBluetoothAudioConnected = allBtOutputs.isNotEmpty(),
             isAuthorizedBandConnected = isAuthorizedConnected,
+            isPreviewEmulatorBypassActive = previewBypass,
             isBandScoMicActive = scoMicActive,
             pairedDevices = sortedPaired,
             statusSummary = summary
         )
         _state.value = updated
-        if (isAuthorizedConnected) {
+        if (isAuthorizedConnected || previewBypass) {
             AgentRuntimeState.update {
                 if (it.lastBandAudioBlockedNotice.isNotBlank()) it.copy(lastBandAudioBlockedNotice = "") else it
             }
@@ -928,6 +942,35 @@ class TapMindBluetoothBandManager private constructor(private val appContext: Co
                 return cleanDevName.equals(cleanAuthName, ignoreCase = true)
             }
             return false
+        }
+
+        /**
+         * Returns true ONLY when executing inside an Android Emulator (Preview),
+         * never on Robolectric JVM unit tests and never on real physical smartphones.
+         */
+        fun isPreviewEmulatorEnvironment(): Boolean {
+            val fp = Build.FINGERPRINT.orEmpty().lowercase()
+            if (fp.contains("robolectric")) return false
+            val model = Build.MODEL.orEmpty().lowercase()
+            val product = Build.PRODUCT.orEmpty().lowercase()
+            val brand = Build.BRAND.orEmpty().lowercase()
+            val device = Build.DEVICE.orEmpty().lowercase()
+            val hardware = Build.HARDWARE.orEmpty().lowercase()
+            val manufacturer = Build.MANUFACTURER.orEmpty().lowercase()
+            return fp.startsWith("generic") ||
+                fp.startsWith("unknown") ||
+                model.contains("google_sdk") ||
+                model.contains("emulator") ||
+                model.contains("android sdk built for") ||
+                model.contains("sdk_gphone") ||
+                manufacturer.contains("genymotion") ||
+                (brand.startsWith("generic") && device.startsWith("generic")) ||
+                product == "google_sdk" ||
+                product.contains("sdk_gphone") ||
+                product.contains("emulator") ||
+                product.contains("simulator") ||
+                hardware.contains("goldfish") ||
+                hardware.contains("ranchu")
         }
     }
 }

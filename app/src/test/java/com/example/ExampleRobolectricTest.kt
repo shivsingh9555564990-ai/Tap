@@ -1404,6 +1404,128 @@ class ExampleRobolectricTest {
             db.close()
         }
     }
+
+    @Test
+    fun `preview emulator unlock applies only to preview environment while real devices stay strictly MAC-locked`() {
+        val lockedDefault = com.example.band.BluetoothBandState()
+        assertFalse(lockedDefault.isAppUnlockedForBand)
+        assertFalse(lockedDefault.isAudioOutputPermitted)
+
+        val previewUnlocked = com.example.band.BluetoothBandState(isPreviewEmulatorBypassActive = true)
+        assertTrue(previewUnlocked.isAppUnlockedForBand)
+        assertTrue(previewUnlocked.isAudioOutputPermitted)
+
+        // Robolectric JVM tests must NOT falsely activate emulator bypass
+        assertFalse(com.example.band.TapMindBluetoothBandManager.isPreviewEmulatorEnvironment())
+
+        // Strict MAC validation still rejects name-spoofing or wrong MACs
+        assertTrue(
+            com.example.band.TapMindBluetoothBandManager.matchesAuthorizedBand(
+                deviceName = "Mini boost 4",
+                deviceAddress = "41:42:1B:85:1D:85",
+                authorizedName = "Mini boost 4",
+                authorizedAddress = "41:42:1B:85:1D:85",
+                hardwareLockEnabled = true
+            )
+        )
+        assertFalse(
+            com.example.band.TapMindBluetoothBandManager.matchesAuthorizedBand(
+                deviceName = "Mini boost 4",
+                deviceAddress = "AA:BB:CC:DD:EE:FF",
+                authorizedName = "Mini boost 4",
+                authorizedAddress = "41:42:1B:85:1D:85",
+                hardwareLockEnabled = true
+            )
+        )
+    }
+
+    @Test
+    fun `single live task websocket global lock, stale listener isolation, and pre-handoff timing work cleanly`() {
+        com.example.ai.GeminiTaskLiveWebSocketEngine.resetGlobalSocketTrackingForTest()
+
+        class FakeWs : okhttp3.WebSocket {
+            var closedCount = 0
+            override fun request(): okhttp3.Request = okhttp3.Request.Builder().url("https://example.com").build()
+            override fun queueSize(): Long = 0L
+            override fun send(text: String): Boolean = true
+            override fun send(bytes: okio.ByteString): Boolean = true
+            override fun close(code: Int, reason: String?): Boolean {
+                closedCount++
+                return true
+            }
+            override fun cancel() {}
+        }
+
+        val engine1 = com.example.ai.GeminiTaskLiveWebSocketEngine(apiKeys = listOf("key-1"))
+        val engine2 = com.example.ai.GeminiTaskLiveWebSocketEngine(apiKeys = listOf("key-2"))
+        val ws1 = FakeWs()
+        val ws2 = FakeWs()
+        val stagedWs = FakeWs()
+
+        // 1. Registering ws1 then ws2 on another engine enforces strictly 1 live Task WebSocket globally
+        engine1.attachSocketStateForTest(ws1, openedAtMs = 1_000L)
+        assertTrue(engine1.isConnected)
+        assertEquals(1, com.example.ai.GeminiTaskLiveWebSocketEngine.activeGlobalOpenSocketCount)
+
+        engine2.attachSocketStateForTest(ws2, openedAtMs = 2_000L)
+        assertEquals(1, ws1.closedCount)
+        assertFalse(engine1.isConnected)
+        assertTrue(engine2.isConnected)
+        assertEquals(1, com.example.ai.GeminiTaskLiveWebSocketEngine.activeGlobalOpenSocketCount)
+
+        // 2. Proactive pre-handoff triggers at 8-minute age threshold or goAway
+        val baseTime = 2_000L
+        assertFalse(engine2.shouldProactivelyRotateSocket(nowMs = baseTime + 60_000L))
+        assertTrue(
+            engine2.shouldProactivelyRotateSocket(
+                nowMs = baseTime + com.example.ai.GeminiTaskLiveWebSocketEngine.SOCKET_PROACTIVE_HANDOFF_AGE_MS
+            )
+        )
+
+        // 3. Stale/old WebSocket listener events must NEVER tear down the active swapped socket
+        var unexpectedCloseFired = 0
+        engine2.onSocketUnexpectedlyClosed = { unexpectedCloseFired++ }
+        val readyDeferred = kotlinx.coroutines.CompletableDeferred<Unit>().apply { complete(Unit) }
+        val listener = engine2.createManagedWebSocketListener(readyDeferred)
+
+        val stagedDeferred = kotlinx.coroutines.CompletableDeferred<Unit>()
+        engine2.attachStagedSocketForTest(stagedWs, stagedDeferred)
+        listener.onMessage(stagedWs, """{"setupComplete":{}}""")
+        assertTrue(stagedDeferred.isCompleted)
+        // Old socket closing must NOT kill engine2
+        listener.onClosed(ws1, 1006, "Old socket closed")
+        assertTrue(engine2.isConnected)
+        assertEquals(0, unexpectedCloseFired)
+
+        // Staged socket failure must fail only stagedDeferred without disconnecting active ws2
+        val failedStaged = FakeWs()
+        val failedStagedDef = kotlinx.coroutines.CompletableDeferred<Unit>()
+        engine2.attachStagedSocketForTest(failedStaged, failedStagedDef)
+        listener.onFailure(failedStaged, java.io.IOException("staged timeout"), null)
+        assertTrue(failedStagedDef.isCancelled || failedStagedDef.isCompleted)
+        assertTrue(engine2.isConnected)
+        assertEquals(0, unexpectedCloseFired)
+
+        com.example.ai.GeminiTaskLiveWebSocketEngine.resetGlobalSocketTrackingForTest()
+    }
+
+    @Test
+    fun `task mode suppresses local TTS and tone playback while normal mode allows them`() =
+        kotlinx.coroutines.runBlocking {
+            val ctx = ApplicationProvider.getApplicationContext<Context>()
+            val voiceController = com.example.agent.TapMindVoiceController(ctx)
+            val maleTts = com.example.ai.GeminiMaleVoiceTtsEngine.getInstance(ctx)
+
+            com.example.agent.AgentRuntimeState.setActiveAppMode(ctx, com.example.agent.TapMindAppMode.TASK_MODE)
+            assertFalse(voiceController.speakDevanagariAndWait("नमस्ते टेस्ट"))
+            assertFalse(voiceController.playBandToneAndWait(com.example.band.BandCueTone.MIC_START_CHIME))
+            assertFalse(voiceController.playToneAndSpeakAndWait(com.example.band.BandCueTone.SENT_CLICK_TONE, "टेस्ट"))
+            assertFalse(maleTts.speakCriticalAssistPromptAndWait("कृपया लॉगिन करें"))
+            assertFalse(maleTts.speakFloatingOrbReplyAndWait("लाइव जवाब"))
+
+            // Restore Normal Mode cleanly
+            com.example.agent.AgentRuntimeState.setActiveAppMode(ctx, com.example.agent.TapMindAppMode.NORMAL_MODE)
+        }
 }
 
 

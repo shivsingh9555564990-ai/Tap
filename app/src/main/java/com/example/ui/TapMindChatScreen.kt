@@ -415,8 +415,23 @@ fun TapMindChatScreen(
                 TapMindNavTab.TASK_AGENT -> viewModel.connectTaskLiveVoiceSession(startVoiceLoop = true)
                 else -> Unit
             }
-        } else {
+        } else if (connectLiveTab != TapMindNavTab.TASK_AGENT) {
             PermissionUtils.openAppDetailsSettings(context)
+        }
+    }
+
+    var promptedTaskMicThisSession by remember { mutableStateOf(false) }
+    LaunchedEffect(activeTab, bandState.isAppUnlockedForBand, permissionStatus.isMicrophoneEnabled) {
+        if (activeTab == TapMindNavTab.TASK_AGENT && bandState.isAppUnlockedForBand) {
+            val stNow = liveState
+            if (!stNow.isTaskLiveDuplexAudioActive && !stNow.isTaskLiveWsConnecting) {
+                viewModel.connectTaskLiveVoiceSession(startVoiceLoop = true)
+            }
+            if (!permissionStatus.isMicrophoneEnabled && !promptedTaskMicThisSession) {
+                promptedTaskMicThisSession = true
+                pendingConnectLiveModeAfterMicGrant = TapMindNavTab.TASK_AGENT
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
         }
     }
 
@@ -1277,11 +1292,12 @@ fun TapMindChatScreen(
                         viewModel.connectNormalLiveVoiceSession(startVoiceLoop = true)
                     }
                 } else {
-                    if (liveState.isTaskLiveWsConnected) {
+                    if (liveState.isTaskLiveWsConnected && liveState.isTaskLiveDuplexAudioActive) {
                         viewModel.disconnectTaskLiveVoiceSession()
                     } else if (!permissionStatus.isMicrophoneEnabled) {
                         pendingConnectLiveModeAfterMicGrant = TapMindNavTab.TASK_AGENT
                         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        viewModel.connectTaskLiveVoiceSession(startVoiceLoop = false)
                     } else {
                         viewModel.connectTaskLiveVoiceSession(startVoiceLoop = true)
                     }

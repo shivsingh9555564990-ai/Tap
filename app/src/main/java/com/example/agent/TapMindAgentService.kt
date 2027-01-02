@@ -143,15 +143,19 @@ class TapMindAgentService : Service() {
         return bandManager.refreshState().isAppUnlockedForBand
     }
 
-    private fun isExecuteModeSilentNow(): Boolean {
-        // Server audio stays 0B (pure tool calls), while local Android TTS speaker speaks live updates unless muted!
-        return AgentRuntimeState.state.value.isVoiceMuted
+    private fun isLocalTtsSuppressedNow(): Boolean {
+        val st = AgentRuntimeState.state.value
+        return st.isVoiceMuted ||
+            st.activeAppMode == TapMindAppMode.TASK_MODE ||
+            st.isTaskLiveDuplexAudioActive
     }
+
+    private fun isExecuteModeSilentNow(): Boolean = isLocalTtsSuppressedNow()
 
     private fun speakTaskStatusOnSpeaker(devanagariText: String, flushQueue: Boolean = false) {
         val clean = devanagariText.trim()
-        if (clean.isBlank() || AgentRuntimeState.state.value.isVoiceMuted) return
-        val hasBand = bandManager.findAuthorizedBluetoothOutputDevice() != null
+        if (clean.isBlank() || isLocalTtsSuppressedNow()) return
+        val hasBand = bandManager.isOutputAudioPermittedNow()
         if (hasBand) {
             voiceController.speakDevanagariNonBlocking(devanagariText = clean, flushQueue = flushQueue)
         }
@@ -324,7 +328,7 @@ class TapMindAgentService : Service() {
         lastNormalNarrationText = cleanSpoken
         lastNormalNarrationAtMs = now
 
-        val hasAuthorizedBandOut = bandManager.findAuthorizedBluetoothOutputDevice() != null
+        val hasAuthorizedBandOut = bandManager.isOutputAudioPermittedNow()
         if (hasAuthorizedBandOut) {
             voiceController.speakDevanagariNonBlocking(cleanSpoken, flushQueue = false)
         }
@@ -418,6 +422,7 @@ class TapMindAgentService : Service() {
         }
     }
     private val taskPipeMutex = kotlinx.coroutines.sync.Mutex()
+    private val taskLiveConnectMutex = kotlinx.coroutines.sync.Mutex()
 
     @Volatile
     private var persistentTaskPipe: LiveAgentPipe? = null
@@ -644,6 +649,22 @@ class TapMindAgentService : Service() {
             fullHistoryProvider = {
                 chatRepository.getFullTaskHistoryForGeminiLive(maxMessages = 120, maxChars = 16_000)
             }
+            taskContinuityStateProvider = {
+                val sess = activeLoopSession
+                val stNow = AgentRuntimeState.state.value
+                if (sess != null && stNow.status == AgentRunStatus.RUNNING && !stNow.isTaskCompletedPaused) {
+                    buildString {
+                        appendLine(buildRollingTaskContinuityBrief(sess))
+                        appendLine("ACTIVE_GOAL: ${sess.activeUserCommand.take(2000)}")
+                        val checklist = formatChecklistProgressSummary(sess)
+                        if (checklist.isNotBlank()) {
+                            append("LIVE_PLAN_CHECKLIST:\n${checklist.take(3500)}")
+                        }
+                    }.trim()
+                } else {
+                    ""
+                }
+            }
             onToolResponseDispatched = {
                 taskLiveAudioDuplexController.flushBufferedMicChunksIfReady()
             }
@@ -822,34 +843,8 @@ class TapMindAgentService : Service() {
             runCatching {
                 AppLauncherHelper.getInstalledAppsSummary(applicationContext)
             }
-            val shouldWarmSocket = !connectSocketOnlyIfTaskMode ||
-                AgentRuntimeState.state.value.activeAppMode == TapMindAppMode.TASK_MODE
-            if (!shouldWarmSocket) return@launch
-            val endpoint = AiProviderConfigStore.resolveTaskGeminiEndpoint()
-            if (endpoint.apiKeys.isEmpty()) return@launch
-            val st = AgentRuntimeState.state.value
-            if (st.isTaskLiveWsConnected || st.isTaskLiveWsConnecting) return@launch
-            runCatching {
-                val pipe = acquireOrReusePersistentTaskPipe(endpoint, forceLiveWebSocket = true) ?: return@runCatching
-                if (!pipe.isConnected) {
-                    val ms = pipe.connect()
-                    val modelUsed = extractConnectedModelFromPipe(
-                        pipe,
-                        fallback = com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL
-                    )
-                    AgentRuntimeState.update {
-                        it.copy(
-                            isTaskLiveWsConnected = true,
-                            isTaskLiveWsConnecting = false,
-                            taskLiveWsModel = modelUsed,
-                            taskLiveWsLatencyMs = if (ms > 0L) ms else it.taskLiveWsLatencyMs
-                        )
-                    }
-                    Log.i(TAG, "Pre-warmed Task Gemini 4 Live WS silently in ${ms}ms")
-                }
-            }.onFailure { err ->
-                Log.d(TAG, "Background Task WS prewarm skipped: ${err.message}")
-            }
+            // Do NOT silently open a TEXT-only socket here; Task Mode connects unified Option A Live Voice + Tools.
+            if (connectSocketOnlyIfTaskMode) return@launch
         }
     }
 
@@ -1185,12 +1180,14 @@ class TapMindAgentService : Service() {
         }
 
         pushToTalkJob = serviceScope.launch {
-            // Speak pre-cached BT-only cue BEFORE opening Phone Mic in BOTH Normal & Task Mode
-            voiceController.playToneAndSpeakAndWait(
-                tone = BandCueTone.MIC_START_CHIME,
-                devanagariText = "हाँ, मैं सुन रहा हूँ, बोलिए।",
-                flushQueue = true
-            )
+            // Speak pre-cached BT-only cue BEFORE opening Phone Mic ONLY when not in Task Mode
+            if (!isLocalTtsSuppressedNow()) {
+                voiceController.playToneAndSpeakAndWait(
+                    tone = BandCueTone.MIC_START_CHIME,
+                    devanagariText = "हाँ, मैं सुन रहा हूँ, बोलिए।",
+                    flushQueue = true
+                )
+            }
             val started = voiceController.startContinuousPushToTalk(
                 languageTag = langTag,
                 onPartialTranscript = { partial ->
@@ -1251,13 +1248,15 @@ class TapMindAgentService : Service() {
             var clean = capture.transcript.trim()
             var spokeDispatchAck = false
             if (audioFile != null) {
-                // Cloud-audio fallback (only when 1-time Vosk model isn't extracted yet)
-                voiceController.playToneAndSpeakNonBlocking(
-                    tone = BandCueTone.SENT_CLICK_TONE,
-                    devanagariText = "मैंने भेज दिया है, आपका काम चल रहा है।",
-                    flushQueue = true
-                )
-                spokeDispatchAck = true
+                // Cloud-audio fallback (only when local recognizer wasn't used)
+                if (!isLocalTtsSuppressedNow()) {
+                    voiceController.playToneAndSpeakNonBlocking(
+                        tone = BandCueTone.SENT_CLICK_TONE,
+                        devanagariText = "मैंने भेज दिया है, आपका काम चल रहा है।",
+                        flushQueue = true
+                    )
+                    spokeDispatchAck = true
+                }
                 AgentRuntimeState.update {
                     it.copy(
                         liveStatusLine = "⚡ भेज दिया है — काम शुरू हो रहा है...",
@@ -1327,7 +1326,7 @@ class TapMindAgentService : Service() {
                 return@launch
             }
 
-            if (!spokeDispatchAck) {
+            if (!spokeDispatchAck && !isLocalTtsSuppressedNow()) {
                 voiceController.playToneAndSpeakNonBlocking(
                     tone = BandCueTone.SENT_CLICK_TONE,
                     devanagariText = "मैंने भेज दिया है, आपका काम चल रहा है।",
@@ -1371,7 +1370,11 @@ class TapMindAgentService : Service() {
                     AgentRuntimeState.setTaskSubMode(applicationContext, TaskSubMode.EXECUTE_MODE)
                     persistentTaskPipe?.setTaskSubMode(TaskSubMode.EXECUTE_MODE)
                     clearUserHardKillGate()
-                    launchAgentTask(cleanText, fromNotification = false)
+                    routeTaskModeUserCommand(
+                        command = cleanText,
+                        fromNotification = false,
+                        fromFloatingOrb = showHudOverlay
+                    )
                 }
             }
             else -> {
@@ -1454,9 +1457,29 @@ class TapMindAgentService : Service() {
             if (handleLocalUtilityMatchIfAny(cleanInline, updateFloatingReply = live.isFloatingSkydiveActive)) {
                 return@startHeyMindWakeWordListening
             }
+            val inTaskOrActiveRun = live.activeAppMode == TapMindAppMode.TASK_MODE ||
+                live.isTaskLiveDuplexAudioActive ||
+                (activeLoopSession != null && executionJob?.isActive == true && !live.isTaskCompletedPaused)
+            if (inTaskOrActiveRun) {
+                // Strict single-WebSocket & same-screen Task Mode lock: never touch normalLiveWsEngine or cancel executionJob!
+                if (cleanInline.isNotBlank() && TapMindVoiceController.isValidVoiceUtterance(cleanInline)) {
+                    serviceScope.launch(Dispatchers.IO) {
+                        chatRepository.addUserMessage("🎙️ Hey Mind: $cleanInline")
+                    }
+                    routeTaskModeUserCommand(
+                        command = cleanInline,
+                        fromNotification = false,
+                        fromFloatingOrb = live.isFloatingSkydiveActive
+                    )
+                } else if (persistentTaskPipe?.isConnected != true) {
+                    connectTaskLiveWsSession(startVoiceLoop = true)
+                } else {
+                    taskLiveAudioDuplexController.syncMicCaptureGate()
+                }
+                return@startHeyMindWakeWordListening
+            }
             if (live.isFloatingSkydiveActive) {
                 isSkydiveContinuousVoiceArmed = true
-                // Floating Skydive Dual-Brain mode: NEVER cancel running executionJob!
                 if (cleanInline.isNotBlank() && TapMindVoiceController.isValidVoiceUtterance(cleanInline)) {
                     handleFloatingSkydiveUserTurn(cleanInline, fromVoice = true)
                 } else {
@@ -1919,8 +1942,9 @@ class TapMindAgentService : Service() {
                     val hasActiveTask = activeLoopSession != null &&
                         executionJob?.isActive == true &&
                         !liveNow.isTaskCompletedPaused
-                    if (liveNow.activeAppMode == TapMindAppMode.TASK_MODE &&
-                        (liveNow.isTaskLiveDuplexAudioActive || hasActiveTask)
+                    if (liveNow.activeAppMode == TapMindAppMode.TASK_MODE ||
+                        liveNow.isTaskLiveDuplexAudioActive ||
+                        hasActiveTask
                     ) {
                         serviceScope.launch {
                             chatRepository.addUserMessage(cmd)
@@ -2204,95 +2228,149 @@ class TapMindAgentService : Service() {
             serviceFallbackHudOverlay.allowShowAfterNewUserStart()
         }
         promoteToForeground(
-            title = if (canUseMic) "TapMind Task • Live Voice + Tools 🎙️⚡" else "TapMind Task • Gemini 4 Live ⚡",
+            title = if (canUseMic) "TapMind Task • Live Voice + Tools 🎙️⚡" else "TapMind Task • Live Chat + Tools ⚡",
             body = "Gemini 4 Live WebSocket कनेक्ट हो रहा है...",
             badge = "WS CONNECTING ⚡",
             isPaused = false,
             isRunning = true,
-            showHud = canUseMic,
+            showHud = true,
             includeMicrophone = canUseMic
         )
 
         serviceScope.launch {
-            AgentRuntimeState.update {
-                it.copy(
-                    isTaskLiveWsConnecting = true,
-                    liveStatusLine = "⚡ Gemini 4 Live WebSocket कनेक्ट हो रहा है...",
-                    activeActionBadge = "GEMINI 4 LIVE ⚡"
-                )
-            }
-            try {
-                val endpoint = AiProviderConfigStore.resolveTaskGeminiEndpoint()
-                val pipe = acquireOrReusePersistentTaskPipe(endpoint, forceLiveWebSocket = true)
-                    ?: throw IllegalStateException(com.example.ai.GeminiTaskLiveWebSocketEngine.missingGeminiTaskKeyGuidanceHindi())
-                val activeSessionId = chatRepository.ensureActiveSessionForMode(com.example.data.ChatSessionEntity.MODE_TASK)
-                val duplexEngine = pipe as? com.example.ai.GeminiTaskLiveWebSocketEngine
-                if (duplexEngine != null) {
-                    duplexEngine.notifyActiveTaskSessionChanged(activeSessionId)
-                    duplexEngine.setLiveAudioDuplexMode(canUseMic)
-                }
-                val currentSubMode = TaskSubMode.EXECUTE_MODE
-                AgentRuntimeState.setTaskSubMode(applicationContext, currentSubMode)
-                pipe.setTaskSubMode(currentSubMode)
-                val latencyMs = pipe.connect()
-                val modelUsed = extractConnectedModelFromPipe(
-                    pipe,
-                    fallback = com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL
-                )
-                val modeTag = if (canUseMic && duplexEngine != null) "Option A Live Voice + Tools 🎙️⚡" else "Silent Execute ⚡"
-                AgentRuntimeState.update {
-                    it.copy(
-                        isTaskLiveWsConnecting = false,
-                        isTaskLiveWsConnected = true,
-                        isTaskLiveDuplexAudioActive = canUseMic && duplexEngine != null,
-                        isFloatingSkydiveActive = if (canUseMic && duplexEngine != null) true else it.isFloatingSkydiveActive,
-                        taskLiveWsModel = modelUsed,
-                        taskLiveWsLatencyMs = latencyMs,
-                        activeModel = if (canUseMic && duplexEngine != null) "Gemini 4 Live 🎙️⚡" else "Gemini 4 Live ⚡",
-                        liveStatusLine = "⚡ Gemini 4 Live (WS • ${latencyMs}ms) Ready — $modeTag",
-                        activeActionBadge = if (canUseMic && duplexEngine != null) "LIVE 🎙️" else "EXECUTE ⚡"
-                    )
-                }
-                if (canUseMic && duplexEngine != null) {
-                    voiceController.stopHeyMindWakeWordAndReleaseMic(hardwareSettleDelayMs = 140L, temporaryPauseOnly = true)
+            taskLiveConnectMutex.withLock {
+                val stNow = AgentRuntimeState.state.value
+                val existingPipe = persistentTaskPipe as? com.example.ai.GeminiTaskLiveWebSocketEngine
+                val hasActiveTaskNow = activeLoopSession != null &&
+                    executionJob?.isActive == true &&
+                    !stNow.isTaskCompletedPaused
+                if (existingPipe != null &&
+                    existingPipe.isConnected &&
+                    existingPipe.isLiveAudioDuplexEnabled &&
+                    stNow.isTaskLiveDuplexAudioActive
+                ) {
+                    // Single live WebSocket is ALREADY open — reuse it without opening a duplicate socket!
+                    if (canUseMic) {
+                        voiceController.stopHeyMindWakeWordAndReleaseMic(hardwareSettleDelayMs = 100L, temporaryPauseOnly = true)
+                    }
                     taskLiveAudioDuplexController.startSession()
+                    taskLiveAudioDuplexController.syncMicCaptureGate()
                     AgentRuntimeState.update {
                         it.copy(
-                            isTaskLiveVoiceLoopActive = true,
-                            isTaskLiveDuplexAudioActive = true,
-                            isFloatingListeningGlow = !it.isTaskLiveMicMuted && !it.isTaskLiveAiStreamingAudio
+                            isTaskLiveWsConnecting = false,
+                            isTaskLiveWsConnected = true,
+                            isTaskLiveVoiceLoopActive = canUseMic,
+                            isFloatingSkydiveActive = true,
+                            isFloatingListeningGlow = canUseMic && !it.isTaskLiveMicMuted && !it.isTaskLiveAiStreamingAudio
                         )
                     }
                     refreshFloatingOrbOverlayState(
-                        badgeOverride = if (executionJob?.isActive == true) AgentRuntimeState.state.value.activeActionBadge else "LIVE 🎙️",
-                        statusOverride = if (executionJob?.isActive == true) AgentRuntimeState.state.value.liveStatusLine else "Bolkar ya likhkar baat karein",
-                        listeningGlowOverride = !AgentRuntimeState.state.value.isTaskLiveMicMuted
+                        badgeOverride = if (hasActiveTaskNow) stNow.activeActionBadge else "LIVE 🎙️",
+                        statusOverride = if (hasActiveTaskNow) stNow.liveStatusLine else if (canUseMic && !stNow.isTaskLiveMicMuted) "Bolkar ya likhkar baat karein" else "Mic muted — orb hold karke type karein",
+                        listeningGlowOverride = canUseMic && !stNow.isTaskLiveMicMuted && !stNow.isTaskLiveAiStreamingAudio
                     )
-                } else if (canUseMic) {
-                    startTaskLiveVoiceLoop()
+                    return@withLock
                 }
-                chatRepository.addSystemMessage(
-                    text = "⚡ Task Mode Gemini 4 Live WebSocket कनेक्ट हो गया (${latencyMs}ms • $modeTag)।",
-                    badge = "GEMINI 4 LIVE ⚡"
-                )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Throwable) {
-                Log.e(TAG, "Task Live connect error: ${e.message}", e)
-                taskLiveAudioDuplexController.stopSession()
+
                 AgentRuntimeState.update {
                     it.copy(
-                        isTaskLiveWsConnecting = false,
-                        isTaskLiveWsConnected = false,
-                        isTaskLiveDuplexAudioActive = false,
-                        isTaskLiveVoiceLoopActive = false,
-                        liveStatusLine = "Task Live error: ${e.message?.take(90) ?: "Retry"}",
-                        activeActionBadge = "RETRY"
+                        isTaskLiveWsConnecting = true,
+                        liveStatusLine = "⚡ Gemini 4 Live WebSocket कनेक्ट हो रहा है...",
+                        activeActionBadge = "GEMINI 4 LIVE ⚡"
                     )
                 }
-                chatRepository.addErrorMessage(
-                    "Task Live Tunnel कनेक्ट नहीं हो सका: ${e.message?.take(140) ?: "Unknown error"}"
-                )
+                try {
+                    val endpoint = AiProviderConfigStore.resolveTaskGeminiEndpoint()
+                    val pipe = acquireOrReusePersistentTaskPipe(endpoint, forceLiveWebSocket = true)
+                        ?: throw IllegalStateException(com.example.ai.GeminiTaskLiveWebSocketEngine.missingGeminiTaskKeyGuidanceHindi())
+                    val activeSessionId = chatRepository.ensureActiveSessionForMode(com.example.data.ChatSessionEntity.MODE_TASK)
+                    val duplexEngine = pipe as? com.example.ai.GeminiTaskLiveWebSocketEngine
+                    val optionADuplexEnabled = duplexEngine != null
+                    if (duplexEngine != null) {
+                        duplexEngine.notifyActiveTaskSessionChanged(activeSessionId)
+                        duplexEngine.setLiveAudioDuplexMode(true)
+                    }
+                    val currentSubMode = TaskSubMode.EXECUTE_MODE
+                    AgentRuntimeState.setTaskSubMode(applicationContext, currentSubMode)
+                    pipe.setTaskSubMode(currentSubMode)
+                    val latencyMs = pipe.connect()
+                    val modelUsed = extractConnectedModelFromPipe(
+                        pipe,
+                        fallback = com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL
+                    )
+                    val modeTag = when {
+                        optionADuplexEnabled && canUseMic -> "Option A Live Voice + Tools 🎙️⚡"
+                        optionADuplexEnabled -> "Option A Live Text + Voice Out ⚡"
+                        else -> "Execute ⚡"
+                    }
+                    AgentRuntimeState.update {
+                        it.copy(
+                            isTaskLiveWsConnecting = false,
+                            isTaskLiveWsConnected = true,
+                            isTaskLiveDuplexAudioActive = optionADuplexEnabled,
+                            isFloatingSkydiveActive = if (optionADuplexEnabled) true else it.isFloatingSkydiveActive,
+                            taskLiveWsModel = modelUsed,
+                            taskLiveWsLatencyMs = latencyMs,
+                            activeModel = if (optionADuplexEnabled) "Gemini 4 Live 🎙️⚡" else "Gemini 4 Live ⚡",
+                            liveStatusLine = if (canUseMic) {
+                                "⚡ Gemini 4 Live (WS • ${latencyMs}ms) Ready — Bolkar ya likhkar baat karein"
+                            } else {
+                                "⚡ Gemini 4 Live (WS • ${latencyMs}ms) Ready — Type karein ya Mic permission dein"
+                            },
+                            activeActionBadge = if (optionADuplexEnabled) "LIVE 🎙️" else "EXECUTE ⚡"
+                        )
+                    }
+                    if (optionADuplexEnabled) {
+                        if (canUseMic) {
+                            voiceController.stopHeyMindWakeWordAndReleaseMic(hardwareSettleDelayMs = 140L, temporaryPauseOnly = true)
+                        }
+                        taskLiveAudioDuplexController.startSession()
+                        val runtimeAfterStart = AgentRuntimeState.state.value
+                        AgentRuntimeState.update {
+                            it.copy(
+                                isTaskLiveVoiceLoopActive = canUseMic,
+                                isTaskLiveDuplexAudioActive = true,
+                                isFloatingSkydiveActive = true,
+                                isFloatingListeningGlow = canUseMic && !it.isTaskLiveMicMuted && !it.isTaskLiveAiStreamingAudio
+                            )
+                        }
+                        refreshFloatingOrbOverlayState(
+                            badgeOverride = if (executionJob?.isActive == true) runtimeAfterStart.activeActionBadge else "LIVE 🎙️",
+                            statusOverride = if (executionJob?.isActive == true) {
+                                runtimeAfterStart.liveStatusLine
+                            } else if (canUseMic && !runtimeAfterStart.isTaskLiveMicMuted) {
+                                "Bolkar ya likhkar baat karein"
+                            } else {
+                                "Mic muted/off — orb hold karke type karein"
+                            },
+                            listeningGlowOverride = canUseMic && !runtimeAfterStart.isTaskLiveMicMuted
+                        )
+                    } else if (canUseMic) {
+                        startTaskLiveVoiceLoop()
+                    }
+                    chatRepository.addSystemMessage(
+                        text = "⚡ Task Mode Gemini 4 Live WebSocket कनेक्ट हो गया (${latencyMs}ms • $modeTag)।",
+                        badge = "GEMINI 4 LIVE ⚡"
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Task Live connect error: ${e.message}", e)
+                    taskLiveAudioDuplexController.stopSession()
+                    AgentRuntimeState.update {
+                        it.copy(
+                            isTaskLiveWsConnecting = false,
+                            isTaskLiveWsConnected = false,
+                            isTaskLiveDuplexAudioActive = false,
+                            isTaskLiveVoiceLoopActive = false,
+                            liveStatusLine = "Task Live error: ${e.message?.take(90) ?: "Retry"}",
+                            activeActionBadge = "RETRY"
+                        )
+                    }
+                    chatRepository.addErrorMessage(
+                        "Task Live Tunnel कनेक्ट नहीं हो सका: ${e.message?.take(140) ?: "Unknown error"}"
+                    )
+                }
             }
         }
     }
@@ -2462,27 +2540,36 @@ class TapMindAgentService : Service() {
             executionJob?.isActive == true &&
             !st.isTaskCompletedPaused
 
-        if (hasActiveTask && (st.isTaskLiveDuplexAudioActive || st.isTaskLiveWsConnected)) {
+        if (hasActiveTask) {
             if (isExplicitStopTaskCommand(clean)) {
                 stopExecution("Stopped by user.")
                 return
             }
-            // Keep active task running uninterrupted & stay on exact screen; inject guidance into next turn!
+            // Keep active task running uninterrupted & stay on EXACT current screen;
+            // wake any active wait/batch cleanly and prioritize live instruction on next step!
+            val sess = activeLoopSession
+            sess?.latestMidTaskUserDirective = clean
             duplexEngine?.enqueueMidTaskLiveMessage(clean)
-            activeLoopSession?.pendingMidTaskUpdates?.offer("[LIVE_USER_MESSAGE]: $clean")
+            sess?.pendingMidTaskUpdates?.offer("[LIVE_USER_IMMEDIATE_DIRECTIVE]: $clean")
+            sess?.midTaskWakeRequested = true
             AgentRuntimeState.update {
                 it.copy(
-                    liveStatusLine = "💬 Live guidance noted — current task continues",
+                    liveStatusLine = "⚡ Live instruction queued on current screen: ${clean.take(60)}",
                     floatingStatusSummary = clean.take(40)
                 )
             }
-            if (fromFloatingOrb || st.isFloatingSkydiveActive) {
+            if (fromFloatingOrb || st.isFloatingSkydiveActive || st.isTaskLiveDuplexAudioActive) {
                 refreshFloatingOrbOverlayState()
             }
             return
         }
 
-        if (!hasActiveTask && st.isTaskLiveDuplexAudioActive && duplexEngine != null) {
+        val shouldUseOptionADuplex = duplexEngine != null ||
+            st.isTaskLiveDuplexAudioActive ||
+            st.isTaskLiveWsConnected ||
+            st.activeAppMode == TapMindAppMode.TASK_MODE
+        if (shouldUseOptionADuplex) {
+            val canUseMic = PermissionUtils.isMicrophonePermissionGranted(applicationContext)
             promoteToForeground(
                 title = "TapMind Task • Live Voice + Tools 🎙️⚡",
                 body = clean.take(60),
@@ -2490,12 +2577,50 @@ class TapMindAgentService : Service() {
                 isPaused = false,
                 isRunning = true,
                 showHud = true,
-                includeMicrophone = PermissionUtils.isMicrophonePermissionGranted(applicationContext)
+                includeMicrophone = canUseMic
             )
             serviceScope.launch(Dispatchers.IO) {
-                runCatching {
-                    duplexEngine.sendDirectLiveConversationText(clean)
-                }.onFailure { err ->
+                try {
+                    val endpoint = AiProviderConfigStore.resolveTaskGeminiEndpoint()
+                    val pipe = duplexEngine ?: (acquireOrReusePersistentTaskPipe(endpoint, forceLiveWebSocket = true) as? com.example.ai.GeminiTaskLiveWebSocketEngine)
+                        ?: throw IllegalStateException("Task Live pipe unavailable")
+                    val activeSid = chatRepository.ensureActiveSessionForMode(com.example.data.ChatSessionEntity.MODE_TASK)
+                    pipe.notifyActiveTaskSessionChanged(activeSid)
+                    pipe.setLiveAudioDuplexMode(true)
+                    if (!pipe.isConnected) {
+                        val ms = pipe.connect()
+                        val modelUsed = extractConnectedModelFromPipe(
+                            pipe,
+                            fallback = com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL
+                        )
+                        AgentRuntimeState.update {
+                            it.copy(
+                                isTaskLiveWsConnected = true,
+                                isTaskLiveWsConnecting = false,
+                                isTaskLiveDuplexAudioActive = true,
+                                isFloatingSkydiveActive = true,
+                                taskLiveWsModel = modelUsed,
+                                taskLiveWsLatencyMs = if (ms > 0L) ms else it.taskLiveWsLatencyMs,
+                                activeActionBadge = "LIVE 🎙️"
+                            )
+                        }
+                    } else {
+                        AgentRuntimeState.update {
+                            it.copy(
+                                isTaskLiveWsConnected = true,
+                                isTaskLiveDuplexAudioActive = true,
+                                isFloatingSkydiveActive = true
+                            )
+                        }
+                    }
+                    taskLiveAudioDuplexController.startSession()
+                    val sent = pipe.sendDirectLiveConversationText(clean)
+                    if (!sent) {
+                        throw IllegalStateException("WebSocket failed to transmit live message")
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
                     Log.w(TAG, "Direct live conversation text send failed: ${err.message}")
                     withContext(Dispatchers.Main) {
                         launchAgentTask(clean, fromNotification)
@@ -2615,10 +2740,20 @@ class TapMindAgentService : Service() {
                     stopExecution("Stopped by user voice command.")
                     return@launch
                 }
-                // Task is already executing — never cancel it; feed voice guidance to next turn!
-                if (cleanUser.isNotBlank()) {
-                    duplexEngine?.enqueueMidTaskLiveMessage(cleanUser)
-                    activeLoopSession?.pendingMidTaskUpdates?.offer("[LIVE_VOICE_INTERJECTION]: $cleanUser")
+                val liveDirective = cleanUser.ifBlank {
+                    parsedTurn.decision.targetLabel?.takeIf { it.isNotBlank() }
+                        ?: parsedTurn.decision.thought.ifBlank { "Apply user's live voice request immediately" }
+                }
+                val sess = activeLoopSession
+                sess?.latestMidTaskUserDirective = liveDirective
+                duplexEngine?.enqueueMidTaskLiveMessage(liveDirective)
+                sess?.pendingMidTaskUpdates?.offer("[LIVE_VOICE_IMMEDIATE_DIRECTIVE]: $liveDirective")
+                sess?.midTaskWakeRequested = true
+                AgentRuntimeState.update {
+                    it.copy(
+                        liveStatusLine = "⚡ Live voice instruction: ${liveDirective.take(60)}",
+                        floatingStatusSummary = liveDirective.take(40)
+                    )
                 }
                 duplexEngine?.clearPendingToolCallAckFromIdleAdoption()
                 taskLiveAudioDuplexController.flushBufferedMicChunksIfReady()
@@ -2637,6 +2772,13 @@ class TapMindAgentService : Service() {
         initialDecision: LiveTurnDecision
     ) {
         val duplexEngine = persistentTaskPipe as? com.example.ai.GeminiTaskLiveWebSocketEngine ?: return
+        val stGuard = AgentRuntimeState.state.value
+        if (activeLoopSession != null && executionJob?.isActive == true && !stGuard.isTaskCompletedPaused) {
+            Log.w(TAG, "Task already running; forwarding live command inline instead of restarting/cancelling.")
+            duplexEngine.clearPendingToolCallAckFromIdleAdoption()
+            routeTaskModeUserCommand(command = spokenGoal, fromNotification = false, fromFloatingOrb = true)
+            return
+        }
         clearUserHardKillGate()
         val previousSession = activeLoopSession
         previousSession?.liveVideoStreamJob?.cancel()
@@ -3051,7 +3193,7 @@ class TapMindAgentService : Service() {
                     isRunning = AgentRuntimeState.state.value.isNormalLiveVoiceLoopActive,
                     showHud = showHudOverlay
                 )
-                val hasAuthorizedBandOut = bandManager.findAuthorizedBluetoothOutputDevice() != null
+                val hasAuthorizedBandOut = bandManager.isOutputAudioPermittedNow()
                 if (fromVoice && AgentRuntimeState.state.value.isNormalLiveVoiceLoopActive) {
                     voiceController.speakDevanagariAndWait(
                         devanagariText = result.spokenText,
@@ -3083,7 +3225,7 @@ class TapMindAgentService : Service() {
                     )
                 }
                 val stErr = AgentRuntimeState.state.value
-                val hasBtErr = bandManager.findAuthorizedBluetoothOutputDevice() != null
+                val hasBtErr = bandManager.isOutputAudioPermittedNow()
                 if (!stErr.isVoiceMuted && hasBtErr) {
                     voiceController.speakDevanagariNonBlocking(errHindi, flushQueue = true)
                 }
@@ -3165,6 +3307,37 @@ class TapMindAgentService : Service() {
             serviceFallbackHudOverlay.allowShowAfterNewUserStart()
         }
         AgentRuntimeState.update { it.copy(isFloatingSkydiveActive = true) }
+        val stTap = AgentRuntimeState.state.value
+        val inTaskOrDuplex = stTap.activeAppMode == TapMindAppMode.TASK_MODE ||
+            stTap.isTaskLiveDuplexAudioActive ||
+            (activeLoopSession != null && executionJob?.isActive == true && !stTap.isTaskCompletedPaused)
+        if (inTaskOrDuplex) {
+            if (!PermissionUtils.isMicrophonePermissionGranted(applicationContext)) {
+                val hint = "🎙️ Mic permission chahiye — ya orb ko hold karke type karein!"
+                AgentRuntimeState.update {
+                    it.copy(
+                        floatingReplyText = hint,
+                        floatingReplySeq = it.floatingReplySeq + 1L,
+                        isFloatingListeningGlow = false
+                    )
+                }
+                refreshFloatingOrbOverlayState(statusOverride = "Orb hold karke type karein")
+                return
+            }
+            val singleDuplexConnected = (persistentTaskPipe as? com.example.ai.GeminiTaskLiveWebSocketEngine)?.isConnected == true &&
+                stTap.isTaskLiveDuplexAudioActive
+            if (singleDuplexConnected) {
+                if (stTap.isTaskLiveMicMuted) {
+                    toggleTaskLiveMicMuteInService()
+                } else {
+                    taskLiveAudioDuplexController.syncMicCaptureGate()
+                    refreshFloatingOrbOverlayState()
+                }
+            } else {
+                connectTaskLiveWsSession(startVoiceLoop = true)
+            }
+            return
+        }
         if (!PermissionUtils.isMicrophonePermissionGranted(applicationContext)) {
             val hint = "🎙️ Mic permission chahiye — ya orb ko hold karke type karein!"
             AgentRuntimeState.update {
@@ -3226,8 +3399,8 @@ class TapMindAgentService : Service() {
                     listeningGlowOverride = true
                 )
             }
-            if (playBtStartCue) {
-                // Play distinct BT chime + "हाँ, मैं सुन रहा हूँ, बोलिए" completely BEFORE opening phone mic!
+            if (playBtStartCue && !isLocalTtsSuppressedNow()) {
+                // Play distinct BT chime + prompt in Normal Mode only
                 voiceController.playToneAndSpeakAndWait(
                     tone = BandCueTone.MIC_START_CHIME,
                     devanagariText = "हाँ, मैं सुन रहा हूँ, बोलिए।",
@@ -3288,9 +3461,26 @@ class TapMindAgentService : Service() {
             return
         }
 
+        // Task Mode / Active Execution strict lock: route strictly to the single live Task WebSocket!
+        val stFloat = AgentRuntimeState.state.value
+        val inTaskOrActiveRun = stFloat.activeAppMode == TapMindAppMode.TASK_MODE ||
+            stFloat.isTaskLiveDuplexAudioActive ||
+            (activeLoopSession != null && executionJob?.isActive == true && !stFloat.isTaskCompletedPaused)
+        if (inTaskOrActiveRun) {
+            serviceScope.launch(Dispatchers.IO) {
+                chatRepository.addUserMessage(if (fromVoice) "🎙️ $userText" else userText)
+            }
+            routeTaskModeUserCommand(
+                command = userText,
+                fromNotification = false,
+                fromFloatingOrb = true
+            )
+            return
+        }
+
         normalAiJob?.cancel()
         normalAiJob = serviceScope.launch {
-            if (fromVoice && !skipDispatchVoiceAck) {
+            if (fromVoice && !skipDispatchVoiceAck && !isLocalTtsSuppressedNow()) {
                 voiceController.playToneAndSpeakNonBlocking(
                     tone = BandCueTone.SENT_CLICK_TONE,
                     devanagariText = "मैंने भेज दिया है, आपका काम चल रहा है।",
@@ -3406,7 +3596,7 @@ class TapMindAgentService : Service() {
                 }
                 refreshFloatingOrbOverlayState()
                 val stateNowForTts = AgentRuntimeState.state.value
-                val hasBtConnected = bandManager.findAuthorizedBluetoothOutputDevice() != null
+                val hasBtConnected = bandManager.isOutputAudioPermittedNow()
                 if (!stateNowForTts.isVoiceMuted &&
                     cleanReply.isNotBlank() &&
                     !isHardKilledByUser &&
@@ -4113,11 +4303,17 @@ class TapMindAgentService : Service() {
         announceAloud: Boolean = true,
         updateFloatingReply: Boolean = false
     ) {
+        taskLiveVoiceLoopJob?.cancel()
+        taskLiveVoiceLoopJob = null
+        taskLiveAudioDuplexController.stopSession()
         AgentRuntimeState.setActiveAppMode(applicationContext, TapMindAppMode.NORMAL_MODE)
         AgentRuntimeState.requestUiNavigation(AppNavigationTarget.NORMAL_AI)
         val confirmHindi = "नॉर्मल मोड में स्विच हो गया है।"
         AgentRuntimeState.update {
             it.copy(
+                isTaskLiveDuplexAudioActive = false,
+                isTaskLiveVoiceLoopActive = false,
+                isTaskLiveAiStreamingAudio = false,
                 liveStatusLine = "💬 $confirmHindi",
                 activeActionBadge = "NORMAL MODE 💬",
                 floatingReplyText = if (updateFloatingReply) confirmHindi else it.floatingReplyText,
@@ -4127,7 +4323,7 @@ class TapMindAgentService : Service() {
         if (updateFloatingReply) refreshFloatingOrbOverlayState()
         serviceScope.launch {
             chatRepository.addNormalAiReplyMessage("💬 $confirmHindi", badge = "NORMAL MODE")
-            if (announceAloud) {
+            if (announceAloud && !isLocalTtsSuppressedNow()) {
                 voiceController.speakDevanagariAndWait(confirmHindi, flushQueue = true)
             }
         }
@@ -6191,6 +6387,29 @@ class TapMindAgentService : Service() {
     }
 
     private fun triggerAssistantWakeupPopupAndListen() {
+        val stNow = AgentRuntimeState.state.value
+        val hasRunningTask = activeLoopSession != null &&
+            executionJob?.isActive == true &&
+            !stNow.isTaskCompletedPaused
+        if (stNow.activeAppMode == TapMindAppMode.TASK_MODE || hasRunningTask || stNow.isTaskLiveDuplexAudioActive) {
+            if ((persistentTaskPipe as? com.example.ai.GeminiTaskLiveWebSocketEngine)?.isConnected == true && stNow.isTaskLiveDuplexAudioActive) {
+                if (stNow.isTaskLiveMicMuted) toggleTaskLiveMicMuteInService()
+                taskLiveAudioDuplexController.syncMicCaptureGate()
+                refreshFloatingOrbOverlayState()
+                return
+            }
+            floatingVoiceCaptureJob?.cancel()
+            floatingVoiceCaptureJob = serviceScope.launch {
+                if (!PermissionUtils.isMicrophonePermissionGranted(applicationContext)) return@launch
+                val spoken = voiceController.listenForUserVoiceReply(timeoutMs = 10_500L, updateAgentStatusToAsking = !hasRunningTask)
+                val clean = spoken?.trim().orEmpty()
+                if (clean.isNotBlank()) {
+                    chatRepository.addUserMessage("🎙️ $clean")
+                    routeTaskModeUserCommand(clean, fromNotification = true, fromFloatingOrb = stNow.isFloatingSkydiveActive)
+                }
+            }
+            return
+        }
         executionJob?.cancel()
         executionJob = serviceScope.launch {
             val wakeHindi = "हाँ, मैं सुन रहा हूँ, बोलिए।"
@@ -6213,18 +6432,22 @@ class TapMindAgentService : Service() {
                 showHud = showOverlayNow
             )
             // Play distinct BT chime + prompt completely BEFORE opening mic
-            voiceController.playToneAndSpeakAndWait(
-                tone = BandCueTone.MIC_START_CHIME,
-                devanagariText = wakeHindi,
-                flushQueue = true
-            )
-            val spoken = voiceController.listenForUserVoiceReply(timeoutMs = 10_500L)
-            if (!spoken.isNullOrBlank()) {
-                voiceController.playToneAndSpeakNonBlocking(
-                    tone = BandCueTone.SENT_CLICK_TONE,
-                    devanagariText = "मैंने भेज दिया है, आपका काम चल रहा है।",
+            if (!isLocalTtsSuppressedNow()) {
+                voiceController.playToneAndSpeakAndWait(
+                    tone = BandCueTone.MIC_START_CHIME,
+                    devanagariText = wakeHindi,
                     flushQueue = true
                 )
+            }
+            val spoken = voiceController.listenForUserVoiceReply(timeoutMs = 10_500L)
+            if (!spoken.isNullOrBlank()) {
+                if (!isLocalTtsSuppressedNow()) {
+                    voiceController.playToneAndSpeakNonBlocking(
+                        tone = BandCueTone.SENT_CLICK_TONE,
+                        devanagariText = "मैंने भेज दिया है, आपका काम चल रहा है।",
+                        flushQueue = true
+                    )
+                }
                 chatRepository.addUserMessage("🎙️ $spoken")
                 val eval = SuperAvonAiClient.interpretUserVoiceReplyWithAi(
                     questionAsked = wakeHindi,
@@ -6235,7 +6458,7 @@ class TapMindAgentService : Service() {
                     UserVoiceReplyIntent.CLOSE_AGENT -> {
                         if (SuperAvonAiClient.isExplicitSelfCloseTapMindCommand(spoken)) {
                             val closeHindi = eval.spokenHindiResponse.ifBlank { "ठीक है, मैं बंद हो रहा हूँ।" }
-                            voiceController.speakDevanagariAndWait(closeHindi)
+                            if (!isLocalTtsSuppressedNow()) voiceController.speakDevanagariAndWait(closeHindi)
                             executeEmergencyHardKill()
                         } else {
                             launchAgentTask(eval.extractedCommand.ifBlank { spoken }, fromNotification = false)
@@ -6245,12 +6468,12 @@ class TapMindAgentService : Service() {
                         val pauseHindi = eval.spokenHindiResponse.ifBlank {
                             "आपके कहने पर पॉज़ हो गया हूँ — ऊपर पॉपअप से ▶ दबाएँ या अगला सुझाव क्लिक करें।"
                         }
-                        pauseExecution(reason = pauseHindi, speakAloud = true)
+                        pauseExecution(reason = pauseHindi, speakAloud = !isLocalTtsSuppressedNow())
                     }
                     UserVoiceReplyIntent.DECLINE_STEP -> {
                         val standbyHindi = eval.spokenHindiResponse.ifBlank { "ठीक है, जब ज़रूरत हो बताइएगा।" }
                         chatRepository.addSystemMessage(standbyHindi, badge = "VOICE STANDBY")
-                        voiceController.speakDevanagariAndWait(standbyHindi)
+                        if (!isLocalTtsSuppressedNow()) voiceController.speakDevanagariAndWait(standbyHindi)
                         AgentRuntimeState.resetToIdle(standbyHindi)
                         updateLiveNotificationAndHud(
                             title = "TapMind • Standby Ready",
@@ -6365,6 +6588,29 @@ class TapMindAgentService : Service() {
     }
 
     private fun triggerManualVoiceListenFromNotification() {
+        val stNow = AgentRuntimeState.state.value
+        val hasRunningTask = activeLoopSession != null &&
+            executionJob?.isActive == true &&
+            !stNow.isTaskCompletedPaused
+        if (stNow.activeAppMode == TapMindAppMode.TASK_MODE || hasRunningTask || stNow.isTaskLiveDuplexAudioActive) {
+            if ((persistentTaskPipe as? com.example.ai.GeminiTaskLiveWebSocketEngine)?.isConnected == true && stNow.isTaskLiveDuplexAudioActive) {
+                if (stNow.isTaskLiveMicMuted) toggleTaskLiveMicMuteInService()
+                taskLiveAudioDuplexController.syncMicCaptureGate()
+                refreshFloatingOrbOverlayState()
+                return
+            }
+            floatingVoiceCaptureJob?.cancel()
+            floatingVoiceCaptureJob = serviceScope.launch {
+                if (!PermissionUtils.isMicrophonePermissionGranted(applicationContext)) return@launch
+                val spoken = voiceController.listenForUserVoiceReply(timeoutMs = 10_000L, updateAgentStatusToAsking = !hasRunningTask)
+                val clean = spoken?.trim().orEmpty()
+                if (clean.isNotBlank()) {
+                    chatRepository.addUserMessage("🎙️ $clean")
+                    routeTaskModeUserCommand(clean, fromNotification = true, fromFloatingOrb = stNow.isFloatingSkydiveActive)
+                }
+            }
+            return
+        }
         executionJob?.cancel()
         executionJob = serviceScope.launch {
             updateLiveNotificationAndHud(
@@ -6375,7 +6621,9 @@ class TapMindAgentService : Service() {
                 isRunning = true,
                 isListeningMic = true
             )
-            voiceController.speakDevanagariAndWait("बताइए, आगे क्या करना है?")
+            if (!isLocalTtsSuppressedNow()) {
+                voiceController.speakDevanagariAndWait("बताइए, आगे क्या करना है?")
+            }
             val spoken = voiceController.listenForUserVoiceReply(timeoutMs = 10_000L)
             if (!spoken.isNullOrBlank()) {
                 chatRepository.addUserMessage("🎙️ $spoken")
@@ -6388,7 +6636,7 @@ class TapMindAgentService : Service() {
                     UserVoiceReplyIntent.CLOSE_AGENT -> {
                         if (SuperAvonAiClient.isExplicitSelfCloseTapMindCommand(spoken)) {
                             val closeHindi = eval.spokenHindiResponse.ifBlank { "ठीक है, मैं बंद हो रहा हूँ।" }
-                            voiceController.speakDevanagariAndWait(closeHindi)
+                            if (!isLocalTtsSuppressedNow()) voiceController.speakDevanagariAndWait(closeHindi)
                             executeEmergencyHardKill()
                         } else {
                             launchAgentTask(eval.extractedCommand.ifBlank { spoken }, fromNotification = false)
@@ -6398,7 +6646,7 @@ class TapMindAgentService : Service() {
                         val pauseHindi = eval.spokenHindiResponse.ifBlank {
                             "आपके कहने पर पॉज़ हो गया हूँ — ऊपर पॉपअप से ▶ दबाएँ या अगला सुझाव क्लिक करें।"
                         }
-                        pauseExecution(reason = pauseHindi, speakAloud = true)
+                        pauseExecution(reason = pauseHindi, speakAloud = !isLocalTtsSuppressedNow())
                     }
                     UserVoiceReplyIntent.DECLINE_STEP -> {
                         val standbyHindi = eval.spokenHindiResponse.ifBlank { "ठीक है, मैंने रोक दिया है।" }
@@ -6411,7 +6659,7 @@ class TapMindAgentService : Service() {
                             isRunning = false,
                             showHud = true
                         )
-                        voiceController.speakDevanagariAndWait(standbyHindi)
+                        if (!isLocalTtsSuppressedNow()) voiceController.speakDevanagariAndWait(standbyHindi)
                         AgentRuntimeState.resetToIdle(standbyHindi)
                     }
                     UserVoiceReplyIntent.APPROVE,
@@ -6477,6 +6725,7 @@ class TapMindAgentService : Service() {
         @Volatile var awaitingAiTurnResponse: Boolean = false,
         val pendingMidTaskUpdates: java.util.concurrent.ConcurrentLinkedQueue<String> = java.util.concurrent.ConcurrentLinkedQueue(),
         @Volatile var midTaskWakeRequested: Boolean = false,
+        @Volatile var latestMidTaskUserDirective: String = "",
         var lastDynamicSpokenStepLine: String = "",
         var archivedProgressDigest: String = "",
         var consecutiveEngineErrorCount: Int = 0,
@@ -7704,16 +7953,24 @@ class TapMindAgentService : Service() {
         }
         if (drainedLiveUpdates.isNotEmpty()) {
             session.midTaskWakeRequested = false
-            val itemsNow = AgentRuntimeState.state.value.taskPlanItems
-            if (itemsNow.isNotEmpty()) {
-                val idxNow = activePlanExecutionIdx.coerceIn(0, itemsNow.lastIndex)
-                val refreshedGoal = buildFullSavedPlanPromptForExecute(
-                    items = itemsNow,
-                    activeIndex = idxNow,
-                    overview = AgentRuntimeState.state.value.taskPlanOverview
-                )
-                if (refreshedGoal.isNotBlank()) {
-                    session.activeUserCommand = refreshedGoal
+            val liveDirective = session.latestMidTaskUserDirective.trim()
+            if (liveDirective.isNotBlank()) {
+                session.latestMidTaskUserDirective = ""
+                if (!session.activeUserCommand.contains(liveDirective)) {
+                    session.activeUserCommand = "LIVE_USER_IMMEDIATE_DIRECTIVE: $liveDirective\n(Original Goal: ${session.activeUserCommand.take(700)})"
+                }
+            } else {
+                val itemsNow = AgentRuntimeState.state.value.taskPlanItems
+                if (itemsNow.isNotEmpty()) {
+                    val idxNow = activePlanExecutionIdx.coerceIn(0, itemsNow.lastIndex)
+                    val refreshedGoal = buildFullSavedPlanPromptForExecute(
+                        items = itemsNow,
+                        activeIndex = idxNow,
+                        overview = AgentRuntimeState.state.value.taskPlanOverview
+                    )
+                    if (refreshedGoal.isNotBlank()) {
+                        session.activeUserCommand = refreshedGoal
+                    }
                 }
             }
         }
@@ -8477,7 +8734,9 @@ class TapMindAgentService : Service() {
 
         val ttsEngine = com.example.ai.GeminiMaleVoiceTtsEngine.getInstance(applicationContext)
         val ttsJob = serviceScope.launch(Dispatchers.IO) {
-            runCatching { ttsEngine.speakCriticalAssistPromptAndWait(assistInstructionHindi) }
+            if (!isLocalTtsSuppressedNow()) {
+                runCatching { ttsEngine.speakCriticalAssistPromptAndWait(assistInstructionHindi) }
+            }
         }
 
         var detectReason = ""
@@ -8696,6 +8955,10 @@ class TapMindAgentService : Service() {
             for ((idx, sub) in batch.withIndex()) {
                 if (AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING) {
                     outcomes.add("[Paused/Stopped by user before Step-${idx + 1}]")
+                    break
+                }
+                if (session.midTaskWakeRequested) {
+                    outcomes.add("[Step-${idx + 1}: Interrupted cleanly to apply live user instruction immediately on current screen]")
                     break
                 }
                 val stepLabel = "Step-${idx + 1}"
@@ -10126,6 +10389,9 @@ class TapMindAgentService : Service() {
         var lastShownSec = -1
 
         while (serviceScope.isActive) {
+            if (session.midTaskWakeRequested) {
+                return "Smart Wait woke IMMEDIATELY for live user instruction!"
+            }
             val statusNow = AgentRuntimeState.state.value.status
             if (statusNow == AgentRunStatus.IDLE) {
                 return "Smart Wait stopped by user"
@@ -10396,14 +10662,22 @@ class TapMindAgentService : Service() {
         }.takeLast(5).joinToString("; ")
         val recentActions = session.actionHistory.takeLast(5).joinToString(" -> ") { it.take(90) }
         val notes = session.workingMemoryNotes.takeLast(6).joinToString("; ")
+        val avoided = session.failedElementsBlacklist.toList().takeLast(12).joinToString(", ")
         return buildString {
             append("[CONTINUITY_BRIEF • Step #${session.stepNum} • ${elapsedMins}m elapsed]\n")
             if (doneList.isNotBlank()) append("Completed milestones: $doneList\n")
+            if (session.activeSearchQueryInSession.isNotBlank()) {
+                append("Active search query: ${session.activeSearchQueryInSession}\n")
+            }
+            if (session.lastStepVerificationSummary.isNotBlank()) {
+                append("Last step result: ${session.lastStepVerificationSummary.take(450)}\n")
+            }
             if (session.archivedProgressDigest.isNotBlank()) {
                 append("Earlier digest: ${session.archivedProgressDigest.takeLast(400)}\n")
             }
             if (recentActions.isNotBlank()) append("Recent steps: $recentActions\n")
             if (notes.isNotBlank()) append("Saved findings/memory: $notes\n")
+            if (avoided.isNotBlank()) append("Avoid failed targets: $avoided\n")
             if (session.expectedEndScreen.isNotBlank()) append("Target finish proof: ${session.expectedEndScreen.take(180)}")
         }.trim()
     }
@@ -10946,10 +11220,17 @@ class TapMindAgentService : Service() {
             return
         }
         // Guard against stale in-flight coroutines overwriting user's PAUSE or CLOSE!
-        val currentRuntimeStatus = AgentRuntimeState.state.value.status
+        val liveStateSnapshot = AgentRuntimeState.state.value
+        val currentRuntimeStatus = liveStateSnapshot.status
+        val allowIdleLiveHud = liveStateSnapshot.isFloatingListeningGlow ||
+            isListeningMic ||
+            liveStateSnapshot.isTaskLiveDuplexAudioActive ||
+            liveStateSnapshot.isTaskLiveWsConnecting ||
+            liveStateSnapshot.isTaskLiveWsConnected ||
+            liveStateSnapshot.isFloatingSkydiveActive
         if (isRunning && !isPaused &&
-            (currentRuntimeStatus == AgentRunStatus.PAUSED || currentRuntimeStatus == AgentRunStatus.IDLE) &&
-            !AgentRuntimeState.state.value.isFloatingListeningGlow
+            ((currentRuntimeStatus == AgentRunStatus.PAUSED && !isListeningMic && !liveStateSnapshot.isFloatingListeningGlow) ||
+                (currentRuntimeStatus == AgentRunStatus.IDLE && !allowIdleLiveHud))
         ) {
             return
         }

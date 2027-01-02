@@ -91,6 +91,7 @@ class OnScreenHudOverlay(
     private var isAttached = false
     private var isPillOnRightSide = false
     private var isKeyboardBarOpen = false
+    private var savedKeyboardDraftText: String = ""
 
     @Volatile
     private var shouldStayVisible = false
@@ -240,8 +241,9 @@ class OnScreenHudOverlay(
             }
         } else {
             resetActiveReplyTracking()
+            isKeyboardBarOpen = false
+            savedKeyboardDraftText = ""
         }
-        isKeyboardBarOpen = false
         rootContainer = null
         rootColumn = null
         rowContainer = null
@@ -333,6 +335,7 @@ class OnScreenHudOverlay(
 
     private fun closeKeyboardInputBar() {
         isKeyboardBarOpen = false
+        savedKeyboardDraftText = ""
         hideSoftKeyboardNow()
         keyboardEditText?.clearFocus()
         keyboardInputCard?.visibility = View.GONE
@@ -345,8 +348,13 @@ class OnScreenHudOverlay(
         preserveReplyProgress: Boolean = false
     ): Boolean {
         val wasAttached = isAttached || (container != null && (container.isAttachedToWindow || container.parent != null))
+        if (preserveReplyProgress && isKeyboardBarOpen) {
+            savedKeyboardDraftText = keyboardEditText?.text?.toString().orEmpty()
+        } else if (!preserveReplyProgress) {
+            isKeyboardBarOpen = false
+            savedKeyboardDraftText = ""
+        }
         hideSoftKeyboardNow()
-        isKeyboardBarOpen = false
         isAttached = false
         activeFlingAnimator?.cancel()
         activeFlingAnimator = null
@@ -662,6 +670,25 @@ class OnScreenHudOverlay(
             } else {
                 "Microphone live. Tap to mute live voice."
             }
+        }
+
+        if (isKeyboardBarOpen) {
+            keyboardInputCard?.visibility = View.VISIBLE
+            val edit = keyboardEditText
+            if (edit != null) {
+                if (edit.text.isNullOrEmpty() && savedKeyboardDraftText.isNotEmpty()) {
+                    edit.setText(savedKeyboardDraftText)
+                    edit.setSelection(savedKeyboardDraftText.length)
+                }
+                setOverlayWindowFocusable(true)
+                edit.post {
+                    if (isKeyboardBarOpen && isAttached) {
+                        edit.requestFocus()
+                    }
+                }
+            }
+        } else {
+            keyboardInputCard?.visibility = View.GONE
         }
 
         updateTransparentTypewriterReply(latestReplyText.trim(), latestReplySeq)
@@ -1303,6 +1330,7 @@ class OnScreenHudOverlay(
 
         val submitTypedCommand: () -> Unit = {
             val typed = keyboardEditText?.text?.toString()?.trim().orEmpty()
+            savedKeyboardDraftText = ""
             keyboardEditText?.setText("")
             closeKeyboardInputBar()
             if (typed.isNotBlank()) {
@@ -1449,6 +1477,7 @@ class OnScreenHudOverlay(
         isOrbTarget: Boolean
     ) {
         val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.coerceAtLeast(10)
+        val dragThresholdPx = if (isOrbTarget) (touchSlopPx * 1.45f).roundToInt() else touchSlopPx
         var initialWindowX = 0
         var initialWindowY = 0
         var downRawX = 0f
@@ -1512,7 +1541,7 @@ class OnScreenHudOverlay(
                     velocityTracker?.addMovement(event)
                     val dx = (event.rawX - downRawX).roundToInt()
                     val dy = (event.rawY - downRawY).roundToInt()
-                    if (!isDragging && hypot(dx.toDouble(), dy.toDouble()) > touchSlopPx) {
+                    if (!isDragging && hypot(dx.toDouble(), dy.toDouble()) > dragThresholdPx) {
                         isDragging = true
                         mainHandler.removeCallbacks(longPressRunnable)
                         v.scaleX = 1.03f

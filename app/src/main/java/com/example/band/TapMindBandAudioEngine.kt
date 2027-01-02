@@ -334,8 +334,8 @@ class TapMindBandAudioEngine(
             return result
         }
 
-        // Strict Band-Only Gate BEFORE even queueing
-        if (bandManager.findAuthorizedBluetoothOutputDevice() == null) {
+        // Strict Band-Only Gate BEFORE even queueing (Preview Emulator allowed for testing)
+        if (!bandManager.isOutputAudioPermittedNow()) {
             AgentRuntimeState.update {
                 it.copy(
                     isSpeaking = false,
@@ -452,7 +452,9 @@ class TapMindBandAudioEngine(
         if (pcmBytes.isEmpty() || AgentRuntimeState.state.value.isVoiceMuted) {
             return false
         }
-        val btDevice = bandManager.findAuthorizedBluetoothOutputDevice() ?: run {
+        val isPreviewEmu = TapMindBluetoothBandManager.isPreviewEmulatorEnvironment()
+        val btDevice = bandManager.findAuthorizedBluetoothOutputDevice()
+        if (btDevice == null && !isPreviewEmu) {
             stopLiveAudioStreamImmediately()
             AgentRuntimeState.update {
                 it.copy(
@@ -477,7 +479,9 @@ class TapMindBandAudioEngine(
                 existing = null
             }
             if (existing == null) {
-                bandManager.stopBandScoMic()
+                if (btDevice != null) {
+                    bandManager.stopBandScoMic()
+                }
                 val minBuf = AudioTrack.getMinBufferSize(
                     safeRate,
                     AudioFormat.CHANNEL_OUT_MONO,
@@ -503,13 +507,15 @@ class TapMindBandAudioEngine(
                         .build()
                 }.getOrNull()
                 if (built == null) return false
-                val routeAccepted = runCatching { built.setPreferredDevice(btDevice) }.getOrDefault(false)
-                if (!routeAccepted) {
-                    Log.w(TAG, "Live stream AudioTrack refused Bluetooth preferred device — aborting!")
-                    releaseTrackSafely(built)
-                    return false
+                if (btDevice != null) {
+                    val routeAccepted = runCatching { built.setPreferredDevice(btDevice) }.getOrDefault(false)
+                    if (!routeAccepted) {
+                        Log.w(TAG, "Live stream AudioTrack refused Bluetooth preferred device — aborting!")
+                        releaseTrackSafely(built)
+                        return false
+                    }
                 }
-                if (bandManager.findAuthorizedBluetoothOutputDevice() == null ||
+                if (!bandManager.isOutputAudioPermittedNow() ||
                     liveStreamEpoch.get() != startEpoch ||
                     AgentRuntimeState.state.value.isVoiceMuted
                 ) {
@@ -525,8 +531,10 @@ class TapMindBandAudioEngine(
                 liveStreamFramesWritten = 0L
                 built
             } else {
-                // Keep route locked strictly to authorized BT device while streaming
-                runCatching { existing.setPreferredDevice(btDevice) }
+                // Keep route locked strictly to authorized BT device when connected
+                if (btDevice != null) {
+                    runCatching { existing.setPreferredDevice(btDevice) }
+                }
                 if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) {
                     runCatching { existing.play() }
                 }
@@ -548,7 +556,7 @@ class TapMindBandAudioEngine(
         while (cursor < pcmBytes.size) {
             if (liveStreamEpoch.get() != startEpoch ||
                 AgentRuntimeState.state.value.isVoiceMuted ||
-                bandManager.findAuthorizedBluetoothOutputDevice() == null
+                !bandManager.isOutputAudioPermittedNow()
             ) {
                 stopLiveAudioStreamImmediately()
                 return false
@@ -569,7 +577,7 @@ class TapMindBandAudioEngine(
 
     /**
      * Waits for all streamed PCM frames in the current live audio turn to finish playing
-     * on the Bluetooth Smart Band before releasing the AudioTrack and reopening the mic.
+     * on the Bluetooth Smart Band (or Preview Emulator) before releasing the AudioTrack and reopening the mic.
      */
     fun finishLiveStreamTurnAndDrain(maxWaitMs: Long = 35_000L): Boolean {
         val startEpoch = liveStreamEpoch.get()
@@ -585,7 +593,7 @@ class TapMindBandAudioEngine(
         try {
             while (liveStreamEpoch.get() == startEpoch &&
                 !AgentRuntimeState.state.value.isVoiceMuted &&
-                bandManager.findAuthorizedBluetoothOutputDevice() != null &&
+                bandManager.isOutputAudioPermittedNow() &&
                 (android.os.SystemClock.uptimeMillis() - startMs) < estimatedWait
             ) {
                 val played = runCatching {
@@ -598,7 +606,7 @@ class TapMindBandAudioEngine(
             }
             if (liveStreamEpoch.get() != startEpoch ||
                 AgentRuntimeState.state.value.isVoiceMuted ||
-                bandManager.findAuthorizedBluetoothOutputDevice() == null
+                !bandManager.isOutputAudioPermittedNow()
             ) {
                 aborted = true
             } else {
@@ -663,7 +671,7 @@ class TapMindBandAudioEngine(
         bandManager.stopBandScoMic()
 
         val initialBtDevice = bandManager.findAuthorizedBluetoothOutputDevice()
-        if (initialBtDevice == null) {
+        if (initialBtDevice == null && !TapMindBluetoothBandManager.isPreviewEmulatorEnvironment()) {
             AgentRuntimeState.update {
                 it.copy(
                     isSpeaking = false,
@@ -673,7 +681,7 @@ class TapMindBandAudioEngine(
             return false
         }
 
-        // Play optional synthesized cue chime strictly on Bluetooth before speech (never phone speaker!)
+        // Play optional synthesized cue chime strictly on Bluetooth before speech (never phone speaker on real device!)
         val tone = request.tone
         var tonePlayed = false
         if (tone != null) {
@@ -702,7 +710,8 @@ class TapMindBandAudioEngine(
         // Fast 0ms RAM cache hit for static Push-to-Talk cues
         val cachedCue = staticCueWavCache[request.text]
         if (cachedCue != null) {
-            val liveBtDevice = bandManager.findAuthorizedBluetoothOutputDevice() ?: return false
+            val liveBtDevice = bandManager.findAuthorizedBluetoothOutputDevice()
+            if (liveBtDevice == null && !TapMindBluetoothBandManager.isPreviewEmulatorEnvironment()) return false
             return playPcmStrictlyOnBluetoothDevice(
                 wavBytes = cachedCue.first,
                 wavInfo = cachedCue.second,
@@ -760,7 +769,7 @@ class TapMindBandAudioEngine(
             )
             if (chunkOk) {
                 playedAnyChunk = true
-            } else if (cancelEpoch.get() != startEpoch || bandManager.findAuthorizedBluetoothOutputDevice() == null) {
+            } else if (cancelEpoch.get() != startEpoch || !bandManager.isOutputAudioPermittedNow()) {
                 break
             }
         }
@@ -809,8 +818,9 @@ class TapMindBandAudioEngine(
                     continue
                 }
 
-                // Re-verify Bluetooth Band right before playback!
-                val liveBtDevice = bandManager.findAuthorizedBluetoothOutputDevice() ?: return false
+                // Re-verify Bluetooth Band (or Preview Emulator) right before playback!
+                val liveBtDevice = bandManager.findAuthorizedBluetoothOutputDevice()
+                if (liveBtDevice == null && !TapMindBluetoothBandManager.isPreviewEmulatorEnvironment()) return false
                 val wavBytes = tempWav.readBytes()
                 val wavInfo = parseWavHeader(wavBytes) ?: continue
 
@@ -837,7 +847,7 @@ class TapMindBandAudioEngine(
             if (halves.size == 2) {
                 var anyHalfOk = false
                 for ((idx, half) in halves.withIndex()) {
-                    if (cancelEpoch.get() != startEpoch || bandManager.findAuthorizedBluetoothOutputDevice() == null) {
+                    if (cancelEpoch.get() != startEpoch || !bandManager.isOutputAudioPermittedNow()) {
                         return false
                     }
                     if (synthesizeAndPlayChunkResilient(
@@ -862,9 +872,12 @@ class TapMindBandAudioEngine(
     private fun playPcmStrictlyOnBluetoothDevice(
         wavBytes: ByteArray,
         wavInfo: ParsedWavPcm,
-        btDevice: AudioDeviceInfo,
+        btDevice: AudioDeviceInfo?,
         startEpoch: Int
     ): Boolean {
+        if (btDevice == null && !TapMindBluetoothBandManager.isPreviewEmulatorEnvironment()) {
+            return false
+        }
         val channelMask = if (wavInfo.channels >= 2) {
             AudioFormat.CHANNEL_OUT_STEREO
         } else {
@@ -898,16 +911,18 @@ class TapMindBandAudioEngine(
                 .build()
         }.getOrNull() ?: return false
 
-        // CRITICAL HARDWARE LOCK: Pin playback strictly to the Bluetooth Band device!
-        val routeAccepted = runCatching { track.setPreferredDevice(btDevice) }.getOrDefault(false)
-        if (!routeAccepted) {
-            Log.w(TAG, "AudioTrack refused Bluetooth preferred device — aborting to protect phone speaker!")
-            releaseTrackSafely(track)
-            return false
+        // CRITICAL HARDWARE LOCK: Pin playback strictly to the Bluetooth Band device on real physical devices!
+        if (btDevice != null) {
+            val routeAccepted = runCatching { track.setPreferredDevice(btDevice) }.getOrDefault(false)
+            if (!routeAccepted) {
+                Log.w(TAG, "AudioTrack refused Bluetooth preferred device — aborting to protect phone speaker!")
+                releaseTrackSafely(track)
+                return false
+            }
         }
 
         // Double check connection right before play()
-        if (bandManager.findAuthorizedBluetoothOutputDevice() == null || cancelEpoch.get() != startEpoch) {
+        if (!bandManager.isOutputAudioPermittedNow() || cancelEpoch.get() != startEpoch) {
             releaseTrackSafely(track)
             return false
         }
@@ -925,7 +940,7 @@ class TapMindBandAudioEngine(
             while (cursor < endOffset) {
                 if (cancelEpoch.get() != startEpoch ||
                     AgentRuntimeState.state.value.isVoiceMuted ||
-                    bandManager.findAuthorizedBluetoothOutputDevice() == null
+                    !bandManager.isOutputAudioPermittedNow()
                 ) {
                     Log.w(TAG, "Mid-speech abort (muted/cancelled/Band disconnected)")
                     return false
@@ -944,7 +959,7 @@ class TapMindBandAudioEngine(
             var abortedMidDrain = false
             while (cancelEpoch.get() == startEpoch &&
                 !AgentRuntimeState.state.value.isVoiceMuted &&
-                bandManager.findAuthorizedBluetoothOutputDevice() != null &&
+                bandManager.isOutputAudioPermittedNow() &&
                 (android.os.SystemClock.uptimeMillis() - drainStartMs) < maxDrainMs
             ) {
                 val playedFrames = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(totalFramesWritten.toLong())
@@ -955,7 +970,7 @@ class TapMindBandAudioEngine(
             }
             if (cancelEpoch.get() != startEpoch ||
                 AgentRuntimeState.state.value.isVoiceMuted ||
-                bandManager.findAuthorizedBluetoothOutputDevice() == null
+                !bandManager.isOutputAudioPermittedNow()
             ) {
                 abortedMidDrain = true
             } else {

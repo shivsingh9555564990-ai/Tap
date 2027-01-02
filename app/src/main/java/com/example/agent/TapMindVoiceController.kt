@@ -153,13 +153,20 @@ class TapMindVoiceController(private val context: Context) {
         return standard to false
     }
 
+    private fun isLocalTtsSuppressedNow(): Boolean {
+        val st = AgentRuntimeState.state.value
+        return st.isVoiceMuted ||
+            st.activeAppMode == TapMindAppMode.TASK_MODE ||
+            st.isTaskLiveDuplexAudioActive
+    }
+
     /**
      * Speaks Devanagari Hindi strictly on the connected Bluetooth Smart Band (non-blocking queue).
-     * Never plays through the phone speaker.
+     * Never plays through the phone speaker. Suppressed in Task Mode so only server audio plays.
      */
     fun speakDevanagariNonBlocking(devanagariText: String, flushQueue: Boolean = false) {
         val cleanText = normalizeToClearDevanagariSpeech(devanagariText)
-        if (cleanText.isBlank() || AgentRuntimeState.state.value.isVoiceMuted) {
+        if (cleanText.isBlank() || isLocalTtsSuppressedNow()) {
             return
         }
         bandAudioEngine.enqueueNonBlocking(
@@ -178,7 +185,7 @@ class TapMindVoiceController(private val context: Context) {
         } else {
             normalizeToClearDevanagariSpeech(text)
         }
-        if (cleanText.isBlank() || AgentRuntimeState.state.value.isVoiceMuted) return
+        if (cleanText.isBlank() || isLocalTtsSuppressedNow()) return
         bandAudioEngine.enqueueNonBlocking(cleanText = cleanText, flushQueue = flushQueue, languageTag = languageTag)
     }
 
@@ -186,7 +193,7 @@ class TapMindVoiceController(private val context: Context) {
      * Suspends until all queued Smart Band voice utterances finish playing.
      */
     suspend fun awaitSpeakingComplete() {
-        if (AgentRuntimeState.state.value.isVoiceMuted) return
+        if (isLocalTtsSuppressedNow()) return
         bandAudioEngine.awaitSpeakingComplete()
     }
 
@@ -203,7 +210,7 @@ class TapMindVoiceController(private val context: Context) {
         } else {
             normalizeToClearDevanagariSpeech(devanagariText)
         }
-        if (cleanText.isBlank() || AgentRuntimeState.state.value.isVoiceMuted) {
+        if (cleanText.isBlank() || isLocalTtsSuppressedNow()) {
             return false
         }
         return bandAudioEngine.speakAndWait(
@@ -225,12 +232,12 @@ class TapMindVoiceController(private val context: Context) {
      * Plays a synthesized cue chime strictly on the connected Bluetooth device (never phone speaker).
      */
     fun playBandToneNonBlocking(tone: BandCueTone, flushQueue: Boolean = false) {
-        if (AgentRuntimeState.state.value.isVoiceMuted) return
+        if (isLocalTtsSuppressedNow()) return
         bandAudioEngine.enqueueToneNonBlocking(tone = tone, flushQueue = flushQueue)
     }
 
     suspend fun playBandToneAndWait(tone: BandCueTone, flushQueue: Boolean = false): Boolean {
-        if (AgentRuntimeState.state.value.isVoiceMuted) return false
+        if (isLocalTtsSuppressedNow()) return false
         return bandAudioEngine.playToneAndWait(tone = tone, flushQueue = flushQueue)
     }
 
@@ -239,7 +246,7 @@ class TapMindVoiceController(private val context: Context) {
         devanagariText: String,
         flushQueue: Boolean = false
     ) {
-        if (AgentRuntimeState.state.value.isVoiceMuted) return
+        if (isLocalTtsSuppressedNow()) return
         val cleanText = normalizeToClearDevanagariSpeech(devanagariText)
         bandAudioEngine.enqueueNonBlocking(
             cleanText = cleanText,
@@ -254,7 +261,7 @@ class TapMindVoiceController(private val context: Context) {
         devanagariText: String,
         flushQueue: Boolean = false
     ): Boolean {
-        if (AgentRuntimeState.state.value.isVoiceMuted) return false
+        if (isLocalTtsSuppressedNow()) return false
         val cleanText = normalizeToClearDevanagariSpeech(devanagariText)
         return bandAudioEngine.speakAndWait(
             cleanText = cleanText,

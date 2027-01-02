@@ -244,11 +244,18 @@ class GeminiMaleVoiceTtsEngine private constructor(
         speakMessage(messageId, rawText)
     }
 
+    private fun isTaskModeServerAudioActive(): Boolean {
+        val st = com.example.agent.AgentRuntimeState.state.value
+        return st.activeAppMode == com.example.agent.TapMindAppMode.TASK_MODE ||
+            st.isTaskLiveDuplexAudioActive
+    }
+
     fun speakMessage(
         messageId: Long,
         rawText: String,
         allowPhoneSpeakerFallback: Boolean = false
     ) {
+        if (isTaskModeServerAudioActive()) return
         val cleaned = cleanTextForNaturalSpeech(rawText)
         if (cleaned.isBlank()) return
 
@@ -257,7 +264,9 @@ class GeminiMaleVoiceTtsEngine private constructor(
 
         val bandSnapshot = bandManager.refreshState()
         val preferredBtDevice = bandManager.findAuthorizedBluetoothOutputDevice()
-        if (!allowPhoneSpeakerFallback && bandSnapshot.hardwareLockEnabled && preferredBtDevice == null) {
+        val effectiveAllowFallback = allowPhoneSpeakerFallback ||
+            com.example.band.TapMindBluetoothBandManager.isPreviewEmulatorEnvironment()
+        if (!effectiveAllowFallback && bandSnapshot.hardwareLockEnabled && preferredBtDevice == null) {
             _state.value = MaleVoicePlaybackState(
                 activeMessageId = messageId,
                 isLoading = false,
@@ -317,8 +326,8 @@ class GeminiMaleVoiceTtsEngine private constructor(
                         messageId = messageId,
                         chunkText = chunk,
                         liveBt = liveBt,
-                        hardwareLocked = bandSnapshot.hardwareLockEnabled,
-                        allowDefaultFallbackVoice = allowPhoneSpeakerFallback,
+                        hardwareLocked = bandSnapshot.hardwareLockEnabled && !effectiveAllowFallback,
+                        allowDefaultFallbackVoice = effectiveAllowFallback,
                         myEpoch = myEpoch
                     )
 
@@ -362,6 +371,7 @@ class GeminiMaleVoiceTtsEngine private constructor(
     }
 
     suspend fun speakFloatingOrbReplyAndWait(rawText: String): Boolean {
+        if (isTaskModeServerAudioActive()) return false
         val cleaned = cleanTextForNaturalSpeech(rawText)
         if (cleaned.isBlank()) return false
 
@@ -426,6 +436,7 @@ class GeminiMaleVoiceTtsEngine private constructor(
      * Falls back cleanly to default Hindi/system Android TTS if no strict male voice tag is present.
      */
     suspend fun speakCriticalAssistPromptAndWait(rawText: String): Boolean {
+        if (isTaskModeServerAudioActive()) return false
         val cleaned = cleanTextForNaturalSpeech(rawText)
         if (cleaned.isBlank()) return false
 
@@ -492,6 +503,7 @@ class GeminiMaleVoiceTtsEngine private constructor(
         rawText: String,
         allowPhoneSpeakerFallback: Boolean = true
     ) {
+        if (isTaskModeServerAudioActive()) return
         val cleaned = cleanTextForNaturalSpeech(rawText)
         if (cleaned.isBlank()) return
         val bandSnapshot = bandManager.refreshState()
