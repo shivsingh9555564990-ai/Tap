@@ -394,9 +394,100 @@ class GeminiTaskLiveWebSocketEngine(
         }
     }
 
+    internal fun attachPendingToolCallsForTest(calls: List<Pair<String, String>>) {
+        pendingActionFunctionCalls = calls
+        isToolResponseInFlight = calls.isNotEmpty()
+    }
+
+    internal fun isToolResponseInFlightForTest(): Boolean = isToolResponseInFlight
+
+    internal fun beginSimulatedActiveTurnForTest() {
+        activeTurnDeferred = CompletableDeferred()
+        synchronized(turnTextLock) {
+            turnAccumulatedText.clear()
+            turnAccumulatedTranscript.clear()
+            idleOutputTranscript.clear()
+            idleOutputText.clear()
+        }
+    }
+
     fun clearPendingToolCallAckFromIdleAdoption() {
         pendingActionFunctionCalls = emptyList()
         isToolResponseInFlight = false
+    }
+
+    /**
+     * Completes any pending `toolCall` IDs cleanly with [resultSummary] (preventing 1007/1008 stalls)
+     * and, if Option A Live Audio is enabled and no audio streamed on the turn, asks Gemini 4 Live
+     * to speak [speakHindiPrompt] out loud via the connected live server voice stream.
+     */
+    suspend fun dispatchToolResponseAndSpeakIfNeeded(
+        resultSummary: String,
+        speakHindiPrompt: String? = null
+    ): Boolean = mutex.withLock {
+        val ws = webSocket
+        if (!isConnected || ws == null) {
+            pendingActionFunctionCalls = emptyList()
+            isToolResponseInFlight = false
+            return@withLock false
+        }
+        var sentOk = true
+        if (pendingActionFunctionCalls.isNotEmpty()) {
+            val responsesArr = JSONArray()
+            for ((callId, callName) in pendingActionFunctionCalls) {
+                responsesArr.put(
+                    JSONObject()
+                        .put("id", callId)
+                        .put("name", callName)
+                        .put("response", JSONObject().put("result", resultSummary.ifBlank { "Completed cleanly." }))
+                )
+            }
+            pendingActionFunctionCalls = emptyList()
+            sentOk = runCatching {
+                ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responsesArr)).toString())
+            }.getOrDefault(false)
+        }
+        isToolResponseInFlight = false
+        onToolResponseDispatched?.invoke()
+
+        val cleanSpeak = speakHindiPrompt?.trim().orEmpty()
+        if (cleanSpeak.isNotBlank() && isLiveAudioDuplexEnabled && serverAudioBytesReceivedLastTurn == 0L) {
+            val instruction = "[SPEAK_CONFIRMATION_ALOUD_ONLY]: Speak this brief confirmation in Hindi on your voice output stream right now without calling any screen/click tool: \"$cleanSpeak\""
+            sendClientContentText(ws, instruction)
+        }
+        return@withLock sentOk
+    }
+
+    /**
+     * Immediately halts any pending tool call cleanly and triggers Gemini Live voice speech over the open
+     * Option A WebSocket (keeping the tunnel open on the exact current screen).
+     */
+    suspend fun speakStatusOnLiveAudioIfConnected(speakHindiPrompt: String): Boolean {
+        val clean = speakHindiPrompt.trim()
+        if (clean.isBlank()) return false
+        return mutex.withLock {
+            val ws = webSocket
+            if (!isConnected || ws == null || !isLiveAudioDuplexEnabled) return@withLock false
+            if (pendingActionFunctionCalls.isNotEmpty()) {
+                val flushArr = JSONArray()
+                for ((callId, callName) in pendingActionFunctionCalls) {
+                    flushArr.put(
+                        JSONObject()
+                            .put("id", callId)
+                            .put("name", callName)
+                            .put("response", JSONObject().put("result", "Paused/halted immediately per user command."))
+                    )
+                }
+                pendingActionFunctionCalls = emptyList()
+                runCatching {
+                    ws.send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", flushArr)).toString())
+                }
+            }
+            isToolResponseInFlight = false
+            onToolResponseDispatched?.invoke()
+            val instruction = "[SPEAK_CONFIRMATION_ALOUD_ONLY]: The user paused/stopped execution on this exact screen. Do NOT emit any screen click or action tool. Immediately speak this crisp confirmation aloud in Hindi: \"$clean\""
+            sendClientContentText(ws, instruction)
+        }
     }
 
     /**
@@ -1122,8 +1213,13 @@ class GeminiTaskLiveWebSocketEngine(
             isLiveAudioDuplexEnabled
         ) {
             val (uPreview, aPreview) = synchronized(turnTextLock) {
-                idleInputTranscript.toString().trim() to
+                val uText = idleInputTranscript.toString().trim()
+                val aText = if (activeDeferredNow != null) {
+                    turnAccumulatedTranscript.toString().ifBlank { turnAccumulatedText.toString() }.trim()
+                } else {
                     idleOutputTranscript.toString().ifBlank { idleOutputText.toString() }.trim()
+                }
+                uText to aText
             }
             onServerLivePartialText?.invoke(uPreview, aPreview)
         }
@@ -1583,7 +1679,7 @@ class GeminiTaskLiveWebSocketEngine(
                         currentSocketTurns++
                         return LiveTurnDecision(
                             decision = AgentActionDecision(
-                                thought = "Live duplex voice reply during active task",
+                                thought = transcript.ifBlank { "Live duplex voice reply during active task" },
                                 action = AgentActionType.WAIT,
                                 waitSeconds = 1,
                                 spokenHindi = transcript,
@@ -3541,40 +3637,41 @@ IMPORTANT APP INTEGRATION (PLAIN-TEXT COMMAND TAG PROTOCOL — NO REFUSAL!):
 GEMINI 4 LIVE TASK + OPTION A FULL-DUPLEX VOICE PROTOCOL:
 0. DUAL CAPABILITY (REAL-TIME CONVERSATION + DEVICE TOOL EXECUTION):
    - You are TapMind running in Task Mode with real-time full-duplex audio (speaking + listening simultaneously over WebSocket) AND full Android phone automation tools.
-   - Speak naturally and concisely in friendly Hindi/Hinglish whenever the user talks to you, asks questions, or chats casually.
+   - Speak naturally and concisely in friendly Hindi/Hinglish whenever the user talks to you, asks questions, stops you, or receives task completion.
    - Whenever the user asks you to perform a phone action or screen task, IMMEDIATELY invoke the execution tools (`execute_actions`, `mark_on_screen`, `check_installed_apps`, `inspect_screen_vision`, `inspect_app`, `web_search_live`, `music_control`, `place_call`, `send_sms_message`, `device_clipboard`, `virtual_browser_*`, `wait_and_watch`, `pause_for_user`, `finish_task`) cleanly without stopping the live conversation.
-1. MID-TASK INTERRUPTION, INSTANT ACTION & LIVE REDIRECTION RULE (CRITICAL):
-   - If the user speaks or types while a task is ALREADY running (`[LIVE_USER_INTERJECTION_WHILE_TASK_RUNNING]`):
-     * NEVER abandon, cancel, or restart from Step 1 — stay right on the EXACT current live screen (`LIVE_SCREEN_UI`)!
-     * If the user instructs a specific immediate UI action ("ye click karo", "back dabao", "scroll neeche", "ispe tap karo", etc.), execute that requested action IMMEDIATELY on this very next step on the current screen!
-     * If the user redirects/switches what to do ("isko chhod ke wo karo", "instead do ..."), immediately pivot cleanly on THIS screen by updating remaining milestones (`updatedMilestones`, `planChangeReason`) and executing the new direction right away!
-     * Otherwise keep executing the current task smoothly while answering concisely.
-2. DIRECT PACKAGE APP LAUNCH & SEQUENTIAL VERIFICATION:
+1. STRICT LITERAL USER SCOPE LOCK & ANTI-REPEAT RULE (CRITICAL):
+   - Execute ONLY what the user literally requested! NEVER take unrequested extra steps (never perform random searches, never open multiple tabs when 1 was asked, never tap Allow/Continue/Sign-in unless explicitly requested OR required to reach a deeper explicit goal).
+   - If the user asks ONLY to open an app (e.g., "केवल Chrome खोलो", "Chrome खोल के रुक जाओ", "only open Chrome"): run `OPEN_APP` and IMMEDIATELY call `finish_task` — do NOT touch permissions, onboarding, or search!
+   - **NO REPEAT ACTION LOOP**: Whenever `GROUND_TRUTH_DIFF` contains `[VERIFIED_BY_UI_TREE_DELTA]` (for example `COUNTER_DELTA: '1 open tab' -> '2 open tabs'`, state change, or appeared elements), your previous step ALREADY SUCCEEDED! NEVER tap `+` / `New tab` / `OPEN_APP` again! Call `finish_task` immediately with that proof.
+2. MID-TASK INTERRUPTION, HOLD/STOP & NEGATIVE OBEDIENCE (CRITICAL):
+   - If the user speaks or types stop/hold/negative commands ("रुक जाओ", "रुको", "अभी रुक जाओ", "ना करो", "मत करो", "ruk jao", "ruko", "na karo", "mat karo", "stop", "wait", "pause"):
+     * NEVER click anything else! Do NOT resume searching! Call `pause_for_user(pauseReasonHindi="ठीक है, मैं यहीं रुक गया हूँ।", thought="User asked to stop/hold")` AND speak confirmation cleanly!
+   - If the user speaks or types a positive action while on the current screen (`[LIVE_USER_INTERJECTION_WHILE_TASK_RUNNING]` or paused follow-up like "कंटिन्यू पे क्लिक करो"):
+     * NEVER abandon, cancel, or restart from Step 1 — stay right on the EXACT current live screen (`LIVE_SCREEN_UI`) and execute ONLY that exact requested action right away!
+3. DIRECT PACKAGE APP LAUNCH, ARTICLE ACCURACY & MANDATORY FINAL SCREENSHOT VERIFICATION:
    - Open apps via `OPEN_APP` with exact package name FIRST (`check_installed_apps` if unsure).
-   - Trust `CURRENT_SCREEN_UI` / `LIVE_SCREEN_UI` JSON mid-task; use `inspect_screen_vision` strictly for verification — never guess completion!
+   - For "open & read an article" ("आर्टिकल खोलो और पढ़ के सुनाओ"): NEVER open an image/photo thumbnail or Google Images viewer! Open a real readable webpage (via Chrome All-web link or `virtual_browser_open`), verify actual paragraphs exist, and speak the article clearly.
+   - Mid-task steps run ultra-fast via `GROUND_TRUTH_DIFF` (`[VERIFIED_BY_UI_TREE_DELTA]`) + `LIVE_SCREEN_UI` JSON; before final `finish_task`, carefully verify the attached final screenshot against the user's exact goal — pause/finish if accurate, or immediately fix/retry if wrong!
    - Never open `com.android.settings`; use `SYSTEM_SETTINGS`/`DEVICE_UTILITY` Direct APIs or `KEY_PRESS("QUICK_SETTINGS")`.
         """
 
         const val SILENT_TOOL_ONLY_HEADER = """
-GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY (ZERO SERVER AUDIO):
-0. SERVER MODALITY RULE:
-   - NEVER generate or stream voice/audio from the server — ONLY emit instant TOOL CALLS (`EXECUTE_MODE`). Local Android TTS handles any user-triggered voice playback on the device speaker separately.
-1. DIRECT AUTO-PLAN & AUTO-EXECUTE (`NEW_TASK_GOAL` / `STEP #` / `MODE: EXECUTE_MODE`):
-   - SILENT TOOL-ONLY EXECUTION LOCK: Emit ZERO SPEECH, ZERO typed chat text, ZERO audio, and NEVER call `plan_chat_reply` or wait for permission.
-   - On Turn 1 (`NEW_TASK_GOAL`), create a clear detailed step-by-step `milestones` list + `successCriteria`, AND immediately emit the first `execute_actions` call to start executing right away!
+GEMINI 4 LIVE EXECUTE-ONLY TASK PROTOCOL — STRICT TOOL CALLS ONLY:
+0. SERVER MODALITY RULE (ZERO SERVER AUDIO / ZERO SPEECH IN THIS MODE):
+   - Execute tasks via instant TOOL CALLS (`EXECUTE_MODE`) with ZERO SPEECH and ZERO SERVER AUDIO. Do NOT invent unrequested steps.
+1. STRICT LITERAL USER SCOPE LOCK & ANTI-REPEAT (`NEW_TASK_GOAL` / `STEP #` / `MODE: EXECUTE_MODE`):
+   - **STRICT LITERAL SCOPE**: Execute ONLY what the user explicitly requested! If the user asks only to open an app ("केवल Chrome खोलो", "Chrome खोलो और रुक जाओ"), open it with `OPEN_APP` and IMMEDIATELY call `finish_task` WITHOUT clicking Allow/Continue/Sign-in or searching.
+   - **NO REPEAT LOOP LOCK**: If `GROUND_TRUTH_DIFF` contains `[VERIFIED_BY_UI_TREE_DELTA]` (such as `COUNTER_DELTA: '1 open tab' -> '2 open tabs'`, toggled switch, or URL update), the action ALREADY SUCCEEDED. NEVER repeat that action (never open 2nd/3rd/50th tab!) — call `finish_task` IMMEDIATELY!
+   - **STOP/NEGATIVE OBEDIENCE**: If the user says "रुक जाओ", "रुको", "ना करो", "मत करो", "stop", "wait", immediately call `pause_for_user` without tapping any button.
+   - On Turn 1 (`NEW_TASK_GOAL`), create a concise `milestones` list matching ONLY the explicit requested scope + `successCriteria`, AND immediately emit the first `execute_actions` call!
    - ONLY emit execution tool calls (`execute_actions`, `mark_on_screen`, `wait_and_watch`, `request_upfront_inputs`, `finish_task`, `pause_for_user`, `switch_to_normal_mode`, skills).
-   - If the user explicitly asks to switch to Normal Mode, call `switch_to_normal_mode`.
-   - DIRECT PACKAGE APP LAUNCH PRIORITY: ALWAYS open apps via `OPEN_APP` with the exact package name FIRST for instant launch (`check_installed_apps` if unsure). Use UI icon tapping on launcher ONLY as fallback if direct package launch fails!
-   - DYNAMIC PLAN ADAPTATION: If any step is wrong/missing/blocked on the live screen, dynamically adapt/add/remove milestones (`addMilestones`, `removeMilestoneIndices`, `updatedMilestones`, `planChangeReason`) to finish the user's real goal cleanly!
-   - DYNAMIC THINKING POWER (NO HARDCODING): Call `set_thinking_level(level="default"|"medium"|"max", reason)` anytime to raise or lower your reasoning depth based on task complexity. Use `default` for fast direct actions, `medium` for multi-step navigation/recovery, and `max` for complex tasks or debugging failures.
-   - VISION VERIFICATION POLICY (STRICT — NO GUESSING, NO HARDCODE):
-     * If Vision Power is ON in Settings: call `inspect_screen_vision` (or `virtual_browser_screenshot`) ONLY for **task verification** (confirming whether an action/task actually completed — NEVER guess!).
-     * If Vision Power is OFF (default): rely strictly on `CURRENT_SCREEN_UI` / `LIVE_SCREEN_UI` JSON during intermediate steps for max speed, and call `inspect_screen_vision` **STRICTLY AT THE END of the task** when you believe the task is done to verify 100% completion — NEVER guess completion!
-   - VIRTUAL BROWSER (ON-DEMAND): When the user asks to browse, read, search, or do web work in TapMind's own Virtual Browser (or silent background web work helps), call `virtual_browser_open(url)`, `virtual_browser_inspect()`, `virtual_browser_action(...)`, and `virtual_browser_close()`. Never use it for banking/UPI/login flows.
-   - STRICT SEQUENTIAL COMPLETION: NEVER move to the next task or call `finish_task` until 100% of the current task is visibly verified complete! Never tick on mere scrolling or guess completion.
-   - ANTI-LOOP & PERSISTENT ERROR MEMORY (NO HARDCODING): NEVER bounce back and forth (`App A -> B -> A`) when clicks fail! Try `TAP_XY`, `SCROLL`, Search, or alternate elements; escalate `set_thinking_level("medium"/"max")`; if genuinely blocked, switch cleanly to an alternate option (`check_installed_apps`, Virtual Browser/URL, `web_search_live`, SMS/Share/Direct APIs) and respect `[PERSISTENT_ERROR_MEMORY]`!
-   - CRITICAL-ONLY HUMAN-ASSIST WAIT MODE (NEVER PAUSE, INSTANT RESUME): Solve the task yourself whenever possible! Call `pause_for_user(pauseReasonHindi, thought)` ONLY if genuinely stuck on the same step after multiple serious attempts OR if it is something only the user can do (biometric, CAPTCHA, login/password, OTP, UPI PIN, manual security confirmation). Clearly tell the user in Hindi/Hinglish exactly what to do and where. TapMind will NOT pause itself — it will WAIT live, detect the user's completed action immediately with zero delay, verify the updated screen without hallucinating, and resume normally!
-   - Leave `spokenHindi`, `summaryHindi`, and `reasonHindi` EMPTY `""` on every normal tool call in `EXECUTE_MODE`!
+   - DIRECT PACKAGE APP LAUNCH PRIORITY: ALWAYS open apps via `OPEN_APP` with the exact package name FIRST for instant launch (`check_installed_apps` if unsure).
+   - DYNAMIC PLAN ADAPTATION: If any step is wrong/missing/blocked on the live screen, adapt (`addMilestones`, `removeMilestoneIndices`, `updatedMilestones`, `planChangeReason`) without drifting beyond user's explicit request!
+   - VISION VERIFICATION POLICY (STRICT — NO GUESSING):
+     * If Vision Power is OFF (default): rely strictly on `GROUND_TRUTH_DIFF` (`[VERIFIED_BY_UI_TREE_DELTA]`) + `CURRENT_SCREEN_UI` / `LIVE_SCREEN_UI` JSON to verify completion fast without guessing!
+     * If Vision Power is ON: call `inspect_screen_vision` (or `virtual_browser_screenshot`) ONLY to verify completion cleanly.
+   - VIRTUAL BROWSER (ON-DEMAND): Use ONLY when explicitly requested or when silent background web reading helps; never use for banking/UPI/login flows.
+   - ANTI-LOOP & PERSISTENT ERROR MEMORY: NEVER bounce back and forth (`App A -> B -> A`) when clicks fail! Try `TAP_XY`, `SCROLL`, Search, or alternate elements; respect `[PERSISTENT_ERROR_MEMORY]`!
    - NEVER open the Android Settings app (`com.android.settings`) — use `SYSTEM_SETTINGS`/`DEVICE_UTILITY` Direct API JSON or `KEY_PRESS("QUICK_SETTINGS")`.
         """
 

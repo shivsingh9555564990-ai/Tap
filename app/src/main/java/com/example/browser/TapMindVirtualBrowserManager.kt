@@ -498,6 +498,15 @@ class TapMindVirtualBrowserManager private constructor(context: Context) {
             )
         }
 
+        val rawHtml = parsed?.optString("rawHtml").orEmpty()
+        val readability = if (rawHtml.isNotBlank()) {
+            withContext(Dispatchers.Default) {
+                com.example.agent.ExternalVisualAndArticleEngine.extractReadableArticleFromHtml(rawHtml, url)
+            }
+        } else {
+            null
+        }
+
         val outJson = JSONObject().apply {
             put("status", "ok")
             put("actionNote", actionNote)
@@ -505,6 +514,14 @@ class TapMindVirtualBrowserManager private constructor(context: Context) {
             put("title", title)
             put("canGoBack", wv.canGoBack())
             if (warning.isNotBlank()) put("warning", warning)
+            if (readability != null) {
+                put("isRealArticle", readability.isRealArticle)
+                put("articleWordCount", readability.totalWordCount)
+                put("articleReason", readability.reason)
+                if (readability.voiceSummaryText.isNotBlank()) {
+                    put("articleVoiceSummary", readability.voiceSummaryText.take(2600))
+                }
+            }
             if (parsed != null) {
                 put("scroll", parsed.optJSONObject("scroll") ?: JSONObject())
                 put("readableText", parsed.optString("readableText"))
@@ -624,10 +641,11 @@ class TapMindVirtualBrowserManager private constructor(context: Context) {
                             vh: Math.round(window.innerHeight || 0)
                         },
                         readableText: bodyText.slice(0, 3500),
+                        rawHtml: (document.documentElement ? (document.documentElement.outerHTML || '').slice(0, 120000) : ''),
                         elements: elems
                     });
                 } catch (e) {
-                    return JSON.stringify({url: window.location.href || '', title: document.title || '', warning: '', readableText: '', elements: []});
+                    return JSON.stringify({url: window.location.href || '', title: document.title || '', warning: '', readableText: '', rawHtml: '', elements: []});
                 }
             })();
         """.trimIndent()

@@ -9,6 +9,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.util.Log
 import com.example.agent.AgentRuntimeState
 import com.example.agent.PermissionUtils
+import com.example.agent.TapMindAppMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,12 +39,20 @@ class TaskLiveAudioDuplexController(
     private val bandManager: TapMindBluetoothBandManager,
     private val bandAudioEngine: TapMindBandAudioEngine,
     private val isSocketReadyToSendAudio: () -> Boolean,
-    private val onSendMicPcmChunk: (ByteArray) -> Boolean
+    private val onSendMicPcmChunk: (ByteArray) -> Boolean,
+    private val onMicCaptureStateChanged: ((isOpen: Boolean) -> Unit)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val isActiveSession = AtomicBoolean(false)
     private val isAiSpeakingOrDraining = AtomicBoolean(false)
+    private val isMicCurrentlyCapturing = AtomicBoolean(false)
+
+    @Volatile
+    private var lastServerAudioChunkAtMs: Long = 0L
+
+    @Volatile
+    private var drainWatchdogJob: Job? = null
 
     @Volatile
     private var micJob: Job? = null
@@ -70,9 +79,12 @@ class TaskLiveAudioDuplexController(
     fun stopSession() {
         isActiveSession.set(false)
         isAiSpeakingOrDraining.set(false)
+        drainWatchdogJob?.cancel()
+        drainWatchdogJob = null
         stopMicLoopAndReleaseRecorder()
         bandAudioEngine.stopLiveAudioStreamImmediately()
         clearPendingPcmBuffer()
+        notifyMicCaptureState(isOpen = false)
         AgentRuntimeState.update {
             it.copy(
                 isTaskLiveDuplexAudioActive = false,
@@ -89,6 +101,7 @@ class TaskLiveAudioDuplexController(
      */
     fun onIncomingServerPcmChunk(pcmBytes: ByteArray, sampleRate: Int) {
         if (!isActiveSession.get() || pcmBytes.isEmpty()) return
+        lastServerAudioChunkAtMs = System.currentTimeMillis()
         if (!isAiSpeakingOrDraining.getAndSet(true)) {
             AgentRuntimeState.update {
                 it.copy(
@@ -99,17 +112,38 @@ class TaskLiveAudioDuplexController(
             // Instant speak-time mic auto-close
             stopMicLoopAndReleaseRecorder()
             clearPendingPcmBuffer()
+            notifyMicCaptureState(isOpen = false)
+            scheduleAudioDrainWatchdog()
         }
         bandAudioEngine.writeLiveStreamPcmChunk(pcmBytes = pcmBytes, sampleRate = sampleRate)
     }
 
+    private fun scheduleAudioDrainWatchdog() {
+        drainWatchdogJob?.cancel()
+        drainWatchdogJob = scope.launch {
+            while (isActive && isActiveSession.get() && isAiSpeakingOrDraining.get()) {
+                delay(550L)
+                val idleSinceLastChunk = System.currentTimeMillis() - lastServerAudioChunkAtMs
+                if (idleSinceLastChunk >= 1_650L && isAiSpeakingOrDraining.get()) {
+                    // Fail-safe: if turnComplete was skipped during toolCall or socket handoff,
+                    // drain audio cleanly and auto-reopen permanent mic in TASK_MODE.
+                    onServerAudioTurnComplete()
+                    break
+                }
+            }
+        }
+    }
+
     /**
      * Called on `turnComplete` once AI audio stream ends. Drains the Bluetooth Band AudioTrack
-     * cleanly, then automatically re-opens the microphone if not muted by user.
+     * cleanly, then automatically re-opens the microphone if in TASK_MODE and not muted by user.
      */
     fun onServerAudioTurnComplete() {
         if (!isActiveSession.get()) return
+        drainWatchdogJob?.cancel()
+        drainWatchdogJob = null
         if (!isAiSpeakingOrDraining.get()) {
+            AgentRuntimeState.setTaskLiveAiStreamingAudio(false)
             syncMicCaptureGate()
             return
         }
@@ -127,6 +161,8 @@ class TaskLiveAudioDuplexController(
     }
 
     fun onServerInterruptedOrCancelled() {
+        drainWatchdogJob?.cancel()
+        drainWatchdogJob = null
         bandAudioEngine.stopLiveAudioStreamImmediately()
         isAiSpeakingOrDraining.set(false)
         AgentRuntimeState.setTaskLiveAiStreamingAudio(false)
@@ -153,6 +189,13 @@ class TaskLiveAudioDuplexController(
         }
     }
 
+    private fun notifyMicCaptureState(isOpen: Boolean) {
+        val prev = isMicCurrentlyCapturing.getAndSet(isOpen)
+        if (prev != isOpen) {
+            onMicCaptureStateChanged?.invoke(isOpen)
+        }
+    }
+
     fun syncMicCaptureGate() {
         if (shouldMicBeOpenNow()) {
             startMicLoopIfNeeded()
@@ -161,6 +204,7 @@ class TaskLiveAudioDuplexController(
             if (AgentRuntimeState.state.value.isTaskLiveMicMuted || isAiSpeakingOrDraining.get()) {
                 AgentRuntimeState.update { it.copy(isFloatingListeningGlow = false) }
             }
+            notifyMicCaptureState(isOpen = false)
         }
     }
 
@@ -169,12 +213,13 @@ class TaskLiveAudioDuplexController(
         val bandUnlocked = bandManager.refreshState().isAppUnlockedForBand
         val micPermGranted = PermissionUtils.isMicrophonePermissionGranted(context.applicationContext)
         return shouldOpenTaskLiveMic(
+            isTaskModeActive = st.activeAppMode == TapMindAppMode.TASK_MODE,
             isDuplexSessionActive = isActiveSession.get(),
             isBandUnlocked = bandUnlocked,
             hasMicPermission = micPermGranted,
             isMicMutedByUser = st.isTaskLiveMicMuted,
             isAiStreamingOrPlaying = isAiSpeakingOrDraining.get() || st.isTaskLiveAiStreamingAudio,
-            isOtherCaptureBusy = st.isRecordingLecture || st.isListeningVoice
+            isOtherCaptureBusy = st.isRecordingLecture || st.isListeningVoice || st.isWakeWordListening
         )
     }
 
@@ -188,58 +233,88 @@ class TaskLiveAudioDuplexController(
             if (waitRemaining > 0L) {
                 delay(waitRemaining)
             }
-            if (!isActive || !shouldMicBeOpenNow()) return@launch
+            var initFailureCount = 0
+            while (isActive && shouldMicBeOpenNow()) {
+                val minBuf = AudioRecord.getMinBufferSize(
+                    INPUT_SAMPLE_RATE_HZ,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(INPUT_CHUNK_BYTES * 2)
 
-            val minBuf = AudioRecord.getMinBufferSize(
-                INPUT_SAMPLE_RATE_HZ,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(INPUT_CHUNK_BYTES * 2)
+                val recorder = createRecorderWithEchoGuard(minBuf)
+                if (recorder == null) {
+                    initFailureCount++
+                    val backoffMs = (240L * initFailureCount).coerceAtMost(900L)
+                    Log.w(TAG, "AudioRecord unavailable for Task Live Mic (attempt $initFailureCount); auto-retrying in ${backoffMs}ms")
+                    notifyMicCaptureState(isOpen = false)
+                    delay(backoffMs)
+                    continue
+                }
 
-            val recorder = createRecorderWithEchoGuard(minBuf) ?: run {
-                Log.w(TAG, "Unable to initialize AudioRecord for Task Live Mic")
-                AgentRuntimeState.update { it.copy(isFloatingListeningGlow = false) }
-                return@launch
-            }
-            activeAudioRecord = recorder
-            runCatching { recorder.startRecording() }.onFailure { err ->
-                Log.w(TAG, "AudioRecord startRecording failed: ${err.message}")
-                releaseRecorder(recorder)
-                return@launch
-            }
+                activeAudioRecord = recorder
+                val startedOk = runCatching { recorder.startRecording() }.isSuccess
+                if (!startedOk || recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    initFailureCount++
+                    val backoffMs = (240L * initFailureCount).coerceAtMost(900L)
+                    Log.w(TAG, "AudioRecord startRecording failed (attempt $initFailureCount); auto-retrying in ${backoffMs}ms")
+                    releaseRecorder(recorder)
+                    if (activeAudioRecord === recorder) activeAudioRecord = null
+                    notifyMicCaptureState(isOpen = false)
+                    delay(backoffMs)
+                    continue
+                }
 
-            if (AgentRuntimeState.state.value.isFloatingSkydiveActive) {
-                AgentRuntimeState.update { it.copy(isFloatingListeningGlow = true) }
-            }
+                initFailureCount = 0
+                if (AgentRuntimeState.state.value.isFloatingSkydiveActive) {
+                    AgentRuntimeState.update { it.copy(isFloatingListeningGlow = true) }
+                }
+                notifyMicCaptureState(isOpen = true)
 
-            val pcmBuf = ByteArray(INPUT_CHUNK_BYTES)
-            try {
-                while (isActive && shouldMicBeOpenNow()) {
-                    val read = recorder.read(pcmBuf, 0, pcmBuf.size)
-                    if (read > 0) {
-                        val slice = if (read == pcmBuf.size) pcmBuf.copyOf() else pcmBuf.copyOf(read)
-                        if (isSocketReadyToSendAudio()) {
-                            flushBufferedMicChunksIfReady()
-                            val sent = onSendMicPcmChunk(slice)
-                            if (!sent) {
+                val pcmBuf = ByteArray(INPUT_CHUNK_BYTES)
+                var consecutiveReadErrors = 0
+                var needRecreateRecorder = false
+                try {
+                    while (isActive && shouldMicBeOpenNow()) {
+                        val read = recorder.read(pcmBuf, 0, pcmBuf.size)
+                        if (read > 0) {
+                            consecutiveReadErrors = 0
+                            val slice = if (read == pcmBuf.size) pcmBuf.copyOf() else pcmBuf.copyOf(read)
+                            if (isSocketReadyToSendAudio()) {
+                                flushBufferedMicChunksIfReady()
+                                val sent = onSendMicPcmChunk(slice)
+                                if (!sent) {
+                                    enqueueBufferedChunk(slice)
+                                }
+                            } else {
                                 enqueueBufferedChunk(slice)
                             }
+                        } else if (read < 0) {
+                            consecutiveReadErrors++
+                            if (consecutiveReadErrors >= 4) {
+                                Log.w(TAG, "AudioRecord read error=$read x$consecutiveReadErrors; transparently re-initializing mic")
+                                needRecreateRecorder = true
+                                break
+                            }
+                            delay(40L)
                         } else {
-                            enqueueBufferedChunk(slice)
+                            delay(15L)
                         }
-                    } else if (read < 0) {
-                        delay(40L)
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Task Live mic read loop interrupted: ${t.message}")
+                    needRecreateRecorder = shouldMicBeOpenNow()
+                } finally {
+                    releaseRecorder(recorder)
+                    if (activeAudioRecord === recorder) {
+                        activeAudioRecord = null
+                    }
+                    if (!shouldMicBeOpenNow()) {
+                        AgentRuntimeState.update { it.copy(isFloatingListeningGlow = false) }
+                        notifyMicCaptureState(isOpen = false)
                     }
                 }
-            } catch (t: Throwable) {
-                Log.w(TAG, "Task Live mic read loop stopped: ${t.message}")
-            } finally {
-                releaseRecorder(recorder)
-                if (activeAudioRecord === recorder) {
-                    activeAudioRecord = null
-                }
-                if (!shouldMicBeOpenNow()) {
-                    AgentRuntimeState.update { it.copy(isFloatingListeningGlow = false) }
+                if (needRecreateRecorder && isActive && shouldMicBeOpenNow()) {
+                    delay(220L)
                 }
             }
         }
@@ -247,9 +322,11 @@ class TaskLiveAudioDuplexController(
 
     @SuppressLint("MissingPermission")
     private fun createRecorderWithEchoGuard(bufferSizeBytes: Int): AudioRecord? {
+        // Prefer standard MIC first because VOICE_COMMUNICATION puts many devices & emulators
+        // into in-call communication HAL routing which mutes/attenuates USAGE_MEDIA AudioTrack output.
         val sources = listOf(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            MediaRecorder.AudioSource.MIC
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
         )
         for (src in sources) {
             val candidate = runCatching {
@@ -283,8 +360,9 @@ class TaskLiveAudioDuplexController(
     }
 
     private fun stopMicLoopAndReleaseRecorder() {
-        micJob?.cancel()
+        val jobToCancel = micJob
         micJob = null
+        jobToCancel?.cancel()
         val rec = activeAudioRecord
         activeAudioRecord = null
         releaseRecorder(rec)
@@ -335,9 +413,11 @@ class TaskLiveAudioDuplexController(
             hasMicPermission: Boolean,
             isMicMutedByUser: Boolean,
             isAiStreamingOrPlaying: Boolean,
-            isOtherCaptureBusy: Boolean
+            isOtherCaptureBusy: Boolean,
+            isTaskModeActive: Boolean = true
         ): Boolean {
-            return isDuplexSessionActive &&
+            return isTaskModeActive &&
+                isDuplexSessionActive &&
                 isBandUnlocked &&
                 hasMicPermission &&
                 !isMicMutedByUser &&

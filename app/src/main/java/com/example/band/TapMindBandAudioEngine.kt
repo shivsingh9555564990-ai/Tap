@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
@@ -103,6 +104,10 @@ class TapMindBandAudioEngine(
 
     private val liveStreamLock = Any()
     private val liveStreamEpoch = AtomicInteger(0)
+    private val liveStreamWriterExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "TapMindLiveStreamAudioWriter").apply { isDaemon = true }
+    }
+    private val pendingLiveWriteCount = AtomicInteger(0)
 
     @Volatile
     private var lastQueuedText: String = ""
@@ -445,8 +450,8 @@ class TapMindBandAudioEngine(
 
     /**
      * Streams a real-time PCM-16 mono audio chunk from Gemini 4 Live Option A WebSocket
-     * strictly through the connected Bluetooth Smart Band speaker (`setPreferredDevice`).
-     * Never plays via the phone speaker.
+     * strictly through the connected Bluetooth Smart Band speaker (`setPreferredDevice`) or Preview Emulator.
+     * Serializes AudioTrack writes on a dedicated writer thread so OkHttp's WebSocket reader never stalls.
      */
     fun writeLiveStreamPcmChunk(pcmBytes: ByteArray, sampleRate: Int = 24_000): Boolean {
         if (pcmBytes.isEmpty() || AgentRuntimeState.state.value.isVoiceMuted) {
@@ -466,8 +471,39 @@ class TapMindBandAudioEngine(
             return false
         }
 
+        val chunkCopy = pcmBytes.copyOf()
         val safeRate = sampleRate.coerceIn(8_000, 48_000)
         val startEpoch = liveStreamEpoch.get()
+        isCurrentlyPlaying.set(true)
+        AgentRuntimeState.update {
+            it.copy(
+                isSpeaking = true,
+                isTaskLiveAiStreamingAudio = true,
+                lastBandAudioBlockedNotice = ""
+            )
+        }
+        pendingLiveWriteCount.incrementAndGet()
+        liveStreamWriterExecutor.execute {
+            try {
+                writeLiveStreamPcmChunkOnWorker(chunkCopy, safeRate, startEpoch)
+            } finally {
+                pendingLiveWriteCount.decrementAndGet()
+            }
+        }
+        return true
+    }
+
+    private fun writeLiveStreamPcmChunkOnWorker(pcmBytes: ByteArray, safeRate: Int, startEpoch: Int): Boolean {
+        if (liveStreamEpoch.get() != startEpoch || AgentRuntimeState.state.value.isVoiceMuted) {
+            return false
+        }
+        val isPreviewEmu = TapMindBluetoothBandManager.isPreviewEmulatorEnvironment()
+        val btDevice = bandManager.findAuthorizedBluetoothOutputDevice()
+        if (btDevice == null && !isPreviewEmu) {
+            stopLiveAudioStreamImmediately()
+            return false
+        }
+
         val track = synchronized(liveStreamLock) {
             var existing = liveStreamTrack
             if (existing != null &&
@@ -481,6 +517,13 @@ class TapMindBandAudioEngine(
             if (existing == null) {
                 if (btDevice != null) {
                     bandManager.stopBandScoMic()
+                }
+                // Ensure AudioManager isn't left in MODE_IN_COMMUNICATION which can mute USAGE_MEDIA on speakers/BT A2DP
+                runCatching {
+                    val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    if (am != null && am.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                        am.mode = AudioManager.MODE_NORMAL
+                    }
                 }
                 val minBuf = AudioTrack.getMinBufferSize(
                     safeRate,
@@ -522,6 +565,12 @@ class TapMindBandAudioEngine(
                     releaseTrackSafely(built)
                     return false
                 }
+                // Brief 70ms turn-start pre-roll so live word-by-word captions lead/align with first spoken syllable
+                runCatching { Thread.sleep(70L) }
+                if (liveStreamEpoch.get() != startEpoch || AgentRuntimeState.state.value.isVoiceMuted) {
+                    releaseTrackSafely(built)
+                    return false
+                }
                 runCatching { built.play() }.onFailure {
                     releaseTrackSafely(built)
                     return false
@@ -531,7 +580,6 @@ class TapMindBandAudioEngine(
                 liveStreamFramesWritten = 0L
                 built
             } else {
-                // Keep route locked strictly to authorized BT device when connected
                 if (btDevice != null) {
                     runCatching { existing.setPreferredDevice(btDevice) }
                 }
@@ -540,15 +588,6 @@ class TapMindBandAudioEngine(
                 }
                 existing
             }
-        }
-
-        isCurrentlyPlaying.set(true)
-        AgentRuntimeState.update {
-            it.copy(
-                isSpeaking = true,
-                isTaskLiveAiStreamingAudio = true,
-                lastBandAudioBlockedNotice = ""
-            )
         }
 
         var cursor = 0
@@ -576,11 +615,18 @@ class TapMindBandAudioEngine(
     }
 
     /**
-     * Waits for all streamed PCM frames in the current live audio turn to finish playing
+     * Waits for queued PCM writes & streamed PCM frames in the current live audio turn to finish playing
      * on the Bluetooth Smart Band (or Preview Emulator) before releasing the AudioTrack and reopening the mic.
      */
     fun finishLiveStreamTurnAndDrain(maxWaitMs: Long = 35_000L): Boolean {
         val startEpoch = liveStreamEpoch.get()
+        val queueWaitStart = android.os.SystemClock.uptimeMillis()
+        while (pendingLiveWriteCount.get() > 0 &&
+            liveStreamEpoch.get() == startEpoch &&
+            (android.os.SystemClock.uptimeMillis() - queueWaitStart) < 4_000L
+        ) {
+            Thread.sleep(15L)
+        }
         val track = synchronized(liveStreamLock) { liveStreamTrack } ?: run {
             AgentRuntimeState.setTaskLiveAiStreamingAudio(false)
             return false
@@ -596,10 +642,11 @@ class TapMindBandAudioEngine(
                 bandManager.isOutputAudioPermittedNow() &&
                 (android.os.SystemClock.uptimeMillis() - startMs) < estimatedWait
             ) {
+                val framesNow = synchronized(liveStreamLock) { liveStreamFramesWritten }
                 val played = runCatching {
                     track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                }.getOrDefault(totalFrames)
-                if (played >= totalFrames) {
+                }.getOrDefault(framesNow)
+                if (played >= framesNow && pendingLiveWriteCount.get() <= 0) {
                     break
                 }
                 Thread.sleep(25L)

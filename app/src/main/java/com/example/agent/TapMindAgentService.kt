@@ -227,6 +227,7 @@ class TapMindAgentService : Service() {
                     isTaskLiveDuplexAudioActive = false,
                     isTaskLiveAiStreamingAudio = false,
                     taskLivePartialTranscript = "",
+                    isFloatingReplyStreaming = false,
                     isFloatingSkydiveActive = false,
                     isFloatingListeningGlow = false,
                     normalLivePartialTranscript = "",
@@ -458,6 +459,21 @@ class TapMindAgentService : Service() {
             onSendMicPcmChunk = { pcmBytes ->
                 (persistentTaskPipe as? com.example.ai.GeminiTaskLiveWebSocketEngine)
                     ?.sendRealtimeAudioChunk(pcmBytes) == true
+            },
+            onMicCaptureStateChanged = { isOpen ->
+                AgentRuntimeState.update { st ->
+                    val allowGlow = isOpen &&
+                        st.activeAppMode == TapMindAppMode.TASK_MODE &&
+                        !st.isTaskLiveMicMuted &&
+                        !st.isTaskLiveAiStreamingAudio
+                    st.copy(isFloatingListeningGlow = allowGlow)
+                }
+                val stNow = AgentRuntimeState.state.value
+                if (stNow.isFloatingSkydiveActive || stNow.isTaskLiveDuplexAudioActive) {
+                    serviceScope.launch(Dispatchers.Main) {
+                        refreshFloatingOrbOverlayState()
+                    }
+                }
             }
         )
     }
@@ -678,9 +694,41 @@ class TapMindAgentService : Service() {
                 taskLiveAudioDuplexController.onServerInterruptedOrCancelled()
             }
             onServerLivePartialText = { uPreview, aPreview ->
-                val partial = aPreview.ifBlank { uPreview }
-                if (partial.isNotBlank()) {
-                    AgentRuntimeState.update { it.copy(taskLivePartialTranscript = partial.take(220)) }
+                val partialAi = aPreview.trim()
+                val partialDisplay = partialAi.ifBlank { uPreview.trim() }
+                if (partialDisplay.isNotBlank()) {
+                    val rollingBanner = OnScreenHudOverlay.formatRollingLiveSubtitle(partialDisplay, maxChars = 108)
+                    val shouldPushOverlay = partialAi.isNotBlank() && (
+                        AgentRuntimeState.state.value.isFloatingSkydiveActive ||
+                            AgentRuntimeState.state.value.isTaskLiveDuplexAudioActive
+                        )
+                    AgentRuntimeState.update { st ->
+                        st.copy(
+                            taskLivePartialTranscript = rollingBanner,
+                            floatingReplyText = if (shouldPushOverlay) partialAi.take(360) else st.floatingReplyText,
+                            isFloatingReplyStreaming = if (shouldPushOverlay) true else st.isFloatingReplyStreaming
+                        )
+                    }
+                    if (shouldPushOverlay) {
+                        serviceScope.launch(Dispatchers.Main) {
+                            refreshFloatingOrbOverlayState()
+                        }
+                    }
+                }
+                if (uPreview.isNotBlank() &&
+                    executionJob?.isActive == true &&
+                    StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand(uPreview)
+                ) {
+                    val isNegative = StepEffectDetectionEngine.isExplicitNegativeProhibitionCommand(uPreview)
+                    val spokenConfirm = if (isNegative) {
+                        "ठीक है, मैं आगे कुछ नहीं क्लिक कर रहा हूँ, यहीं रुका हुआ हूँ।"
+                    } else {
+                        "ठीक है, मैं यहीं रुक गया हूँ। बताइए आगे क्या करना है?"
+                    }
+                    haltExecutionOnCurrentScreenStayConnected(
+                        reason = "⏸️ यूज़र के कहने पर यहीं रुका: ${uPreview.take(60)}",
+                        spokenConfirmation = spokenConfirm
+                    )
                 }
             }
             onIdleVoiceTriggeredToolCalls = { userTranscript, decision, pendingList ->
@@ -767,6 +815,7 @@ class TapMindAgentService : Service() {
         activeInstance = this
         installGlobalCrashCheckpointHandler()
         AiProviderConfigStore.init(applicationContext)
+        ExternalVisualAndArticleEngine.ensureMlKitStoragePrepared(applicationContext)
         AgentRuntimeState.ensureVaultLoaded(applicationContext)
         voiceController.preloadOfflineSpeechModelsSync()
         bandManager.startMonitoring()
@@ -1400,7 +1449,8 @@ class TapMindAgentService : Service() {
         when (state.activationMode) {
             BandActivationMode.WAKE_WORD -> {
                 stopAlwaysOnLiveLoop()
-                if (state.isHeyMindWakeWordEnabled && PermissionUtils.isMicrophonePermissionGranted(applicationContext)) {
+                val taskDuplexOwnsMic = state.activeAppMode == TapMindAppMode.TASK_MODE && state.isTaskLiveDuplexAudioActive
+                if (!taskDuplexOwnsMic && state.isHeyMindWakeWordEnabled && PermissionUtils.isMicrophonePermissionGranted(applicationContext)) {
                     startHeyMindHotwordEngine()
                 } else {
                     voiceController.stopHeyMindWakeWordListening()
@@ -1524,6 +1574,7 @@ class TapMindAgentService : Service() {
             (st.activationMode == BandActivationMode.WAKE_WORD && st.isHeyMindWakeWordEnabled)
         val canRestore = wakeConfigured &&
             PermissionUtils.isMicrophonePermissionGranted(applicationContext) &&
+            !(st.activeAppMode == TapMindAppMode.TASK_MODE && st.isTaskLiveDuplexAudioActive) &&
             !st.isRecordingLecture &&
             !st.isAlarmRinging &&
             !st.isNormalLiveVoiceLoopActive &&
@@ -1538,6 +1589,7 @@ class TapMindAgentService : Service() {
                 (latest.activationMode == BandActivationMode.WAKE_WORD && latest.isHeyMindWakeWordEnabled)
             if (stillWakeConfigured &&
                 PermissionUtils.isMicrophonePermissionGranted(applicationContext) &&
+                !(latest.activeAppMode == TapMindAppMode.TASK_MODE && latest.isTaskLiveDuplexAudioActive) &&
                 !latest.isRecordingLecture &&
                 !latest.isAlarmRinging &&
                 !latest.isNormalLiveVoiceLoopActive &&
@@ -1608,7 +1660,9 @@ class TapMindAgentService : Service() {
                     action == ACTION_SYNC_WAKE_WORD ||
                     action == ACTION_SYNC_ACTIVATION_MODE ||
                     action == ACTION_TOGGLE_WAKE_WORD ||
-                    action == ACTION_FLOATING_ORB_TAP)
+                    action == ACTION_FLOATING_ORB_TAP ||
+                    action == ACTION_CONNECT_TASK_LIVE_WS ||
+                    action == ACTION_ENTER_FLOATING_SKYDIVE)
             promoteToForeground(
                 title = "TapMind • 🎧 Mini boost 4 Ready",
                 body = "बैंड बटन और वॉइस तैयार है",
@@ -2251,6 +2305,7 @@ class TapMindAgentService : Service() {
                 ) {
                     // Single live WebSocket is ALREADY open — reuse it without opening a duplicate socket!
                     if (canUseMic) {
+                        stopAlwaysOnLiveLoop()
                         voiceController.stopHeyMindWakeWordAndReleaseMic(hardwareSettleDelayMs = 100L, temporaryPauseOnly = true)
                     }
                     taskLiveAudioDuplexController.startSession()
@@ -2261,13 +2316,13 @@ class TapMindAgentService : Service() {
                             isTaskLiveWsConnected = true,
                             isTaskLiveVoiceLoopActive = canUseMic,
                             isFloatingSkydiveActive = true,
-                            isFloatingListeningGlow = canUseMic && !it.isTaskLiveMicMuted && !it.isTaskLiveAiStreamingAudio
+                            isFloatingListeningGlow = canUseMic && it.activeAppMode == TapMindAppMode.TASK_MODE && !it.isTaskLiveMicMuted && !it.isTaskLiveAiStreamingAudio
                         )
                     }
                     refreshFloatingOrbOverlayState(
                         badgeOverride = if (hasActiveTaskNow) stNow.activeActionBadge else "LIVE 🎙️",
                         statusOverride = if (hasActiveTaskNow) stNow.liveStatusLine else if (canUseMic && !stNow.isTaskLiveMicMuted) "Bolkar ya likhkar baat karein" else "Mic muted — orb hold karke type karein",
-                        listeningGlowOverride = canUseMic && !stNow.isTaskLiveMicMuted && !stNow.isTaskLiveAiStreamingAudio
+                        listeningGlowOverride = canUseMic && stNow.activeAppMode == TapMindAppMode.TASK_MODE && !stNow.isTaskLiveMicMuted && !stNow.isTaskLiveAiStreamingAudio
                     )
                     return@withLock
                 }
@@ -2322,6 +2377,7 @@ class TapMindAgentService : Service() {
                     }
                     if (optionADuplexEnabled) {
                         if (canUseMic) {
+                            stopAlwaysOnLiveLoop()
                             voiceController.stopHeyMindWakeWordAndReleaseMic(hardwareSettleDelayMs = 140L, temporaryPauseOnly = true)
                         }
                         taskLiveAudioDuplexController.startSession()
@@ -2331,7 +2387,7 @@ class TapMindAgentService : Service() {
                                 isTaskLiveVoiceLoopActive = canUseMic,
                                 isTaskLiveDuplexAudioActive = true,
                                 isFloatingSkydiveActive = true,
-                                isFloatingListeningGlow = canUseMic && !it.isTaskLiveMicMuted && !it.isTaskLiveAiStreamingAudio
+                                isFloatingListeningGlow = canUseMic && it.activeAppMode == TapMindAppMode.TASK_MODE && !it.isTaskLiveMicMuted && !it.isTaskLiveAiStreamingAudio
                             )
                         }
                         refreshFloatingOrbOverlayState(
@@ -2438,6 +2494,7 @@ class TapMindAgentService : Service() {
                     isTaskLiveDuplexAudioActive = false,
                     isTaskLiveAiStreamingAudio = false,
                     taskLivePartialTranscript = "",
+                    isFloatingReplyStreaming = false,
                     isFloatingListeningGlow = false,
                     liveGoogleSearchStatus = "",
                     liveStatusLine = "Task Live Session Disconnected • दोबारा कनेक्ट करने के लिए टैप करें",
@@ -2495,6 +2552,7 @@ class TapMindAgentService : Service() {
                             isTaskLiveWsConnected = true,
                             taskLiveWsLatencyMs = latencyMs,
                             taskLivePartialTranscript = "",
+                            isFloatingReplyStreaming = false,
                             liveStatusLine = "⚡ Fresh Chat Ready (Session #$sid • ${latencyMs}ms)"
                         )
                     }
@@ -2509,19 +2567,102 @@ class TapMindAgentService : Service() {
         }
     }
 
+    @Volatile
+    private var lastUserHoldTriggeredAtMs: Long = 0L
+
     private fun isExplicitStopTaskCommand(text: String): Boolean {
         val clean = text.trim().lowercase()
         if (clean.isBlank()) return false
-        return clean == "stop" ||
-            clean == "cancel" ||
-            clean == "stop task" ||
-            clean == "cancel task" ||
-            clean.contains("task roko") ||
-            clean.contains("task band") ||
-            clean.contains("band karo") ||
-            clean.contains("rok do") ||
-            clean.contains("stop the task") ||
-            clean.contains("cancel the task")
+        return clean == "close tapmind" ||
+            clean == "disconnect" ||
+            clean == "stop tapmind" ||
+            clean == "stop service" ||
+            clean == "task band karo" ||
+            clean == "stop the task" ||
+            clean == "cancel the task"
+    }
+
+    /**
+     * Immediately halts active task execution on the EXACT current screen, keeping the single Option A
+     * WebSocket + mic + speaker audio OPEN so the user hears the spoken confirmation AND can issue
+     * follow-up commands ("कंटिन्यू पे क्लिक करो" / "ना करो") without restarting or auto-resuming.
+     */
+    private fun haltExecutionOnCurrentScreenStayConnected(
+        reason: String,
+        spokenConfirmation: String = "ठीक है, मैं यहीं रुक गया हूँ। बताइए आगे क्या करना है?"
+    ) {
+        val nowMs = android.os.SystemClock.uptimeMillis()
+        if (nowMs - lastUserHoldTriggeredAtMs in 0..750L &&
+            AgentRuntimeState.state.value.status == AgentRunStatus.PAUSED
+        ) {
+            return
+        }
+        lastUserHoldTriggeredAtMs = nowMs
+        isHardKilledByUser = false
+        val session = activeLoopSession
+        if (session != null) {
+            session.isUserHoldPaused = true
+            session.liveVideoStreamJob?.cancel()
+            LongTaskCheckpointStore.save(
+                applicationContext,
+                buildCheckpointFromSession(
+                    session = session,
+                    status = LongTaskCheckpoint.STATUS_PAUSED,
+                    interruptReason = reason
+                )
+            )
+        }
+        queuedFollowUpTasks.clear()
+        executionJob?.cancel()
+        executionJob = null
+        releaseLongTaskWakeLock()
+
+        AgentRuntimeState.update {
+            it.copy(
+                status = AgentRunStatus.PAUSED,
+                isTaskCompletedPaused = false,
+                liveStatusLine = reason,
+                activeActionBadge = "HOLD • PAUSED ⏸️",
+                floatingReplyText = spokenConfirmation,
+                floatingReplySeq = it.floatingReplySeq + 1L,
+                isFloatingReplyStreaming = false
+            )
+        }
+        refreshFloatingOrbOverlayState(
+            badgeOverride = "HOLD ⏸️",
+            statusOverride = reason
+        )
+        updateLiveNotificationAndHud(
+            title = "TapMind • यहीं रुका हुआ है ⏸️",
+            body = spokenConfirmation,
+            badge = "HOLD ⏸️",
+            isPaused = true,
+            isRunning = false,
+            showHud = true
+        )
+
+        val duplexEngine = persistentTaskPipe as? com.example.ai.GeminiTaskLiveWebSocketEngine
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                chatRepository.addSystemMessage(
+                    text = "⏸️ $reason\n🔊 $spokenConfirmation",
+                    badge = "HOLD • PAUSED ⏸️"
+                )
+            }
+            if (duplexEngine != null) {
+                runCatching {
+                    duplexEngine.setLiveAudioDuplexMode(true)
+                    if (!duplexEngine.isConnected) {
+                        duplexEngine.connect()
+                    }
+                    AgentRuntimeState.setTaskLiveDuplexAudioActive(true)
+                    taskLiveAudioDuplexController.startSession()
+                    duplexEngine.speakStatusOnLiveAudioIfConnected(spokenConfirmation)
+                }.onFailure { err ->
+                    Log.w(TAG, "Option A hold voice confirmation warning: ${err.message}")
+                }
+            }
+        }
     }
 
     private fun routeTaskModeUserCommand(
@@ -2545,9 +2686,23 @@ class TapMindAgentService : Service() {
                 stopExecution("Stopped by user.")
                 return
             }
+            if (StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand(clean)) {
+                val isNegative = StepEffectDetectionEngine.isExplicitNegativeProhibitionCommand(clean)
+                val confirm = if (isNegative) {
+                    "ठीक है, मैं आगे कुछ नहीं क्लिक कर रहा हूँ, यहीं रुका हुआ हूँ।"
+                } else {
+                    "ठीक है, मैं यहीं रुक गया हूँ। बताइए आगे क्या करना है?"
+                }
+                haltExecutionOnCurrentScreenStayConnected(
+                    reason = "⏸️ रुका: $clean",
+                    spokenConfirmation = confirm
+                )
+                return
+            }
             // Keep active task running uninterrupted & stay on EXACT current screen;
             // wake any active wait/batch cleanly and prioritize live instruction on next step!
             val sess = activeLoopSession
+            sess?.isUserHoldPaused = false
             sess?.latestMidTaskUserDirective = clean
             duplexEngine?.enqueueMidTaskLiveMessage(clean)
             sess?.pendingMidTaskUpdates?.offer("[LIVE_USER_IMMEDIATE_DIRECTIVE]: $clean")
@@ -2561,6 +2716,21 @@ class TapMindAgentService : Service() {
             if (fromFloatingOrb || st.isFloatingSkydiveActive || st.isTaskLiveDuplexAudioActive) {
                 refreshFloatingOrbOverlayState()
             }
+            return
+        }
+
+        // If user is currently PAUSED/HOLD and explicitly says "ना करो" / "मत करो" / "रुक जाओ", stay halted cleanly and confirm via speaker!
+        if (StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand(clean)) {
+            val isNegative = StepEffectDetectionEngine.isExplicitNegativeProhibitionCommand(clean)
+            val confirm = if (isNegative) {
+                "ठीक है, मैं कुछ नहीं क्लिक कर रहा हूँ।"
+            } else {
+                "ठीक है, मैं यहीं रुका हुआ हूँ। जब चाहें नया कमांड दें।"
+            }
+            haltExecutionOnCurrentScreenStayConnected(
+                reason = "⏸️ $clean",
+                spokenConfirmation = confirm
+            )
             return
         }
 
@@ -2614,7 +2784,12 @@ class TapMindAgentService : Service() {
                         }
                     }
                     taskLiveAudioDuplexController.startSession()
-                    val sent = pipe.sendDirectLiveConversationText(clean)
+                    val effectiveTextToSend = if (st.status == AgentRunStatus.PAUSED && !st.isTaskCompletedPaused) {
+                        "[CURRENT_SCREEN_FOLLOWUP_DIRECTIVE]: User paused on this exact screen and now gave a new command: \"$clean\". Execute ONLY this exact request strictly on the current foreground screen — never restart or perform extra steps."
+                    } else {
+                        clean
+                    }
+                    val sent = pipe.sendDirectLiveConversationText(effectiveTextToSend)
                     if (!sent) {
                         throw IllegalStateException("WebSocket failed to transmit live message")
                     }
@@ -2653,6 +2828,22 @@ class TapMindAgentService : Service() {
             if (cleanAi.isNotBlank()) {
                 runCatching { chatRepository.addTaskAiVoiceMessage(cleanAi, badge = "LIVE VOICE ⚡") }
             }
+            if (executionJob?.isActive == true &&
+                (StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand(cleanUser) ||
+                    StepEffectDetectionEngine.isAiReplyIndicatingHoldOrStop(cleanAi))
+            ) {
+                val isNegative = StepEffectDetectionEngine.isExplicitNegativeProhibitionCommand(cleanUser)
+                val confirm = cleanAi.ifBlank {
+                    if (isNegative) "ठीक है, मैं कुछ नहीं क्लिक कर रहा हूँ।" else "ठीक है, मैं यहीं रुक गया हूँ।"
+                }
+                withContext(Dispatchers.Main) {
+                    haltExecutionOnCurrentScreenStayConnected(
+                        reason = "⏸️ रुका: ${cleanUser.ifBlank { confirm }.take(60)}",
+                        spokenConfirmation = confirm
+                    )
+                }
+                return@launch
+            }
             AgentRuntimeState.update { st ->
                 val seqNext = if (cleanAi.isNotBlank() && (st.isFloatingSkydiveActive || st.isTaskLiveDuplexAudioActive)) {
                     st.floatingReplySeq + 1L
@@ -2667,7 +2858,8 @@ class TapMindAgentService : Service() {
                     } else {
                         st.floatingReplyText
                     },
-                    floatingReplySeq = seqNext
+                    floatingReplySeq = seqNext,
+                    isFloatingReplyStreaming = false
                 )
             }
             val stNow = AgentRuntimeState.state.value
@@ -2740,11 +2932,25 @@ class TapMindAgentService : Service() {
                     stopExecution("Stopped by user voice command.")
                     return@launch
                 }
+                if (StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand(cleanUser)) {
+                    val isNegative = StepEffectDetectionEngine.isExplicitNegativeProhibitionCommand(cleanUser)
+                    val confirm = if (isNegative) {
+                        "ठीक है, मैं आगे कुछ नहीं क्लिक कर रहा हूँ।"
+                    } else {
+                        "ठीक है, मैं यहीं रुक गया हूँ। बताइए आगे क्या करना है?"
+                    }
+                    haltExecutionOnCurrentScreenStayConnected(
+                        reason = "⏸️ रुका: $cleanUser",
+                        spokenConfirmation = confirm
+                    )
+                    return@launch
+                }
                 val liveDirective = cleanUser.ifBlank {
                     parsedTurn.decision.targetLabel?.takeIf { it.isNotBlank() }
                         ?: parsedTurn.decision.thought.ifBlank { "Apply user's live voice request immediately" }
                 }
                 val sess = activeLoopSession
+                sess?.isUserHoldPaused = false
                 sess?.latestMidTaskUserDirective = liveDirective
                 duplexEngine?.enqueueMidTaskLiveMessage(liveDirective)
                 sess?.pendingMidTaskUpdates?.offer("[LIVE_VOICE_IMMEDIATE_DIRECTIVE]: $liveDirective")
@@ -2757,6 +2963,18 @@ class TapMindAgentService : Service() {
                 }
                 duplexEngine?.clearPendingToolCallAckFromIdleAdoption()
                 taskLiveAudioDuplexController.flushBufferedMicChunksIfReady()
+                return@launch
+            }
+
+            if (StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand(cleanUser)) {
+                val isNegative = StepEffectDetectionEngine.isExplicitNegativeProhibitionCommand(cleanUser)
+                val confirm = parsedTurn.decision.pauseReasonHindi?.takeIf { it.isNotBlank() }
+                    ?: parsedTurn.decision.spokenHindi.takeIf { it.isNotBlank() }
+                    ?: if (isNegative) "ठीक है, मैं कुछ नहीं क्लिक कर रहा हूँ।" else "ठीक है, मैं यहीं रुक गया हूँ।"
+                haltExecutionOnCurrentScreenStayConnected(
+                    reason = "⏸️ रुका: $cleanUser",
+                    spokenConfirmation = confirm
+                )
                 return@launch
             }
 
@@ -2817,11 +3035,17 @@ class TapMindAgentService : Service() {
 
                 val snap = a11y.captureScreenSnapshot()
                 val isPlayStoreOnPhone = AppLauncherHelper.isPlayStoreInstalled(applicationContext)
-                val initialMilestones = initialDecision.milestones.ifEmpty {
-                    listOf(
-                        initialDecision.decision.thought.ifBlank { "Execute: $spokenGoal" },
-                        "Verify result on screen for: $spokenGoal"
-                    )
+                val initialMilestones = if (StepEffectDetectionEngine.isSimpleOpenOnlyScopeGoal(spokenGoal)) {
+                    initialDecision.milestones.ifEmpty {
+                        listOf(initialDecision.decision.thought.ifBlank { "Open requested app cleanly: $spokenGoal" })
+                    }
+                } else {
+                    initialDecision.milestones.ifEmpty {
+                        listOf(
+                            initialDecision.decision.thought.ifBlank { "Execute: $spokenGoal" },
+                            "Verify result on screen for: $spokenGoal"
+                        )
+                    }
                 }
                 val resolvedCriteria = initialDecision.successCriteria.ifBlank {
                     "Requested state for '$spokenGoal' verified on screen"
@@ -3288,16 +3512,24 @@ class TapMindAgentService : Service() {
         }
         val st = AgentRuntimeState.state.value
         val hasActiveTask = activeLoopSession != null && st.isActiveOrPaused
+        val inTaskModeNow = st.activeAppMode == TapMindAppMode.TASK_MODE
+        val canUseMicNow = PermissionUtils.isMicrophonePermissionGranted(applicationContext)
         promoteToForeground(
-            title = "TapMind Floating AI",
+            title = if (inTaskModeNow) "TapMind Task • Live Voice + Tools 🎙️⚡" else "TapMind Floating AI",
             body = if (hasActiveTask) st.liveStatusLine else "",
-            badge = if (hasActiveTask) st.activeActionBadge else "IDLE",
+            badge = if (hasActiveTask) st.activeActionBadge else if (inTaskModeNow && canUseMicNow) "LIVE 🎙️" else "IDLE",
             isPaused = st.status == AgentRunStatus.PAUSED,
-            isRunning = hasActiveTask,
+            isRunning = hasActiveTask || (inTaskModeNow && canUseMicNow),
             showHud = true,
-            includeMicrophone = PermissionUtils.isMicrophonePermissionGranted(applicationContext)
+            includeMicrophone = canUseMicNow
         )
-        refreshFloatingOrbOverlayState()
+        if (inTaskModeNow && isTaskModeUnlocked()) {
+            // Auto-arm permanent Task Mode duplex mic immediately when opening the Floating Orb!
+            AgentRuntimeState.setTaskLiveMicMuted(false)
+            connectTaskLiveWsSession(startVoiceLoop = true)
+        } else {
+            refreshFloatingOrbOverlayState()
+        }
     }
 
     private fun triggerFloatingOrbTapInService(playBtStartCue: Boolean = true) {
@@ -3737,7 +3969,8 @@ class TapMindAgentService : Service() {
         alwaysOnLiveJob = serviceScope.launch {
             while (isActive && AgentRuntimeState.state.value.activationMode == BandActivationMode.ALWAYS_ON_LIVE) {
                 val st = AgentRuntimeState.state.value
-                if (st.isRecordingLecture || st.isNormalAiResponding || st.isSpeaking || st.status == AgentRunStatus.RUNNING) {
+                val taskDuplexOwnsMic = st.activeAppMode == TapMindAppMode.TASK_MODE && st.isTaskLiveDuplexAudioActive
+                if (taskDuplexOwnsMic || st.isRecordingLecture || st.isNormalAiResponding || st.isSpeaking || st.status == AgentRunStatus.RUNNING) {
                     delay(700L)
                     continue
                 }
@@ -4293,6 +4526,12 @@ class TapMindAgentService : Service() {
                 )
             }
             chatRepository.addNormalAiReplyMessage("🔄 $confirmHindi", badge = "TASK MODE 🔄")
+            if (isTaskModeUnlocked()) {
+                AgentRuntimeState.setTaskLiveMicMuted(false)
+                withContext(Dispatchers.Main) {
+                    connectTaskLiveWsSession(startVoiceLoop = true)
+                }
+            }
             if (announceAloud && !isExecuteModeSilentNow()) {
                 voiceController.speakDevanagariAndWait(confirmHindi, flushQueue = true)
             }
@@ -6730,7 +6969,14 @@ class TapMindAgentService : Service() {
         var archivedProgressDigest: String = "",
         var consecutiveEngineErrorCount: Int = 0,
         val appTransitionTrail: MutableList<String> = mutableListOf(),
-        val failedApproachesInSession: MutableList<String> = mutableListOf()
+        val failedApproachesInSession: MutableList<String> = mutableListOf(),
+        var lastStepEffectReport: StepEffectReport? = null,
+        var lastExecutedActionSignature: String = "",
+        var consecutiveSameSignatureCount: Int = 0,
+        var isUserHoldPaused: Boolean = false,
+        var lastPerceptualDHash: Long? = null,
+        var lastOfflineVisualAudit: OfflineVisualAuditResult? = null,
+        var visualCompletionAuditPassed: Boolean = false
     )
 
     private fun launchAgentTask(
@@ -7021,7 +7267,26 @@ class TapMindAgentService : Service() {
         }
 
         val connectMs = try {
-            val ms = if (alreadyOpenPersistent) livePipe.connectLatencyMs else livePipe.connect()
+            val duplexPipe = livePipe as? com.example.ai.GeminiTaskLiveWebSocketEngine
+            if (duplexPipe != null) {
+                val activeSid = chatRepository.ensureActiveSessionForMode(com.example.data.ChatSessionEntity.MODE_TASK)
+                duplexPipe.notifyActiveTaskSessionChanged(activeSid)
+                duplexPipe.setLiveAudioDuplexMode(true)
+                stopAlwaysOnLiveLoop()
+                voiceController.stopHeyMindWakeWordAndReleaseMic(hardwareSettleDelayMs = 100L, temporaryPauseOnly = true)
+                promoteToForeground(
+                    title = "TapMind Task • Live Voice + Tools 🎙️⚡",
+                    body = initialUserCommand.take(60),
+                    badge = "LIVE 🎙️",
+                    isPaused = false,
+                    isRunning = true,
+                    showHud = true,
+                    includeMicrophone = PermissionUtils.isMicrophonePermissionGranted(applicationContext)
+                )
+                AgentRuntimeState.setTaskLiveDuplexAudioActive(true)
+                taskLiveAudioDuplexController.startSession()
+            }
+            val ms = if (livePipe.isConnected) livePipe.connectLatencyMs else livePipe.connect()
             val connectedModelNow = extractConnectedModelFromPipe(
                 livePipe,
                 fallback = com.example.ai.AiProviderConfig.GEMINI_TASK_LIVE_MODEL
@@ -7030,9 +7295,10 @@ class TapMindAgentService : Service() {
                 it.copy(
                     isTaskLiveWsConnected = true,
                     isTaskLiveWsConnecting = false,
+                    isTaskLiveDuplexAudioActive = duplexPipe != null || it.isTaskLiveDuplexAudioActive,
                     taskLiveWsModel = connectedModelNow,
                     taskLiveWsLatencyMs = if (ms > 0L) ms else it.taskLiveWsLatencyMs,
-                    activeModel = "Gemini 4 Live ⚡"
+                    activeModel = if (duplexPipe != null) "Gemini 4 Live 🎙️⚡" else "Gemini 4 Live ⚡"
                 )
             }
             ms
@@ -7265,7 +7531,8 @@ class TapMindAgentService : Service() {
             AgentActionType.SYSTEM_SETTINGS,
             AgentActionType.PAUSE_FOR_USER
         )
-        if (activeTurn1.milestones.isEmpty() && !isInstantSingleStepTool) {
+        val isLiteralOpenOnly = StepEffectDetectionEngine.isSimpleOpenOnlyScopeGoal(initialUserCommand)
+        if (activeTurn1.milestones.isEmpty() && !isInstantSingleStepTool && !isLiteralOpenOnly) {
             runCatching {
                 val freshSnapForPlan = accessibilityService.captureScreenSnapshot()
                 val planEnforcedTurn = livePipe.sendStepOutcomeAndAwaitNextAction(
@@ -7294,11 +7561,17 @@ class TapMindAgentService : Service() {
             }
         }
 
-        val initialMilestones = activeTurn1.milestones.ifEmpty {
-            listOf(
-                activeTurn1.decision.thought.ifBlank { "Start: $initialUserCommand" },
-                "Verify exact final result on screen for: $initialUserCommand"
-            )
+        val initialMilestones = if (isLiteralOpenOnly) {
+            activeTurn1.milestones.ifEmpty {
+                listOf(activeTurn1.decision.thought.ifBlank { "Open requested app cleanly: $initialUserCommand" })
+            }
+        } else {
+            activeTurn1.milestones.ifEmpty {
+                listOf(
+                    activeTurn1.decision.thought.ifBlank { "Start: $initialUserCommand" },
+                    "Verify exact final result on screen for: $initialUserCommand"
+                )
+            }
         }
         val resolvedCriteria = activeTurn1.successCriteria.ifBlank {
             "Exact requested state for '$initialUserCommand' is visibly confirmed on screen"
@@ -7844,12 +8117,13 @@ class TapMindAgentService : Service() {
         // - Vision Power OFF (default): zero automatic screenshots mid-task for speed; attach screenshot STRICTLY
         //   at the end of the task (`endOfTaskVerifyNow`) to verify completion without guessing.
         // - Vision Power ON: attach verification/audit screenshots whenever needed or Demo Max is active.
-        val attachVisionScreenshot = endOfTaskVerifyNow || (isVisionPowerOn && (
-            forceVisualNow ||
+        val attachVisionScreenshot = endOfTaskVerifyNow ||
+            (forceVisualNow && (isVisionPowerOn || session.finalVerificationAuditCount > 0)) ||
+            (isVisionPowerOn && (
                 snapshot.elements.isEmpty() ||
-                session.identicalScreenCount >= 2 ||
-                (isDemoMaxStreaming && !snapshot.isOwnTapMindAppScreen)
-            ))
+                    session.identicalScreenCount >= 2 ||
+                    (isDemoMaxStreaming && !snapshot.isOwnTapMindAppScreen)
+                ))
         val fullPageSliceScreenshots: List<Pair<String, Bitmap>> = if (attachVisionScreenshot) {
             val rawBmp = liveA11y.captureScreenBitmap(
                 maxDimPx = 720,
@@ -8037,7 +8311,20 @@ class TapMindAgentService : Service() {
             val resolvedTurn = liveTurn ?: throw (lastPipeErr ?: IllegalStateException("${activePipe.pipeLabel} lost connection"))
             session.consecutiveEngineErrorCount = 0
             session.lastTurnHadVisualInspection = attachVisionScreenshot || resolvedTurn.usedVisionTool
-            if (AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING) return false
+            if (AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING || session.isUserHoldPaused) return false
+            if (resolvedTurn.isConversationalChatOnly &&
+                (StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand(session.activeUserCommand) ||
+                    StepEffectDetectionEngine.isAiReplyIndicatingHoldOrStop(resolvedTurn.chatReplyHindi))
+            ) {
+                val holdConfirm = resolvedTurn.chatReplyHindi.ifBlank { "ठीक है, मैं यहीं रुक गया हूँ।" }
+                withContext(Dispatchers.Main) {
+                    haltExecutionOnCurrentScreenStayConnected(
+                        reason = "⏸️ रुका: $holdConfirm",
+                        spokenConfirmation = holdConfirm
+                    )
+                }
+                return true
+            }
             if (resolvedTurn.successCriteria.isNotBlank()) {
                 session.expectedEndScreen = resolvedTurn.successCriteria
             }
@@ -8395,6 +8682,19 @@ class TapMindAgentService : Service() {
             session.alreadySpokenHindiHistory.add(decision.spokenHindi)
         }
 
+        if (decision.action == AgentActionType.WAIT &&
+            (StepEffectDetectionEngine.isAiReplyIndicatingHoldOrStop(decision.thought) ||
+                StepEffectDetectionEngine.isAiReplyIndicatingHoldOrStop(decision.spokenHindi) ||
+                StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand(session.activeUserCommand))
+        ) {
+            val holdText = decision.spokenHindi.ifBlank { decision.thought }.ifBlank { "ठीक है, मैं यहीं रुक गया हूँ।" }
+            haltExecutionOnCurrentScreenStayConnected(
+                reason = "⏸️ रुका: $holdText",
+                spokenConfirmation = holdText
+            )
+            return true
+        }
+
         if (decision.action == AgentActionType.DONE) {
             // Brief settle check only if screen is visibly mid-load (never traps AI in rejection loops!)
             var freshCheckSnap = liveA11y.captureScreenSnapshot()
@@ -8420,30 +8720,36 @@ class TapMindAgentService : Service() {
                 session.lastStepConfirmedSuccess = false
                 session.forceVisualAuditNextTurn = true
                 session.lastStepVerificationSummary =
-                    "You are still on TapMind's own screen on Step 1 before performing any action for '${session.activeUserCommand}'. Execute the requested task first, then verify completion visually before calling `finish_task`."
+                    "You are still on TapMind's own screen on Step 1 before performing any action for '${session.activeUserCommand}'. Execute the requested task first, then verify completion before calling `finish_task`."
                 session.stepNum++
                 return false
             }
 
-            // 2) Strict Anti-Premature-Completion Gate:
-            // Reject `finish_task` if planned milestones are still incomplete OR last action failed OR visual verification wasn't done!
-            val uncompletedMilestones = session.milestones.indices.filter { it !in session.completedMilestones }
-            val onlyLastTargetRemainingAndVerifiedNow = uncompletedMilestones.size == 1 &&
-                decision.completedMilestoneIndex == uncompletedMilestones.first() &&
+            // 2) Strict Visionless + Milestone Completion Gate:
+            // Respect UI-Tree Delta verification (`lastStepEffectReport`) & Vision Power OFF setting cleanly!
+            val isVisionPowerOnNow = AgentRuntimeState.state.value.isVisionPowerEnabled
+            val isLiteralOpenDone = StepEffectDetectionEngine.isSimpleOpenOnlyScopeGoal(session.activeUserCommand) &&
+                session.lastStepConfirmedSuccess &&
+                !freshCheckSnap.isOwnTapMindAppScreen
+            val hasStrictDeltaProof = session.lastStepEffectReport?.isStrictlyConfirmed == true &&
                 session.lastStepConfirmedSuccess &&
                 decision.lastStepVerified != false
-            val hasUncompletedMultiMilestones = uncompletedMilestones.size >= 2 ||
-                (uncompletedMilestones.isNotEmpty() && !onlyLastTargetRemainingAndVerifiedNow)
+            val uncompletedMilestones = session.milestones.indices.filter { it !in session.completedMilestones }
+            val onlyLastTargetRemainingAndVerifiedNow = uncompletedMilestones.size <= 1 && hasStrictDeltaProof
+            val hasUncompletedMultiMilestones = !isLiteralOpenDone && (
+                uncompletedMilestones.size >= 2 ||
+                    (uncompletedMilestones.isNotEmpty() && !onlyLastTargetRemainingAndVerifiedNow)
+                )
             if (hasUncompletedMultiMilestones && session.finalVerificationAuditCount < 5) {
                 session.finalVerificationAuditCount++
                 session.lastStepConfirmedSuccess = false
-                session.forceVisualAuditNextTurn = true
+                session.forceVisualAuditNextTurn = isVisionPowerOnNow
                 val pendingPreview = uncompletedMilestones.joinToString(", ") { idx ->
                     "#$idx '${session.milestones[idx].take(48)}'"
                 }
                 session.lastStepVerificationSummary =
                     "🚫 PREMATURE COMPLETION REJECTED (#${session.finalVerificationAuditCount}): Planned milestones [$pendingPreview] are STILL NOT verified complete! " +
-                    "NEVER move to the next task or call `finish_task` until ALL current steps are verified complete. Inspect LIVE_SCREEN_UI against ORIGINAL_USER_GOAL and finish remaining steps now."
+                    "Inspect LIVE_SCREEN_UI + GROUND_TRUTH_DIFF against ORIGINAL_USER_GOAL and finish remaining steps now."
                 chatRepository.addStepMessage(
                     stepNumber = stepNum,
                     thought = "🛡️ Verification Gate: अभी $pendingPreview स्टेप बाकी हैं — जब तक वर्तमान टास्क 100% वेरीफाई न हो, अगले टास्क पर नहीं बढ़ेंगे।",
@@ -8455,14 +8761,15 @@ class TapMindAgentService : Service() {
             }
 
             if ((!session.lastStepConfirmedSuccess || decision.lastStepVerified == false) &&
+                !isLiteralOpenDone &&
                 session.finalVerificationAuditCount < 4
             ) {
                 session.finalVerificationAuditCount++
                 session.lastStepConfirmedSuccess = false
-                session.forceVisualAuditNextTurn = true
-                session.isEndOfTaskVerificationPending = true
+                session.forceVisualAuditNextTurn = isVisionPowerOnNow
+                session.isEndOfTaskVerificationPending = isVisionPowerOnNow
                 session.lastStepVerificationSummary =
-                    "🚫 COMPLETION BLOCKED: Previous step was NOT confirmed successful (`lastStepConfirmedSuccess=${session.lastStepConfirmedSuccess}`, `lastStepVerified=${decision.lastStepVerified}`). Verify visually and complete any missing action before calling `finish_task`!"
+                    "🚫 COMPLETION BLOCKED: Previous step was NOT confirmed successful (`lastStepConfirmedSuccess=${session.lastStepConfirmedSuccess}`, `lastStepVerified=${decision.lastStepVerified}`). Verify on LIVE_SCREEN_UI and complete any missing action before calling `finish_task`!"
                 chatRepository.addStepMessage(
                     stepNumber = stepNum,
                     thought = "🛡️ Verification Audit: पिछला स्टेप कन्फर्म नहीं हुआ — AI लाइव स्क्रीन वेरीफाई करके टास्क पूरा कर रहा है।",
@@ -8473,40 +8780,99 @@ class TapMindAgentService : Service() {
                 return false
             }
 
-            val needsFinalVisualVerification = (!freshCheckSnap.isOwnTapMindAppScreen || virtualBrowser.isSessionActive()) &&
-                !session.lastTurnHadVisualInspection
+            val intentProfile = StepEffectDetectionEngine.classifyTaskIntentProfile(session.activeUserCommand)
+
+            // Mandatory Hybrid Visual + Google ML Kit Audit BEFORE finishing any external task (except literal open-only app goals):
+            // 1. Offline Google ML Kit OCR (Latin + Devanagari) + Image Labeling + 64-bit Perceptual dHash (~40ms) catches wrong pages
+            //    (e.g. opening a Google Image viewer instead of a real readable Article) BEFORE wasting a completion claim.
+            // 2. Final Screenshot Vision Audit ensures AI visually sees the exact screen and confirms or retries cleanly!
+            val requiresExternalScreenAudit = !isLiteralOpenDone &&
+                (!freshCheckSnap.isOwnTapMindAppScreen || virtualBrowser.isSessionActive())
+            if (requiresExternalScreenAudit && !session.lastTurnHadVisualInspection && session.finalVerificationAuditCount < 3) {
+                val auditBitmap = if (virtualBrowser.isSessionActive()) {
+                    virtualBrowser.captureScreenshotBitmap(maxWidthPx = 720).first
+                } else {
+                    TapMindAccessibilityService.instance.value?.captureScreenBitmap(
+                        maxDimPx = 820,
+                        hideHudDuringCapture = true,
+                        waitForCooldownIfNeeded = true
+                    )
+                }
+                if (auditBitmap != null) {
+                    val mlAudit = runCatching {
+                        ExternalVisualAndArticleEngine.inspectBitmapWithGoogleMlKit(
+                            bitmap = auditBitmap,
+                            goal = session.activeUserCommand,
+                            intentProfile = intentProfile,
+                            uiNodeLabels = freshCheckSnap.elements.map { it.label },
+                            hasDialogOverlay = freshCheckSnap.hasDialogOverlay,
+                            previousHash = session.lastPerceptualDHash,
+                            context = applicationContext
+                        )
+                    }.getOrNull()
+                    runCatching { auditBitmap.recycle() }
+                    if (mlAudit != null) {
+                        session.lastPerceptualDHash = mlAudit.perceptualHash
+                        session.lastOfflineVisualAudit = mlAudit
+                        if (!mlAudit.matchesUserGoal) {
+                            session.finalVerificationAuditCount++
+                            session.forceVisualAuditNextTurn = true
+                            session.isEndOfTaskVerificationPending = true
+                            session.visualCompletionAuditPassed = false
+                            session.lastStepVerificationSummary =
+                                "🚫 HYBRID ML-KIT & SCREEN AUDIT FAILED (#${session.finalVerificationAuditCount}): ${mlAudit.rejectionReasonHindi} " +
+                                "(Screen Category=${mlAudit.category}, ReadableWords=${mlAudit.ocrWordCount}, ImageLabels=${mlAudit.imageLabels}). " +
+                                "DO NOT stop! Go BACK, scroll, or open the REAL requested content right now."
+                            chatRepository.addStepMessage(
+                                stepNumber = stepNum,
+                                thought = "🛡️ ML Kit Screen Audit: ${mlAudit.rejectionReasonHindi} — AI सही पेज खोलकर दोबारा कोशिश कर रहा है।",
+                                actionBadge = "RETRY AUDIT 🛡️"
+                            )
+                            session.actionHistory.add("Step $stepNum [MLKIT_FINISH_REJECTED]: ${mlAudit.category} (${mlAudit.ocrWordCount} words)")
+                            session.stepNum++
+                            return false
+                        }
+                    }
+                }
+            }
+
+            // Require at least 1 real visual screenshot inspection at completion for ALL non-literal-open external tasks
+            val needsFinalVisualVerification = requiresExternalScreenAudit && !session.lastTurnHadVisualInspection
             val hasStrictTextProof = verifyEvidenceAgainstLiveScreenStrict(
                 evidenceText = decision.verificationEvidence,
-                snapshot = freshCheckSnap,
-                alreadySearchedQuery = session.plannedSearchKeywords
+                packageName = freshCheckSnap.packageName,
+                visibleLabels = freshCheckSnap.elements.map { it.label },
+                editableLabels = freshCheckSnap.elements.filter { it.isEditable }.map { it.label },
+                alreadySearchedQuery = session.plannedSearchKeywords,
+                extraVerifiedProofTokens = session.lastStepEffectReport?.proofTokens.orEmpty(),
+                allowLiteralAppOpenProof = isLiteralOpenDone
             )
-            val missingProofNeedsAudit = decision.verificationEvidence.isBlank() ||
+            val missingProofNeedsAudit = (decision.verificationEvidence.isBlank() && !isLiteralOpenDone) ||
                 needsFinalVisualVerification ||
-                (!hasStrictTextProof && session.finalVerificationAuditCount == 0)
+                (!hasStrictTextProof && session.finalVerificationAuditCount == 0 && !hasStrictDeltaProof)
             if (missingProofNeedsAudit && session.finalVerificationAuditCount < 3) {
                 session.finalVerificationAuditCount++
                 session.forceVisualAuditNextTurn = true
                 session.isEndOfTaskVerificationPending = true
+                val ocrHint = session.lastOfflineVisualAudit?.extractedReadableExcerpt?.takeIf { it.isNotBlank() }
+                    ?.let { "\nEXTRACTED_READABLE_OCR: ${it.take(650)}" }.orEmpty()
                 session.lastStepVerificationSummary = if (needsFinalVisualVerification) {
-                    "🔍 FINAL TASK VERIFICATION REQUIRED (#${session.finalVerificationAuditCount}): NEVER guess completion! " +
-                        (if (virtualBrowser.isSessionActive()) {
-                            "Inspect the Virtual Browser page visually (`virtual_browser_screenshot`) against ORIGINAL_USER_GOAL and verify 100% completion before calling `finish_task`."
-                        } else {
-                            "Inspect the live verification screenshot (or call `inspect_screen_vision`) against ORIGINAL_USER_GOAL. Verify — never guess — whether the requested task is genuinely 100% complete on screen. If incomplete, execute the missing steps; if 100% verified complete on screen, call `finish_task` with exact `verificationEvidence`."
-                        })
+                    "🔍 MANDATORY FINAL VISION AUDIT (#${session.finalVerificationAuditCount}): Look at the attached LIVE SCREENSHOT carefully against ORIGINAL_USER_GOAL ('${session.activeUserCommand}'). " +
+                        "If it genuinely succeeded on screen (and NOT an accidental image/wrong page), call `finish_task` NOW with exact visual `verificationEvidence` (and if reading an article aloud, quote/read the key article content!). Otherwise fix the wrong step immediately!$ocrHint"
                 } else {
                     "🔍 STRICT SCREEN PROOF REQUIRED (#${session.finalVerificationAuditCount}): Your `verificationEvidence` ('${decision.verificationEvidence.take(120)}') was NOT verified in LIVE_SCREEN_UI! " +
-                        "Inspect the attached verification screenshot (or call `inspect_screen_vision`) vs ORIGINAL_USER_GOAL and never guess completion. Call `finish_task` again ONLY once 100% completion is genuinely verified."
+                        "Inspect LIVE_SCREEN_UI & Screenshot and call `finish_task` with exact visible proof.$ocrHint"
                 }
                 chatRepository.addStepMessage(
                     stepNumber = stepNum,
-                    thought = "🔍 Final Verification: स्क्रीन विज़न से टास्क पूरा हुआ या नहीं पक्का चेक किया जा रहा है (बिना अंदाज़े के)...",
-                    actionBadge = "VERIFY VISION 🔍"
+                    thought = "🔍 Final Visual Proof: असली स्क्रीनशॉट से कन्फर्म किया जा रहा है कि यूज़र का काम सच में पूरा हुआ है...",
+                    actionBadge = "VISUAL PROOF 📸"
                 )
-                session.actionHistory.add("Step $stepNum [PROOF_AUDIT]: Visual verification required before finish")
+                session.actionHistory.add("Step $stepNum [MANDATORY_VISUAL_PROOF_AUDIT]: Screenshot check before finish")
                 session.stepNum++
                 return false
             }
+            session.visualCompletionAuditPassed = true
 
             // Mark all planned milestones complete and immediately advance verified batch / complete cleanly!
             session.milestones.indices.forEach { session.completedMilestones.add(it) }
@@ -8514,10 +8880,28 @@ class TapMindAgentService : Service() {
             return true
         }
 
-        // CRITICAL-ONLY HUMAN-ASSIST WAIT MODE (never pauses lazily; speaks via Android TTS & auto-resumes on user click/screen change!)
         if (decision.action == AgentActionType.PAUSE_FOR_USER) {
             val assistReason = decision.pauseReasonHindi?.takeIf { it.isNotBlank() }
                 ?: decision.thought.ifBlank { "कृपया स्क्रीन पर अगला ज़रूरी क्लिक/कदम पूरा कर दें, मैं तुरंत आगे चालू हो जाऊँगा।" }
+            // Never force SELF_SOLVE or auto-resuming wait when the user asked to stop/hold OR only asked to open an app!
+            if (StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand(session.activeUserCommand) ||
+                StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand(assistReason) ||
+                StepEffectDetectionEngine.isAiReplyIndicatingHoldOrStop(assistReason)
+            ) {
+                haltExecutionOnCurrentScreenStayConnected(
+                    reason = "⏸️ $assistReason",
+                    spokenConfirmation = assistReason
+                )
+                return true
+            }
+            if (StepEffectDetectionEngine.isSimpleOpenOnlyScopeGoal(session.activeUserCommand) &&
+                !snapshot.isOwnTapMindAppScreen &&
+                session.lastStepConfirmedSuccess
+            ) {
+                session.milestones.indices.forEach { session.completedMilestones.add(it) }
+                completeTaskWithSummary(session, snapshot, decision.copy(verificationEvidence = "Opened ${snapshot.packageName}"))
+                return true
+            }
             val combinedPauseCheck = "$assistReason ${decision.thought}".lowercase()
             val isGenuineSecurityGate = listOf(
                 "biometric", "fingerprint", "face", "captcha", "upi", "pin", "payment",
@@ -8533,7 +8917,7 @@ class TapMindAgentService : Service() {
 
             if (!isGenuineSecurityGate && !hasTriedAndHitCriticalBlocker && session.rejectedLazyPauseCountOnScreen < 2) {
                 session.rejectedLazyPauseCountOnScreen++
-                session.forceVisualAuditNextTurn = true
+                session.forceVisualAuditNextTurn = AgentRuntimeState.state.value.isVisionPowerEnabled
                 session.lastStepVerificationSummary =
                     "🛡️ SOLVE IT YOURSELF FIRST (NOT CRITICAL YET): Do NOT ask the user unless genuinely impossible or stuck after trying seriously! " +
                     "Try alternate `#id`, `TAP_XY(x,y)`, `SCROLL(text=...)`, `BACK`, Search, or an alternate source first!"
@@ -8614,6 +8998,33 @@ class TapMindAgentService : Service() {
             session.sameTargetClickRepeatCount = 0
         }
 
+        val repeatGuard = StepEffectDetectionEngine.checkIdempotentActionRepeatGuard(
+            action = decision.action,
+            targetLabel = decision.targetLabel ?: decision.elementId?.let { id -> snapshot.elements.firstOrNull { it.id == id }?.label },
+            targetViewId = decision.targetViewIdName ?: decision.elementId?.let { id -> snapshot.elements.firstOrNull { it.id == id }?.viewIdName },
+            appNameOrPackage = decision.appNameOrPackage,
+            typedText = decision.text,
+            currentPackage = snapshot.packageName,
+            activeGoal = activeUserCommand,
+            lastExecutedActionSignature = session.lastExecutedActionSignature,
+            lastStepConfirmedSuccess = session.lastStepConfirmedSuccess,
+            lastEffectReport = session.lastStepEffectReport,
+            consecutiveSameSignatureCount = session.consecutiveSameSignatureCount
+        )
+        if (repeatGuard.shouldBlockRepeat) {
+            session.errorOrStuckStrikeCount++
+            session.lastStepVerificationSummary = repeatGuard.reasonPrompt
+            chatRepository.addStepMessage(
+                stepNumber = stepNum,
+                thought = repeatGuard.userFriendlyNote,
+                actionBadge = "REPEAT BLOCKED 🛡️"
+            )
+            session.actionHistory.add("Step $stepNum [ANTI_REPEAT_LOCK]: Blocked duplicate ${decision.action.name}")
+            session.stepNum++
+            return false
+        }
+
+        val actionStartUptimeMs = android.os.SystemClock.uptimeMillis()
         val outcome = executeDecisionOrBatchOnDevice(
             session = session,
             a11y = liveA11y,
@@ -8673,7 +9084,8 @@ class TapMindAgentService : Service() {
             beforeSnapshot = snapshot,
             beforeSignature = currentSignature,
             decision = decision,
-            executionOutcome = outcome
+            executionOutcome = outcome,
+            actionStartUptimeMs = actionStartUptimeMs
         )
 
         session.stepNum++
@@ -9248,9 +9660,10 @@ class TapMindAgentService : Service() {
         session: AgentLoopSessionState,
         liveA11y: TapMindAccessibilityService,
         beforeSnapshot: ScreenUiSnapshot,
-        beforeSignature: String,
+        @Suppress("UNUSED_PARAMETER") beforeSignature: String,
         decision: AgentActionDecision,
-        executionOutcome: String
+        executionOutcome: String,
+        actionStartUptimeMs: Long = android.os.SystemClock.uptimeMillis()
     ) {
         val stepNum = session.stepNum
         val outcomeLower = executionOutcome.lowercase()
@@ -9258,6 +9671,17 @@ class TapMindAgentService : Service() {
             outcomeLower.contains("failed") ||
             outcomeLower.contains("could not") ||
             outcomeLower.contains("shifted or disappeared")
+
+        val resolvedTargetLabel = decision.targetLabel
+            ?: decision.elementId?.let { id -> beforeSnapshot.elements.firstOrNull { it.id == id }?.label }
+            ?: session.lastClickedElementLabel
+        val resolvedTargetViewId = decision.targetViewIdName
+            ?: decision.elementId?.let { id -> beforeSnapshot.elements.firstOrNull { it.id == id }?.viewIdName }
+
+        val beforeFingerprint = UiStateFingerprint.fromSnapshot(
+            snapshot = beforeSnapshot,
+            recentToastText = liveA11y.getRecentToastSummary(maxAgeMs = 4000L)
+        )
 
         val isHeavyNavAction = decision.action == AgentActionType.OPEN_APP ||
             decision.action == AgentActionType.OPEN_ACTIVITY ||
@@ -9275,7 +9699,7 @@ class TapMindAgentService : Service() {
             decision.action == AgentActionType.CLICK ||
                 decision.action == AgentActionType.TAP_XY ||
                 decision.action == AgentActionType.SWIPE ||
-                decision.action == AgentActionType.BACK -> 2600L
+                decision.action == AgentActionType.BACK -> 2400L
             isLocalTypeWithoutEnter -> 450L
             else -> 1100L
         }
@@ -9291,7 +9715,6 @@ class TapMindAgentService : Service() {
                 AgentRuntimeState.state.value.status == AgentRunStatus.RUNNING &&
                 (System.currentTimeMillis() - waitStart) < maxSettleWaitMs
             ) {
-                // Fast exit for plain TYPE without Enter once the typed text appears on screen
                 if (isLocalTypeWithoutEnter &&
                     typeVerifyProbe.isNotBlank() &&
                     afterSnapshot.elements.any { it.label.lowercase().contains(typeVerifyProbe) }
@@ -9311,136 +9734,86 @@ class TapMindAgentService : Service() {
                         isRunning = true
                     )
                 }
-                val changedFromBefore = afterSnapshot.packageName != beforeSnapshot.packageName ||
-                    currentSig != beforeSignature
 
-                if (changedFromBefore) {
-                    if (!stillLoading && (currentSig == lastSeenSig || stableNonLoadingFrames >= 1)) {
+                val liveFingerprintNow = UiStateFingerprint.fromSnapshot(
+                    snapshot = afterSnapshot,
+                    recentToastText = liveA11y.getRecentToastSummary(maxAgeMs = 4000L)
+                )
+                val probeDelta = StepEffectDetectionEngine.analyzeStepTransition(
+                    before = beforeFingerprint,
+                    after = liveFingerprintNow,
+                    action = decision.action,
+                    targetLabel = resolvedTargetLabel,
+                    targetViewId = resolvedTargetViewId,
+                    appNameOrPackage = decision.appNameOrPackage,
+                    typedText = decision.text,
+                    pressEnter = decision.pressEnter,
+                    executionOutcome = executionOutcome,
+                    recentMicroEvents = liveA11y.captureUiMicroEventsSince(actionStartUptimeMs)
+                )
+
+                val elapsedWaitMs = System.currentTimeMillis() - waitStart
+                if (probeDelta.isStrictlyConfirmed) {
+                    // For heavy nav / tab creation, give 1 quick frame settle (~70ms) so counters & new controls fully commit
+                    if (!stillLoading && (currentSig == lastSeenSig || stableNonLoadingFrames >= 1 || probeDelta.numericBadgeDeltas.isNotEmpty())) {
                         break
                     }
-                    if (!stillLoading) {
-                        stableNonLoadingFrames++
-                    } else {
-                        stableNonLoadingFrames = 0
-                    }
-                } else if (!stillLoading && !isHeavyNavAction && (System.currentTimeMillis() - waitStart) >= 320L) {
-                    // Non-navigation action showed no change after 320ms -> don't stall needlessly
+                    if (!stillLoading) stableNonLoadingFrames++ else stableNonLoadingFrames = 0
+                } else if (!stillLoading && !isHeavyNavAction && elapsedWaitMs >= 420L) {
                     break
-                } else if (!stillLoading && isHeavyNavAction && (System.currentTimeMillis() - waitStart) >= 850L) {
+                } else if (!stillLoading && isHeavyNavAction && elapsedWaitMs >= 950L) {
                     break
                 }
 
                 lastSeenSig = currentSig
                 val eventMarker = liveA11y.captureUiEventMarker()
-                liveA11y.awaitUiEventOrChangeFast(80L, sinceEventMarker = eventMarker)
+                liveA11y.awaitUiEventOrChangeFast(70L, sinceEventMarker = eventMarker)
                 if (AgentRuntimeState.state.value.status != AgentRunStatus.RUNNING) break
                 afterSnapshot = liveA11y.captureScreenSnapshot()
             }
         }
         session.firstStepLoadWaitDone = true
 
-        val afterSignature = computeUiSignature(afterSnapshot)
-        val afterStillLoading = !afterSnapshot.isOwnTapMindAppScreen && liveA11y.isScreenStillLoading(afterSnapshot)
+        val afterFingerprint = UiStateFingerprint.fromSnapshot(
+            snapshot = afterSnapshot,
+            recentToastText = liveA11y.getRecentToastSummary(maxAgeMs = 4000L)
+        )
+        val microEvents = liveA11y.captureUiMicroEventsSince(actionStartUptimeMs)
+        val effectReport = StepEffectDetectionEngine.analyzeStepTransition(
+            before = beforeFingerprint,
+            after = afterFingerprint,
+            action = decision.action,
+            targetLabel = resolvedTargetLabel,
+            targetViewId = resolvedTargetViewId,
+            appNameOrPackage = decision.appNameOrPackage,
+            typedText = decision.text,
+            pressEnter = decision.pressEnter,
+            executionOutcome = executionOutcome,
+            recentMicroEvents = microEvents
+        )
 
-        val beforeLabelSet = beforeSnapshot.elements.map { it.label.trim() }.filter { it.isNotBlank() }.toSet()
-        val afterLabels = afterSnapshot.elements.map { it.label.trim() }.filter { it.isNotBlank() }
-        val newlyAppearedLabels = afterLabels.filter { it !in beforeLabelSet }.distinct().take(7)
+        session.lastStepEffectReport = effectReport
+        if (effectReport.actionSignature == session.lastExecutedActionSignature) {
+            session.consecutiveSameSignatureCount++
+        } else {
+            session.lastExecutedActionSignature = effectReport.actionSignature
+            session.consecutiveSameSignatureCount = 1
+        }
+        session.lastStepConfirmedSuccess = effectReport.isStrictlyConfirmed
 
-        // For TYPE actions, mechanically verify whether the typed text (or prefix) is actually visible in the resulting UI!
         val typedTextToVerify = decision.text?.trim().orEmpty()
-        val typedTextVisibleOnScreen = if (decision.action == AgentActionType.TYPE && typedTextToVerify.isNotBlank()) {
-            val probe = typedTextToVerify.take(12).lowercase()
-            afterLabels.any { it.lowercase().contains(probe) } ||
-                afterSnapshot.packageName != beforeSnapshot.packageName ||
-                (decision.pressEnter && afterSignature != beforeSignature)
-        } else {
-            true
-        }
+        val afterLabels = afterSnapshot.elements.map { it.label.trim() }.filter { it.isNotBlank() }
 
-        val isConfirmed = when {
-            executionReportedFailure -> false
-            decision.action == AgentActionType.PEEK_NOTIFICATIONS ||
-                decision.action == AgentActionType.INSPECT_APP ||
-                decision.action == AgentActionType.CLIPBOARD_SET ||
-                decision.action == AgentActionType.CLIPBOARD_GET ||
-                decision.action == AgentActionType.MEDIA_CONTROL ||
-                decision.action == AgentActionType.DEVICE_UTILITY ||
-                decision.action == AgentActionType.KEY_PRESS ||
-                decision.action == AgentActionType.SWIPE ||
-                decision.action == AgentActionType.HIGHLIGHT_SCREEN ||
-                decision.action == AgentActionType.WAIT -> true
-            decision.action == AgentActionType.DIAL_NUMBER ||
-                decision.action == AgentActionType.SEND_SMS ||
-                decision.action == AgentActionType.SHARE_TEXT ||
-                decision.action == AgentActionType.SYSTEM_SETTINGS -> {
-                afterSnapshot.packageName != beforeSnapshot.packageName ||
-                    afterSignature != beforeSignature ||
-                    !executionReportedFailure
-            }
-            decision.action == AgentActionType.OPEN_APP ||
-                decision.action == AgentActionType.OPEN_ACTIVITY ||
-                decision.action == AgentActionType.OPEN_URL -> {
-                afterSnapshot.packageName != applicationContext.packageName &&
-                    !afterSnapshot.isOwnTapMindAppScreen &&
-                    (afterSnapshot.packageName != beforeSnapshot.packageName || afterSignature != beforeSignature)
-            }
-            decision.action == AgentActionType.CLICK || decision.action == AgentActionType.TAP_XY || decision.action == AgentActionType.LONG_CLICK -> {
-                val clickedNodeBefore = decision.elementId?.let { id ->
-                    beforeSnapshot.elements.firstOrNull { it.id == id }
-                }
-                val sameUnchangedButtonStillThere = clickedNodeBefore != null &&
-                    afterSnapshot.packageName == beforeSnapshot.packageName &&
-                    afterSnapshot.elements.any { el ->
-                        el.label.equals(clickedNodeBefore.label, ignoreCase = true) &&
-                            kotlin.math.abs(el.centerX - clickedNodeBefore.centerX) < 28 &&
-                            kotlin.math.abs(el.centerY - clickedNodeBefore.centerY) < 28
-                    }
-                afterSnapshot.packageName != beforeSnapshot.packageName ||
-                    afterSignature != beforeSignature ||
-                    !sameUnchangedButtonStillThere
-            }
-            decision.action == AgentActionType.TYPE -> {
-                typedTextVisibleOnScreen && (afterSignature != beforeSignature || afterSnapshot.packageName != beforeSnapshot.packageName)
-            }
-            decision.action == AgentActionType.SCROLL ||
-                decision.action == AgentActionType.BACK -> {
-                afterSignature != beforeSignature || afterSnapshot.packageName != beforeSnapshot.packageName
-            }
-            else -> true
-        }
-
-        // Build factual Ground-Truth Mechanical Diff report for AI's next-step verification!
-        val pkgDiff = if (beforeSnapshot.packageName != afterSnapshot.packageName) {
-            "App changed: ${beforeSnapshot.packageName.substringAfterLast('.')} -> ${afterSnapshot.packageName.substringAfterLast('.')}"
-        } else {
-            "Same app: ${afterSnapshot.packageName.substringAfterLast('.')}"
-        }
-        val newUiDiff = if (newlyAppearedLabels.isNotEmpty()) {
-            " | New UI: [${newlyAppearedLabels.joinToString(", ") { it.take(26) }}]"
-        } else {
-            " | New UI: none"
-        }
-        val loadingWarning = if (afterStillLoading) " | ⏳ STILL LOADING — consider wait_and_watch!" else ""
-        val typeWarning = if (decision.action == AgentActionType.TYPE && !typedTextVisibleOnScreen) {
-            " | ⚠️ TYPED TEXT '${typedTextToVerify.take(20)}' NOT VISIBLE IN FIELD!"
-        } else {
-            ""
-        }
-
-        session.lastStepConfirmedSuccess = isConfirmed
-        if (isConfirmed) {
+        if (effectReport.isStrictlyConfirmed) {
             session.errorOrStuckStrikeCount = 0
+            val completionHint = if (effectReport.numericBadgeDeltas.isNotEmpty() || effectReport.packageChanged) {
+                " If this already completed ORIGINAL_USER_GOAL, call `finish_task` IMMEDIATELY — DO NOT repeat the same button!"
+            } else ""
             session.lastStepVerificationSummary =
-                "Step $stepNum [${decision.action}] MECH_CHANGED ✓ ($pkgDiff$newUiDiff$loadingWarning$typeWarning | Raw: $executionOutcome). Verify on LIVE_SCREEN_UI if this matches expected milestone before proceeding!"
-            session.actionHistory.add("Verify Step $stepNum: CHANGED ✓ ($pkgDiff)")
+                "Step $stepNum [${decision.action}] ${effectReport.strictProofSummary}$completionHint | Raw: $executionOutcome"
+            session.actionHistory.add("Verify Step $stepNum: ${effectReport.strictProofSummary.take(110)}")
 
-            // Dynamic ZERO-hardcode Bluetooth voice update for EVERY meaningful verified step!
             val afterAppLabel = resolveAppDisplayLabelForPackage(afterSnapshot.packageName)
-            val clickedLabel = session.lastClickedElementLabel
-                ?.takeIf { it.isNotBlank() }
-                ?: decision.elementId?.let { id -> beforeSnapshot.elements.firstOrNull { it.id == id }?.label }
-                ?: decision.targetLabel
-                ?: decision.appNameOrPackage
             val isSearchAction = session.activeUserCommand.contains("search", ignoreCase = true) ||
                 session.activeUserCommand.contains("सर्च", ignoreCase = true) ||
                 session.activeUserCommand.contains("play", ignoreCase = true) ||
@@ -9452,10 +9825,10 @@ class TapMindAgentService : Service() {
                     afterAppDisplayLabel = afterAppLabel,
                     beforePackage = beforeSnapshot.packageName,
                     afterPackage = afterSnapshot.packageName,
-                    targetElementLabel = clickedLabel,
+                    targetElementLabel = resolvedTargetLabel ?: decision.appNameOrPackage,
                     typedText = typedTextToVerify.takeIf { it.isNotBlank() },
                     isSearchSubmit = isSearchAction,
-                    newlyAppearedLabels = newlyAppearedLabels,
+                    newlyAppearedLabels = effectReport.appearedElements.ifEmpty { afterLabels.take(4) },
                     lastSpokenStepLine = session.lastDynamicSpokenStepLine
                 )
             } else null
@@ -9489,7 +9862,7 @@ class TapMindAgentService : Service() {
                 }
             }
             session.lastStepVerificationSummary =
-                "Step $stepNum [${decision.action}] NO EFFECT / UNCONFIRMED ✗ ($pkgDiff$newUiDiff$loadingWarning$typeWarning | Raw: $executionOutcome). Verify on LIVE_SCREEN_UI whether it needs wait_and_watch or a different control!"
+                "Step $stepNum [${decision.action}] ${effectReport.strictProofSummary} | Raw: $executionOutcome"
             session.actionHistory.add("Verify Step $stepNum: UNCONFIRMED ✗ -> Re-verify")
             chatRepository.addStepMessage(
                 stepNumber = stepNum,
@@ -9699,9 +10072,36 @@ class TapMindAgentService : Service() {
             summaryHindi = doneHindi
         )
 
-        // 2c. Announce completion on connected Band speaker (unless muted or Option A server voice is active)
+        // 2c. Announce completion via Option A server live voice (in Task Mode) OR Band TTS (outside Task Mode)
         val liveDuplexActive = AgentRuntimeState.state.value.isTaskLiveDuplexAudioActive
-        if (!isExecuteModeSilentNow() && !liveDuplexActive) {
+        val duplexEngineNow = (session.livePipe as? com.example.ai.GeminiTaskLiveWebSocketEngine)
+            ?: (persistentTaskPipe as? com.example.ai.GeminiTaskLiveWebSocketEngine)
+        val completionIntent = StepEffectDetectionEngine.classifyTaskIntentProfile(session.activeUserCommand)
+        val extractedReadingSpeech = if (completionIntent == TaskIntentProfile.READ_AND_SPEAK_ARTICLE) {
+            session.lastOfflineVisualAudit?.extractedReadableExcerpt?.takeIf { it.isNotBlank() }
+                ?: decision.verificationEvidence.takeIf { it.isNotBlank() }
+                ?: doneHindi
+        } else {
+            doneHindi
+        }
+        if (duplexEngineNow != null && liveDuplexActive) {
+            serviceScope.launch(Dispatchers.IO) {
+                runCatching {
+                    taskLiveAudioDuplexController.startSession()
+                    val promptForVoice = if (completionIntent == TaskIntentProfile.READ_AND_SPEAK_ARTICLE) {
+                        "आर्टिकल खुल गया है। अब यूज़र को इस आर्टिकल की मुख्य जानकारी साफ़-साफ़ हिंदी में पढ़कर सुनाओ: $extractedReadingSpeech"
+                    } else {
+                        doneHindi
+                    }
+                    duplexEngineNow.dispatchToolResponseAndSpeakIfNeeded(
+                        resultSummary = "Task verified complete on screen: ${decision.verificationEvidence.ifBlank { doneHindi }}",
+                        speakHindiPrompt = promptForVoice
+                    )
+                }.onFailure { err ->
+                    Log.w(TAG, "Option A task completion voice confirmation failed: ${err.message}")
+                }
+            }
+        } else if (!isExecuteModeSilentNow() && !liveDuplexActive) {
             val finalVoiceLine = DynamicTaskStepVoiceBuilder.buildFinalDoneAnnouncement(
                 rawGoal = session.activeUserCommand,
                 verificationEvidence = decision.verificationEvidence,
@@ -11120,7 +11520,7 @@ class TapMindAgentService : Service() {
         val isPhoneUnlocked = km?.isKeyguardLocked != true
         val effectiveShowHud = isPhoneUnlocked && (showHud || liveStateNow.isFloatingSkydiveActive)
         val effectiveListeningGlow = liveStateNow.isFloatingListeningGlow
-        val showMicMuteControl = liveStateNow.isTaskLiveDuplexAudioActive && liveStateNow.isTaskLiveWsConnected
+        val showMicMuteControl = liveStateNow.activeAppMode == TapMindAppMode.TASK_MODE && liveStateNow.isTaskLiveDuplexAudioActive
         val isMicMutedNow = liveStateNow.isTaskLiveMicMuted
         if (effectiveShowHud) {
             val a11y = TapMindAccessibilityService.instance.value
@@ -11134,6 +11534,7 @@ class TapMindAgentService : Service() {
                     isFloatingSkydiveMode = liveStateNow.isFloatingSkydiveActive,
                     floatingReplyText = liveStateNow.floatingReplyText,
                     floatingReplySeq = liveStateNow.floatingReplySeq,
+                    isFloatingReplyStreaming = liveStateNow.isFloatingReplyStreaming,
                     isTaskLiveMicControlVisible = showMicMuteControl,
                     isTaskLiveMicMuted = isMicMutedNow
                 )
@@ -11146,6 +11547,7 @@ class TapMindAgentService : Service() {
                     isFloatingSkydiveMode = liveStateNow.isFloatingSkydiveActive,
                     floatingReplyText = liveStateNow.floatingReplyText,
                     floatingReplySeq = liveStateNow.floatingReplySeq,
+                    isFloatingReplyStreaming = liveStateNow.isFloatingReplyStreaming,
                     isTaskLiveMicControlVisible = showMicMuteControl,
                     isTaskLiveMicMuted = isMicMutedNow
                 )
@@ -11254,7 +11656,7 @@ class TapMindAgentService : Service() {
         val liveStateNow = AgentRuntimeState.state.value
         val effectiveShowHud = showHud || liveStateNow.isFloatingSkydiveActive
         val effectiveListeningGlow = isListeningMic || liveStateNow.isFloatingListeningGlow
-        val showMicMuteControl = liveStateNow.isTaskLiveDuplexAudioActive && liveStateNow.isTaskLiveWsConnected
+        val showMicMuteControl = liveStateNow.activeAppMode == TapMindAppMode.TASK_MODE && liveStateNow.isTaskLiveDuplexAudioActive
         val isMicMutedNow = liveStateNow.isTaskLiveMicMuted
         val a11y = TapMindAccessibilityService.instance.value
         if (effectiveShowHud) {
@@ -11272,6 +11674,7 @@ class TapMindAgentService : Service() {
                     isFloatingSkydiveMode = liveStateNow.isFloatingSkydiveActive,
                     floatingReplyText = liveStateNow.floatingReplyText,
                     floatingReplySeq = liveStateNow.floatingReplySeq,
+                    isFloatingReplyStreaming = liveStateNow.isFloatingReplyStreaming,
                     isTaskLiveMicControlVisible = showMicMuteControl,
                     isTaskLiveMicMuted = isMicMutedNow
                 )
@@ -11288,6 +11691,7 @@ class TapMindAgentService : Service() {
                     isFloatingSkydiveMode = liveStateNow.isFloatingSkydiveActive,
                     floatingReplyText = liveStateNow.floatingReplyText,
                     floatingReplySeq = liveStateNow.floatingReplySeq,
+                    isFloatingReplyStreaming = liveStateNow.isFloatingReplyStreaming,
                     isTaskLiveMicControlVisible = showMicMuteControl,
                     isTaskLiveMicMuted = isMicMutedNow
                 )
@@ -12387,14 +12791,16 @@ class TapMindAgentService : Service() {
 
         private val GENERIC_EVIDENCE_STOP_WORDS = setOf(
             "the", "and", "for", "with", "that", "this", "from", "into", "now", "here",
-            "screen", "page", "app", "open", "opened", "opening", "done", "complete",
+            "screen", "page", "app", "open", "opened", "opening", "cleanly", "launched",
+            "started", "foreground", "active", "only", "stopped", "paused", "done", "complete",
             "completed", "completing", "finish", "finished", "success", "successful",
             "successfully", "succeeded", "verified", "verify", "visible", "shown",
             "showing", "appears", "appeared", "task", "user", "goal", "button",
             "click", "clicked", "tap", "tapped", "step", "steps", "result", "results",
             "matches", "matched", "requested", "check", "checked", "live", "ui",
             "package", "status", "ok", "true", "yes", "all",
-            "hai", "hain", "gaya", "gayi", "ho", "kar", "kiya", "pura", "poora"
+            "hai", "hain", "gaya", "gayi", "ho", "kar", "kiya", "pura", "poora",
+            "khula", "khola", "khul"
         )
 
         /**
@@ -12451,7 +12857,9 @@ class TapMindAgentService : Service() {
             packageName: String,
             visibleLabels: List<String>,
             editableLabels: List<String> = emptyList(),
-            alreadySearchedQuery: String = ""
+            alreadySearchedQuery: String = "",
+            extraVerifiedProofTokens: Set<String> = emptySet(),
+            allowLiteralAppOpenProof: Boolean = false
         ): Boolean {
             val trimmed = evidenceText.trim()
             if (trimmed.isBlank() || visibleLabels.isEmpty()) return false
@@ -12493,8 +12901,10 @@ class TapMindAgentService : Service() {
                 tok !in pkgTokens && tok != "com" && tok != "android" && tok != "google"
             }
 
+            // If literal open-only scope is verified (e.g. "केवल Chrome खोलो" and com.android.chrome is foreground with real UI elements),
+            // referencing the opened package token IS valid proof of completion!
             if (nonPackageTokens.isEmpty()) {
-                return false
+                return allowLiteralAppOpenProof && evidenceTokens.any { it in pkgTokens }
             }
 
             // Anti-query-echo check: if the user searched something and the evidence ONLY quotes the exact typed search query
@@ -12503,8 +12913,9 @@ class TapMindAgentService : Service() {
                 return false
             }
 
+            val extraDeltaLower = extraVerifiedProofTokens.map { it.lowercase() }.toSet()
             val matchedCount = nonPackageTokens.count { token ->
-                elementsTextLower.contains(token)
+                elementsTextLower.contains(token) || token in extraDeltaLower
             }
             val requiredMatches = if (nonPackageTokens.size == 1) 1 else minOf(2, nonPackageTokens.size)
             return matchedCount >= requiredMatches

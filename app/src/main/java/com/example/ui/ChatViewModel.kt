@@ -354,6 +354,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         AgentRuntimeState.setActiveAppMode(getApplication(), mode)
         if (mode == TapMindAppMode.TASK_MODE) {
             AgentRuntimeState.setTaskSubMode(getApplication(), TaskSubMode.EXECUTE_MODE)
+            AgentRuntimeState.setTaskLiveMicMuted(false)
             if (isTaskModeUnlocked()) {
                 TapMindAgentService.connectTaskLiveVoiceSession(getApplication(), startVoiceLoop = true)
             }

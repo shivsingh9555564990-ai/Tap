@@ -424,7 +424,8 @@ fun TapMindChatScreen(
     LaunchedEffect(activeTab, bandState.isAppUnlockedForBand, permissionStatus.isMicrophoneEnabled) {
         if (activeTab == TapMindNavTab.TASK_AGENT && bandState.isAppUnlockedForBand) {
             val stNow = liveState
-            if (!stNow.isTaskLiveDuplexAudioActive && !stNow.isTaskLiveWsConnecting) {
+            val needsMicReSync = permissionStatus.isMicrophoneEnabled && !stNow.isTaskLiveVoiceLoopActive
+            if ((!stNow.isTaskLiveDuplexAudioActive && !stNow.isTaskLiveWsConnecting) || needsMicReSync) {
                 viewModel.connectTaskLiveVoiceSession(startVoiceLoop = true)
             }
             if (!permissionStatus.isMicrophoneEnabled && !promptedTaskMicThisSession) {
@@ -952,12 +953,12 @@ fun TapMindChatScreen(
                             Text(
                                 text = liveState.taskLivePartialTranscript,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                                    .padding(horizontal = 16.dp, vertical = 3.dp)
                             )
                         }
                     }

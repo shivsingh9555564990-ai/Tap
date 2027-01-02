@@ -126,6 +126,9 @@ class OnScreenHudOverlay(
     private var latestReplySeq: Long = 0L
 
     @Volatile
+    private var latestReplyStreaming: Boolean = false
+
+    @Volatile
     private var latestShowTaskLiveMicControl: Boolean = false
 
     @Volatile
@@ -691,7 +694,11 @@ class OnScreenHudOverlay(
             keyboardInputCard?.visibility = View.GONE
         }
 
-        updateTransparentTypewriterReply(latestReplyText.trim(), latestReplySeq)
+        updateTransparentTypewriterReply(
+            replyClean = latestReplyText.trim(),
+            replySeq = latestReplySeq,
+            isStreaming = latestReplyStreaming
+        )
 
         updateRingPulseAnimation(
             shouldPulse = model.shouldPulse,
@@ -791,7 +798,11 @@ class OnScreenHudOverlay(
         mainHandler.post(ticker)
     }
 
-    private fun updateTransparentTypewriterReply(replyClean: String, replySeq: Long) {
+    private fun updateTransparentTypewriterReply(
+        replyClean: String,
+        replySeq: Long,
+        isStreaming: Boolean = false
+    ) {
         val card = replyBubbleCard
         val body = replyBubbleBody
         if (replyClean.isBlank()) {
@@ -802,21 +813,52 @@ class OnScreenHudOverlay(
             card?.visibility = View.GONE
             return
         }
-        if ((replySeq > 0L && replySeq <= globalLastDismissedReplySeq) ||
-            (replySeq == 0L && replyClean == activeReplyDismissedText)
+        if (!isStreaming && ((replySeq > 0L && replySeq <= globalLastDismissedReplySeq) ||
+            (replySeq == 0L && replyClean == activeReplyDismissedText))
         ) {
             card?.alpha = 1f
             card?.visibility = View.GONE
             return
         }
+
+        // REAL-TIME STREAMING SUBTITLE MODE:
+        // Displays incoming word chunks IMMEDIATELY in sync with spoken audio using a clean
+        // 2-line sliding window so old words scroll away and the floating bubble auto-vanishes!
+        if (isStreaming) {
+            if (card == null || body == null) return
+            activeReplyDismissedText = ""
+            cancelReplyAnimationsAndTimers()
+            activeReplySeq = replySeq
+            activeReplySourceText = replyClean
+            activeReplyShownCount = replyClean.length
+            activeReplyFinishedTypingAtUptimeMs = 0L
+            activeReplyHoldMs = 1800L
+            activeReplyFadingOut = false
+
+            val rollingWindow = formatRollingLiveSubtitle(replyClean, maxChars = 104)
+            card.alpha = 1f
+            card.visibility = View.VISIBLE
+            body.text = rollingWindow
+            clampLiveLayoutAfterContentChange()
+            return
+        }
+
         val isSameActiveReply = replyClean == activeReplySourceText
         if (isSameActiveReply) {
             if (replySeq > 0L) activeReplySeq = replySeq
             if (card?.visibility == View.VISIBLE) {
-                // Same reply is actively typing, holding, or fading out — keep animation smooth without resetting.
+                if (activeReplyFinishedTypingAtUptimeMs == 0L && typewriterRunnable == null && !activeReplyFadingOut) {
+                    activeReplyFinishedTypingAtUptimeMs = android.os.SystemClock.uptimeMillis()
+                    scheduleReplyAutoDismiss(
+                        card = card,
+                        body = body ?: return,
+                        replyClean = replyClean,
+                        replySeq = replySeq,
+                        delayMs = 1900L
+                    )
+                }
                 return
             }
-            // Resuming on a freshly re-attached overlay after temporary HUD hide during Task Mode click/screenshot:
             if (card == null || body == null) return
             if (activeReplyFadingOut) {
                 card.visibility = View.GONE
@@ -835,7 +877,7 @@ class OnScreenHudOverlay(
                 cancelReplyAnimationsAndTimers()
                 card.alpha = 1f
                 card.visibility = View.VISIBLE
-                body.text = replyClean
+                body.text = formatRollingLiveSubtitle(replyClean, maxChars = 120)
                 scheduleReplyAutoDismiss(
                     card = card,
                     body = body,
@@ -845,7 +887,6 @@ class OnScreenHudOverlay(
                 )
                 return
             }
-            // Resume typing smoothly from the character already reached (never restart from 0!)
             cancelReplyAnimationsAndTimers()
             card.alpha = 1f
             card.visibility = View.VISIBLE
@@ -860,14 +901,37 @@ class OnScreenHudOverlay(
         }
 
         if (card == null || body == null) return
+        // If transitioning straight from live streaming into final turn text extending the streamed prefix,
+        // avoid re-typing from char 0 — keep words instant and schedule quick auto-vanish!
+        val extendingStreamedPrefix = activeReplySourceText.isNotBlank() &&
+            replyClean.startsWith(activeReplySourceText.take(20), ignoreCase = true)
         activeReplyDismissedText = ""
         cancelReplyAnimationsAndTimers()
         activeReplySeq = replySeq
         activeReplySourceText = replyClean
+        activeReplyFadingOut = false
+
+        if (extendingStreamedPrefix) {
+            activeReplyShownCount = replyClean.length
+            activeReplyFinishedTypingAtUptimeMs = android.os.SystemClock.uptimeMillis()
+            activeReplyHoldMs = 2000L
+            card.alpha = 1f
+            card.visibility = View.VISIBLE
+            body.text = formatRollingLiveSubtitle(replyClean, maxChars = 115)
+            clampLiveLayoutAfterContentChange()
+            scheduleReplyAutoDismiss(
+                card = card,
+                body = body,
+                replyClean = replyClean,
+                replySeq = replySeq,
+                delayMs = 2000L
+            )
+            return
+        }
+
         activeReplyShownCount = 0
         activeReplyFinishedTypingAtUptimeMs = 0L
         activeReplyHoldMs = computeReplyHoldDurationMs(replyClean.length)
-        activeReplyFadingOut = false
 
         card.alpha = 1f
         card.visibility = View.VISIBLE
@@ -951,6 +1015,7 @@ class OnScreenHudOverlay(
         isFloatingSkydiveMode: Boolean = false,
         floatingReplyText: String = "",
         floatingReplySeq: Long = 0L,
+        isFloatingReplyStreaming: Boolean = false,
         isTaskLiveMicControlVisible: Boolean = false,
         isTaskLiveMicMuted: Boolean = false
     ) {
@@ -967,7 +1032,8 @@ class OnScreenHudOverlay(
                 latestFloatingSkydiveMode = isFloatingSkydiveMode
                 latestShowTaskLiveMicControl = isTaskLiveMicControlVisible
                 latestTaskLiveMicMuted = isTaskLiveMicMuted
-                if (floatingReplySeq > 0L && floatingReplySeq <= globalLastDismissedReplySeq) {
+                latestReplyStreaming = isFloatingReplyStreaming
+                if (!isFloatingReplyStreaming && floatingReplySeq > 0L && floatingReplySeq <= globalLastDismissedReplySeq) {
                     latestReplyText = ""
                     latestReplySeq = 0L
                 } else {
@@ -1713,6 +1779,19 @@ class OnScreenHudOverlay(
 
         internal fun computeReplyHoldDurationMs(textLength: Int): Long {
             return (2600L + textLength.coerceAtLeast(0) * 22L).coerceIn(2800L, 5200L)
+        }
+
+        /**
+         * Keeps live streaming captions strictly compact (<= 2 clean lines) by sliding forward on
+         * word boundaries as new words stream in, so old words fade off and the screen stays clear.
+         */
+        internal fun formatRollingLiveSubtitle(raw: String, maxChars: Int = 104): String {
+            val clean = raw.replace(Regex("\\s+"), " ").trim()
+            if (clean.length <= maxChars) return clean
+            val tail = clean.takeLast(maxChars)
+            val firstSpace = tail.indexOf(' ')
+            val cleanTail = if (firstSpace in 1..20) tail.substring(firstSpace + 1) else tail
+            return "…$cleanTail"
         }
 
         @Volatile

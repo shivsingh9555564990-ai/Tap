@@ -367,6 +367,8 @@ class TapMindAccessibilityService : AccessibilityService() {
 
     private val recentNotifications = CopyOnWriteArrayList<CapturedPhoneNotification>()
 
+    private val recentUiMicroEvents = CopyOnWriteArrayList<Pair<Long, String>>()
+
     @Volatile
     var latestCapturedOtp: String = ""
         private set
@@ -444,13 +446,28 @@ class TapMindAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun markUiEventArrived() {
-        lastUiEventTimestampMs = android.os.SystemClock.uptimeMillis()
+    private fun markUiEventArrived(eventTag: String = "", eventDetail: String = "") {
+        val uptimeNow = android.os.SystemClock.uptimeMillis()
+        lastUiEventTimestampMs = uptimeNow
         uiEventCounter.incrementAndGet()
+        if (eventTag.isNotBlank()) {
+            val formatted = if (eventDetail.isNotBlank()) "$eventTag:${eventDetail.take(40)}" else eventTag
+            recentUiMicroEvents.add(uptimeNow to formatted)
+            while (recentUiMicroEvents.size > 60) {
+                runCatching { recentUiMicroEvents.removeAt(0) }.getOrNull() ?: break
+            }
+        }
         uiEventSignal.complete(Unit)
     }
 
     fun captureUiEventMarker(): Long = uiEventCounter.get()
+
+    fun captureUiMicroEventsSince(sinceUptimeMs: Long): List<String> {
+        return recentUiMicroEvents
+            .filter { (ts, _) -> ts >= sinceUptimeMs }
+            .map { it.second }
+            .distinct()
+    }
 
     private fun maybeEnsureBackgroundWakeWordAlive() {
         val now = System.currentTimeMillis()
@@ -477,10 +494,15 @@ class TapMindAccessibilityService : AccessibilityService() {
             lastKnownPackage = pkg
         }
 
+        val evtDetail = (event.text?.firstOrNull()?.toString()
+            ?: event.contentDescription?.toString()
+            ?: event.className?.toString()?.substringAfterLast('.'))
+            .orEmpty().replace("\n", " ").trim()
+
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
                 if (pkg != packageName) {
-                    markUiEventArrived()
+                    markUiEventArrived("SCROLLED", evtDetail)
                 }
                 lastUserInteractionTimestamp = System.currentTimeMillis()
                 recordHumanAssistInteractionIfWaiting(pkg, event, "Scrolled")
@@ -504,28 +526,36 @@ class TapMindAccessibilityService : AccessibilityService() {
                     ) {
                         currentActivityShortName = clsShort
                     }
-                    markUiEventArrived()
+                    markUiEventArrived("WINDOW_STATE", clsShort.ifBlank { pkg.substringAfterLast('.') })
                     recordHumanAssistInteractionIfWaiting(pkg, event, "Switched window")
                 }
                 maybeEnsureBackgroundWakeWordAlive()
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                 if (pkg != packageName) {
-                    markUiEventArrived()
+                    markUiEventArrived("VIEW_CLICKED", evtDetail)
                 }
                 recordHumanAssistInteractionIfWaiting(pkg, event, "Clicked")
             }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
                 if (pkg != packageName) {
-                    markUiEventArrived()
+                    markUiEventArrived("TEXT_CHANGED", evtDetail)
                 }
                 recordHumanAssistInteractionIfWaiting(pkg, event, "Typed")
             }
-            AccessibilityEvent.TYPE_VIEW_FOCUSED,
-            AccessibilityEvent.TYPE_VIEW_SELECTED,
+            AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
+                if (pkg != packageName) {
+                    markUiEventArrived("FOCUSED", evtDetail)
+                }
+            }
+            AccessibilityEvent.TYPE_VIEW_SELECTED -> {
+                if (pkg != packageName) {
+                    markUiEventArrived("SELECTED", evtDetail)
+                }
+            }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 if (pkg != packageName) {
-                    markUiEventArrived()
+                    markUiEventArrived("CONTENT_CHANGED", evtDetail)
                 }
             }
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
@@ -537,6 +567,7 @@ class TapMindAccessibilityService : AccessibilityService() {
                         lastToastText = inlineText.take(180)
                         lastToastAtMs = System.currentTimeMillis()
                     }
+                    markUiEventArrived("NOTIFICATION", inlineText)
                     captureIncomingNotificationEvent(pkg, event)
                 }
             }
@@ -818,6 +849,7 @@ class TapMindAccessibilityService : AccessibilityService() {
         isFloatingSkydiveMode: Boolean = false,
         floatingReplyText: String = "",
         floatingReplySeq: Long = 0L,
+        isFloatingReplyStreaming: Boolean = false,
         isTaskLiveMicControlVisible: Boolean = false,
         isTaskLiveMicMuted: Boolean = false
     ) {
@@ -833,6 +865,7 @@ class TapMindAccessibilityService : AccessibilityService() {
             isFloatingSkydiveMode = isFloatingSkydiveMode,
             floatingReplyText = floatingReplyText,
             floatingReplySeq = floatingReplySeq,
+            isFloatingReplyStreaming = isFloatingReplyStreaming,
             isTaskLiveMicControlVisible = isTaskLiveMicControlVisible,
             isTaskLiveMicMuted = isTaskLiveMicMuted
         )

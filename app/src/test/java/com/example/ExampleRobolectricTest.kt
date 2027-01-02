@@ -1094,7 +1094,8 @@ class ExampleRobolectricTest {
     fun `vision power defaults off and dynamic thinking tools are exposed without hardcoding`() {
         val defaults = com.example.agent.AgentLiveState()
         assertFalse(defaults.isVisionPowerEnabled)
-        assertEquals(com.example.agent.AiThinkingLevel.DEFAULT, defaults.currentAiThinkingLevel)
+        assertEquals(com.example.agent.AiThinkingLevel.MEDIUM, defaults.currentAiThinkingLevel)
+        assertEquals(4096, com.example.agent.AiThinkingLevel.MEDIUM.geminiThinkingBudget)
         assertEquals(com.example.agent.AiThinkingLevel.MEDIUM, com.example.agent.AiThinkingLevel.fromRaw("medium"))
         assertEquals(com.example.agent.AiThinkingLevel.MAX, com.example.agent.AiThinkingLevel.fromRaw("high"))
         assertEquals(com.example.agent.AiThinkingLevel.DEFAULT, com.example.agent.AiThinkingLevel.fromRaw("unknown"))
@@ -1319,6 +1320,29 @@ class ExampleRobolectricTest {
                 isOtherCaptureBusy = false
             )
         )
+        // 2b. Strictly allowed ONLY in TASK_MODE (never opens permanent mic in NORMAL_MODE)
+        assertFalse(
+            com.example.band.TaskLiveAudioDuplexController.shouldOpenTaskLiveMic(
+                isDuplexSessionActive = true,
+                isBandUnlocked = true,
+                hasMicPermission = true,
+                isMicMutedByUser = false,
+                isAiStreamingOrPlaying = false,
+                isOtherCaptureBusy = false,
+                isTaskModeActive = false
+            )
+        )
+        assertTrue(
+            com.example.band.TaskLiveAudioDuplexController.shouldOpenTaskLiveMic(
+                isDuplexSessionActive = true,
+                isBandUnlocked = true,
+                hasMicPermission = true,
+                isMicMutedByUser = false,
+                isAiStreamingOrPlaying = false,
+                isOtherCaptureBusy = false,
+                isTaskModeActive = true
+            )
+        )
 
         // 3. Rolling PCM buffer stays strictly bounded without dropping newest audio chunks
         val rolling = java.util.ArrayDeque<ByteArray>()
@@ -1526,6 +1550,437 @@ class ExampleRobolectricTest {
             // Restore Normal Mode cleanly
             com.example.agent.AgentRuntimeState.setActiveAppMode(ctx, com.example.agent.TapMindAppMode.NORMAL_MODE)
         }
+
+    @Test
+    fun `visionless step effect engine detects numeric tab counter increment, state toggles, URL changes, and rejects unchanged screens`() {
+        val tabBadgeBefore = com.example.agent.UiElementFingerprint(
+            viewIdName = "com.android.chrome:id/tab_switcher_button",
+            label = "1 open tab",
+            rawText = "1",
+            contentDesc = "1 open tab",
+            className = "android.widget.ImageButton",
+            isEditable = false,
+            isCheckable = false,
+            isChecked = false,
+            isSelected = false,
+            isFocused = false,
+            isEnabled = true
+        )
+        val tabBadgeAfter = tabBadgeBefore.copy(
+            label = "2 open tabs",
+            rawText = "2",
+            contentDesc = "2 open tabs"
+        )
+        val addressBefore = com.example.agent.UiElementFingerprint(
+            viewIdName = "com.android.chrome:id/url_bar",
+            label = "Search or type web address",
+            rawText = "Search or type web address",
+            contentDesc = "",
+            className = "android.widget.EditText",
+            isEditable = true,
+            isCheckable = false,
+            isChecked = false,
+            isSelected = false,
+            isFocused = false,
+            isEnabled = true
+        )
+
+        val beforeState = com.example.agent.UiStateFingerprint(
+            packageName = "com.android.chrome",
+            activityShortName = "ChromeTabbedActivity",
+            elements = listOf(tabBadgeBefore, addressBefore)
+        )
+        val afterTabOpened = com.example.agent.UiStateFingerprint(
+            packageName = "com.android.chrome",
+            activityShortName = "ChromeTabbedActivity",
+            elements = listOf(tabBadgeAfter, addressBefore)
+        )
+
+        // 1. Chrome 1 open tab -> 2 open tabs is strictly confirmed WITHOUT Vision
+        val tabDeltaReport = com.example.agent.StepEffectDetectionEngine.analyzeStepTransition(
+            before = beforeState,
+            after = afterTabOpened,
+            action = com.example.ai.AgentActionType.CLICK,
+            targetLabel = "New tab",
+            targetViewId = "com.android.chrome:id/new_tab_button",
+            executionOutcome = "Clicked 'New tab' cleanly.",
+            recentMicroEvents = listOf("CONTENT_CHANGED:com.android.chrome")
+        )
+        assertTrue(tabDeltaReport.isStrictlyConfirmed)
+        assertTrue(tabDeltaReport.numericBadgeDeltas.isNotEmpty())
+        assertTrue(tabDeltaReport.strictProofSummary.contains("[VERIFIED_BY_UI_TREE_DELTA]"))
+        assertTrue(tabDeltaReport.strictProofSummary.contains("COUNTER_DELTA"))
+        assertTrue(tabDeltaReport.proofTokens.contains("2"))
+
+        // 2. Unchanged screen with identical UI elements fails strict confirmation
+        val noDeltaReport = com.example.agent.StepEffectDetectionEngine.analyzeStepTransition(
+            before = beforeState,
+            after = beforeState,
+            action = com.example.ai.AgentActionType.CLICK,
+            targetLabel = "Dead Button",
+            targetViewId = "com.android.chrome:id/dead_btn",
+            executionOutcome = "Clicked 'Dead Button'.",
+            recentMicroEvents = emptyList()
+        )
+        assertFalse(noDeltaReport.isStrictlyConfirmed)
+        assertTrue(noDeltaReport.strictProofSummary.contains("[NO_EFFECTIVE_UI_DELTA]"))
+
+        // 3. Toggle switch flip & URL address mutation are detected cleanly
+        val switchOff = com.example.agent.UiElementFingerprint(
+            viewIdName = "android:id/switch_widget",
+            label = "Wi-Fi",
+            rawText = "Wi-Fi",
+            contentDesc = "",
+            className = "android.widget.Switch",
+            isEditable = false,
+            isCheckable = true,
+            isChecked = false,
+            isSelected = false,
+            isFocused = false,
+            isEnabled = true
+        )
+        val switchOn = switchOff.copy(isChecked = true)
+        val addressNavigated = addressBefore.copy(
+            label = "https://example.com",
+            rawText = "https://example.com"
+        )
+        val toggleAndUrlReport = com.example.agent.StepEffectDetectionEngine.analyzeStepTransition(
+            before = com.example.agent.UiStateFingerprint(
+                packageName = "com.android.chrome",
+                elements = listOf(switchOff, addressBefore)
+            ),
+            after = com.example.agent.UiStateFingerprint(
+                packageName = "com.android.chrome",
+                elements = listOf(switchOn, addressNavigated)
+            ),
+            action = com.example.ai.AgentActionType.CLICK,
+            targetLabel = "Wi-Fi",
+            executionOutcome = "Clicked."
+        )
+        assertTrue(toggleAndUrlReport.isStrictlyConfirmed)
+        assertTrue(toggleAndUrlReport.stateTransitions.any { it.contains("checked:false->true") })
+        assertTrue(toggleAndUrlReport.urlOrAddressChanges.any { it.contains("example.com") })
+    }
+
+    @Test
+    fun `anti-repeat completion lock blocks 50-tab Chrome loop after 1 confirmed tab open while allowing explicit multi-tab requests`() {
+        val tabBefore = com.example.agent.UiStateFingerprint(
+            packageName = "com.android.chrome",
+            elements = listOf(
+                com.example.agent.UiElementFingerprint(
+                    viewIdName = "com.android.chrome:id/tab_switcher_button",
+                    label = "1 open tab",
+                    rawText = "1",
+                    contentDesc = "1 open tab",
+                    className = "android.widget.ImageButton",
+                    isEditable = false, isCheckable = false, isChecked = false,
+                    isSelected = false, isFocused = false, isEnabled = true
+                )
+            )
+        )
+        val tabAfter = tabBefore.copy(
+            elements = listOf(tabBefore.elements.first().copy(label = "2 open tabs", rawText = "2", contentDesc = "2 open tabs"))
+        )
+        val firstTabReport = com.example.agent.StepEffectDetectionEngine.analyzeStepTransition(
+            before = tabBefore,
+            after = tabAfter,
+            action = com.example.ai.AgentActionType.CLICK,
+            targetLabel = "New tab",
+            targetViewId = "com.android.chrome:id/new_tab_button",
+            executionOutcome = "Clicked 'New tab'."
+        )
+        assertTrue(firstTabReport.isStrictlyConfirmed)
+
+        // Repeating CLICK on "New tab" for single-tab goal must be BLOCKED immediately!
+        val singleTabBlock = com.example.agent.StepEffectDetectionEngine.checkIdempotentActionRepeatGuard(
+            action = com.example.ai.AgentActionType.CLICK,
+            targetLabel = "New tab",
+            targetViewId = "com.android.chrome:id/new_tab_button",
+            appNameOrPackage = null,
+            typedText = null,
+            currentPackage = "com.android.chrome",
+            activeGoal = "एक टैब खोलो Chrome में",
+            lastExecutedActionSignature = firstTabReport.actionSignature,
+            lastStepConfirmedSuccess = true,
+            lastEffectReport = firstTabReport,
+            consecutiveSameSignatureCount = 1
+        )
+        assertTrue(singleTabBlock.shouldBlockRepeat)
+        assertTrue(singleTabBlock.reasonPrompt.contains("[ANTI_REPEAT_COMPLETION_LOCK]"))
+
+        // Explicit multi-tab goal ("3 tab kholo") allows another click
+        val multiTabAllowed = com.example.agent.StepEffectDetectionEngine.checkIdempotentActionRepeatGuard(
+            action = com.example.ai.AgentActionType.CLICK,
+            targetLabel = "New tab",
+            targetViewId = "com.android.chrome:id/new_tab_button",
+            appNameOrPackage = null,
+            typedText = null,
+            currentPackage = "com.android.chrome",
+            activeGoal = "Chrome me 3 tab kholo",
+            lastExecutedActionSignature = firstTabReport.actionSignature,
+            lastStepConfirmedSuccess = true,
+            lastEffectReport = firstTabReport,
+            consecutiveSameSignatureCount = 1
+        )
+        assertFalse(multiTabAllowed.shouldBlockRepeat)
+    }
+
+    @Test
+    fun `hindi hold-stop, negative prohibition, and literal open-only scope detectors behave strictly`() {
+        assertTrue(com.example.agent.StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand("Chrome अभी रुक जाओ"))
+        assertTrue(com.example.agent.StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand("रुक जाओ"))
+        assertTrue(com.example.agent.StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand("ना करो"))
+        assertTrue(com.example.agent.StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand("मत करो"))
+        assertTrue(com.example.agent.StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand("ruk jao"))
+        assertTrue(com.example.agent.StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand("please pause now"))
+        assertFalse(com.example.agent.StepEffectDetectionEngine.isExplicitUserHoldOrPauseCommand("कंटिन्यू पे क्लिक करो"))
+
+        assertTrue(com.example.agent.StepEffectDetectionEngine.isExplicitNegativeProhibitionCommand("ना करो"))
+        assertTrue(com.example.agent.StepEffectDetectionEngine.isExplicitNegativeProhibitionCommand("don't click allow"))
+        assertFalse(com.example.agent.StepEffectDetectionEngine.isExplicitNegativeProhibitionCommand("कंटिन्यू पे क्लिक करो"))
+
+        assertTrue(com.example.agent.StepEffectDetectionEngine.isAiReplyIndicatingHoldOrStop("ठीक है, मैं यहीं रुक गया हूँ।"))
+        assertFalse(com.example.agent.StepEffectDetectionEngine.isAiReplyIndicatingHoldOrStop("Chrome खोल रहा हूँ।"))
+
+        assertTrue(com.example.agent.StepEffectDetectionEngine.isSimpleOpenOnlyScopeGoal("केवल Chrome खोलो"))
+        assertTrue(com.example.agent.StepEffectDetectionEngine.isSimpleOpenOnlyScopeGoal("केवल Chrome खोलो और वहीं रुक जाओ"))
+        assertTrue(com.example.agent.StepEffectDetectionEngine.isSimpleOpenOnlyScopeGoal("only open Chrome"))
+        assertFalse(com.example.agent.StepEffectDetectionEngine.isSimpleOpenOnlyScopeGoal("Chrome खोलकर विराट कोहली सर्च करो"))
+        assertFalse(com.example.agent.StepEffectDetectionEngine.isSimpleOpenOnlyScopeGoal("एक टैब खोलो Chrome में"))
+    }
+
+    @Test
+    fun `strict evidence checker accepts literal open-only Chrome proof and UI delta proof tokens cleanly`() {
+        // Literal "केवल Chrome खोलो" completion allowed when allowLiteralAppOpenProof=true & Chrome is active
+        assertTrue(
+            com.example.agent.TapMindAgentService.verifyEvidenceAgainstLiveScreenStrict(
+                evidenceText = "Chrome opened cleanly.",
+                packageName = "com.android.chrome",
+                visibleLabels = listOf("Use without an account", "Accept & continue"),
+                allowLiteralAppOpenProof = true
+            )
+        )
+        // Normal (non-literal) task still rejects package-only filler evidence
+        assertFalse(
+            com.example.agent.TapMindAgentService.verifyEvidenceAgainstLiveScreenStrict(
+                evidenceText = "Chrome opened cleanly.",
+                packageName = "com.android.chrome",
+                visibleLabels = listOf("Use without an account", "Accept & continue"),
+                allowLiteralAppOpenProof = false
+            )
+        )
+        // Visionless delta proof tokens allow Chrome new-tab completion immediately
+        assertTrue(
+            com.example.agent.TapMindAgentService.verifyEvidenceAgainstLiveScreenStrict(
+                evidenceText = "New tab opened: 2 open tabs",
+                packageName = "com.android.chrome",
+                visibleLabels = listOf("Search or type URL", "2 open tabs"),
+                extraVerifiedProofTokens = setOf("2", "open", "tabs", "tab_switcher_button")
+            )
+        )
+    }
+
+    @Test
+    fun `task websocket headers enforce strict literal scope and speakStatusOnLiveAudioIfConnected flushes pending tools cleanly`() =
+        kotlinx.coroutines.runBlocking {
+            assertTrue(com.example.ai.GeminiTaskLiveWebSocketEngine.LIVE_DUPLEX_AUDIO_HEADER.contains("STRICT LITERAL USER SCOPE LOCK"))
+            assertTrue(com.example.ai.GeminiTaskLiveWebSocketEngine.LIVE_DUPLEX_AUDIO_HEADER.contains("NO REPEAT ACTION LOOP"))
+            assertTrue(com.example.ai.GeminiTaskLiveWebSocketEngine.SILENT_TOOL_ONLY_HEADER.contains("STRICT LITERAL USER SCOPE LOCK"))
+
+            com.example.ai.GeminiTaskLiveWebSocketEngine.resetGlobalSocketTrackingForTest()
+            val sentMessages = mutableListOf<String>()
+            val fakeWs = object : okhttp3.WebSocket {
+                override fun request(): okhttp3.Request = okhttp3.Request.Builder().url("https://example.com").build()
+                override fun queueSize(): Long = 0L
+                override fun send(text: String): Boolean {
+                    sentMessages.add(text)
+                    return true
+                }
+                override fun send(bytes: okio.ByteString): Boolean = true
+                override fun close(code: Int, reason: String?): Boolean = true
+                override fun cancel() {}
+            }
+
+            val engine = com.example.ai.GeminiTaskLiveWebSocketEngine(apiKeys = listOf("test-key"))
+            engine.setLiveAudioDuplexMode(true)
+            engine.attachSocketStateForTest(fakeWs, openedAtMs = System.currentTimeMillis())
+            engine.attachPendingToolCallsForTest(listOf("call-123" to "execute_actions"))
+
+            val spokenOk = engine.speakStatusOnLiveAudioIfConnected("मैं यहीं रुक गया हूँ।")
+            assertTrue(spokenOk)
+            assertFalse(engine.isToolResponseInFlightForTest())
+            assertTrue(sentMessages.any { it.contains("\"toolResponse\"") && it.contains("call-123") })
+            assertTrue(sentMessages.any { it.contains("[SPEAK_CONFIRMATION_ALOUD_ONLY]") && it.contains("मैं यहीं रुक गया हूँ") })
+
+            com.example.ai.GeminiTaskLiveWebSocketEngine.resetGlobalSocketTrackingForTest()
+        }
+
+    @Test
+    fun `external readability engine separates real readable articles from image viewer pages and catches article goal mismatch`() {
+        // 1. Intent classification distinguishes article reading vs literal open
+        assertEquals(
+            com.example.agent.TaskIntentProfile.READ_AND_SPEAK_ARTICLE,
+            com.example.agent.StepEffectDetectionEngine.classifyTaskIntentProfile("आर्टिकल खोलो और उसे मुझे पढ़ के सुनाओ")
+        )
+        assertEquals(
+            com.example.agent.TaskIntentProfile.OPEN_APP_ONLY,
+            com.example.agent.StepEffectDetectionEngine.classifyTaskIntentProfile("केवल Chrome खोलो")
+        )
+
+        // 2. Real news HTML yields readable paragraphs via Jsoup Readability
+        val realArticleHtml = """
+            <html><head><title>Chandrayaan-4 Mission Update</title></head>
+            <body>
+              <nav><a href="/">Home</a><a href="/news">News</a></nav>
+              <article>
+                <h1>India Announces Chandrayaan-4 Sample Return Timeline</h1>
+                <p>Scientists confirmed today that the upcoming lunar sample return mission will utilize a dual-launch architecture to bring regolith back to Earth safely.</p>
+                <p>Engineers are testing precision landing sensors and docking modules across multiple cleanroom facilities before the scheduled launch window.</p>
+              </article>
+            </body></html>
+        """.trimIndent()
+        val parsedArticle = com.example.agent.ExternalVisualAndArticleEngine.extractReadableArticleFromHtml(
+            html = realArticleHtml,
+            baseUrl = "https://example.com/news/chandrayaan-4"
+        )
+        assertTrue(parsedArticle.isRealArticle)
+        assertTrue(parsedArticle.totalWordCount >= 40)
+        assertTrue(parsedArticle.voiceSummaryText.contains("dual-launch architecture"))
+
+        // 3. Image-only HTML gallery page fails real article check
+        val imageGalleryHtml = """
+            <html><head><title>Mountain Photo Gallery</title></head>
+            <body><img src="pic1.jpg"/><img src="pic2.jpg"/><button>Download Image</button></body></html>
+        """.trimIndent()
+        val parsedImageOnly = com.example.agent.ExternalVisualAndArticleEngine.extractReadableArticleFromHtml(imageGalleryHtml)
+        assertFalse(parsedImageOnly.isRealArticle)
+
+        // 4. Offline screen classifier catches Chrome Google Images preview when user asked for an article
+        val imgCat = com.example.agent.ExternalVisualAndArticleEngine.classifyScreenContent(
+            ocrText = "1/12 Download image",
+            uiNodeLabels = listOf("Visit", "Download image", "Share", "All images"),
+            imageLabels = listOf("Photography", "Landscape")
+        )
+        assertEquals(com.example.agent.ScreenContentCategory.IMAGE_MEDIA_ONLY, imgCat)
+
+        val mismatchAudit = com.example.agent.ExternalVisualAndArticleEngine.verifyScreenMatchesGoalOffline(
+            goal = "आर्टिकल खोलो और उसे मुझे पढ़ के सुनाओ",
+            intentProfile = com.example.agent.TaskIntentProfile.READ_AND_SPEAK_ARTICLE,
+            category = imgCat,
+            ocrText = "1/12 Download image",
+            uiNodeLabels = listOf("Visit", "Download image"),
+            imageLabels = listOf("Photography")
+        )
+        assertFalse(mismatchAudit.matchesUserGoal)
+        assertTrue(mismatchAudit.rejectionReasonHindi.contains("इमेज"))
+
+        // 5. Real readable prose passes article goal verification cleanly
+        val proseText = "The reserve bank released its bi-monthly monetary policy statement today highlighting steady domestic growth and inflation moderation across key food categories over the quarter."
+        val articleCat = com.example.agent.ExternalVisualAndArticleEngine.classifyScreenContent(
+            ocrText = proseText + "\nAnalysts noted that bond yields remained stable following the policy guidance from committee members.",
+            uiNodeLabels = listOf("Chrome", "Share"),
+            imageLabels = emptyList()
+        )
+        assertEquals(com.example.agent.ScreenContentCategory.ARTICLE_TEXT, articleCat)
+        val passAudit = com.example.agent.ExternalVisualAndArticleEngine.verifyScreenMatchesGoalOffline(
+            goal = "आर्टिकल खोलो और उसे मुझे पढ़ के सुनाओ",
+            intentProfile = com.example.agent.TaskIntentProfile.READ_AND_SPEAK_ARTICLE,
+            category = articleCat,
+            ocrText = proseText,
+            uiNodeLabels = listOf("Chrome", proseText),
+            imageLabels = emptyList()
+        )
+        assertTrue(passAudit.matchesUserGoal)
+    }
+
+    @Test
+    fun `perceptual dHash detects screen bitmap mutations and rolling subtitle formatter slides word-by-word cleanly`() {
+        val bmp1 = android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888).apply {
+            for (y in 0 until 32) {
+                for (x in 0 until 32) {
+                    val v = (255 - (x * 8)).coerceIn(0, 255)
+                    setPixel(x, y, android.graphics.Color.rgb(v, v, v))
+                }
+            }
+        }
+        val bmpSame = bmp1.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+        val bmpFlipped = android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888).apply {
+            for (y in 0 until 32) {
+                for (x in 0 until 32) {
+                    val v = (x * 8).coerceIn(0, 255)
+                    setPixel(x, y, android.graphics.Color.rgb(v, v, v))
+                }
+            }
+        }
+        val h1 = com.example.agent.ExternalVisualAndArticleEngine.computePerceptualDHash(bmp1)
+        val hSame = com.example.agent.ExternalVisualAndArticleEngine.computePerceptualDHash(bmpSame)
+        val hDiff = com.example.agent.ExternalVisualAndArticleEngine.computePerceptualDHash(bmpFlipped)
+        assertEquals(0, com.example.agent.ExternalVisualAndArticleEngine.hammingDistance(h1, hSame))
+        assertTrue(com.example.agent.ExternalVisualAndArticleEngine.hammingDistance(h1, hDiff) >= 32)
+
+        // Word-by-word sliding subtitle keeps overlay ultra-clean (never fills screen)
+        val longSpeech = "हाँ बिल्कुल मैंने आपका आर्टिकल खोल लिया है और इसमें लिखा है कि आज तकनीकी जगत में कई नए रिकॉर्ड बने हैं"
+        val rolling = com.example.agent.OnScreenHudOverlay.formatRollingLiveSubtitle(longSpeech, maxChars = 55)
+        assertTrue(rolling.length <= 58)
+        assertTrue(rolling.startsWith("…"))
+        assertTrue(rolling.contains("नए रिकॉर्ड बने हैं"))
+
+        // Streaming WebSocket outputTranscription during active turn fires live partial preview immediately
+        com.example.ai.GeminiTaskLiveWebSocketEngine.resetGlobalSocketTrackingForTest()
+        val fakeWs = object : okhttp3.WebSocket {
+            override fun request(): okhttp3.Request = okhttp3.Request.Builder().url("https://example.com").build()
+            override fun queueSize(): Long = 0L
+            override fun send(text: String): Boolean = true
+            override fun send(bytes: okio.ByteString): Boolean = true
+            override fun close(code: Int, reason: String?): Boolean = true
+            override fun cancel() {}
+        }
+        val partialEvents = mutableListOf<String>()
+        val engine = com.example.ai.GeminiTaskLiveWebSocketEngine(apiKeys = listOf("test-key"))
+        kotlinx.coroutines.runBlocking { engine.setLiveAudioDuplexMode(true) }
+        engine.onServerLivePartialText = { _, aiPartial ->
+            if (aiPartial.isNotBlank()) partialEvents.add(aiPartial)
+        }
+        engine.attachSocketStateForTest(fakeWs)
+        engine.beginSimulatedActiveTurnForTest()
+        val listener = engine.createManagedWebSocketListener(kotlinx.coroutines.CompletableDeferred<Unit>().apply { complete(Unit) })
+        listener.onMessage(fakeWs, """{"serverContent":{"outputTranscription":{"text":"हाँ, मैं "}}}""")
+        listener.onMessage(fakeWs, """{"serverContent":{"outputTranscription":{"text":"आर्टिकल पढ़ रहा हूँ।"}}}""")
+        assertEquals(2, partialEvents.size)
+        assertEquals("हाँ, मैं", partialEvents[0])
+        assertEquals("हाँ, मैं आर्टिकल पढ़ रहा हूँ।", partialEvents[1])
+        com.example.ai.GeminiTaskLiveWebSocketEngine.resetGlobalSocketTrackingForTest()
+    }
+
+    @Test
+    fun `ensureMlKitStoragePrepared creates acceleration folder and analytics proto file before ML Kit runs`() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val accelDir = java.io.File(ctx.filesDir, "com.google.mlkit.acceleration")
+        val storageFile = java.io.File(accelDir, "com.google.perception.acceleration_analytics_storage_v2.")
+        if (accelDir.exists()) accelDir.deleteRecursively()
+        assertFalse(storageFile.exists())
+
+        com.example.agent.ExternalVisualAndArticleEngine.ensureMlKitStoragePrepared(ctx)
+
+        assertTrue(accelDir.isDirectory)
+        assertTrue(storageFile.isFile)
+    }
+
+    @Test
+    fun `copyBitmapForMlKit creates independent mutable ARGB_8888 copy safe after caller recycle`() {
+        val source = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888)
+        source.eraseColor(android.graphics.Color.BLUE)
+
+        val isolatedCopy = com.example.agent.ExternalVisualAndArticleEngine.copyBitmapForMlKit(source)
+        org.junit.Assert.assertNotNull(isolatedCopy)
+        org.junit.Assert.assertNotSame(source, isolatedCopy)
+        assertEquals(android.graphics.Bitmap.Config.ARGB_8888, isolatedCopy!!.config)
+
+        source.recycle()
+        assertFalse(isolatedCopy.isRecycled)
+        isolatedCopy.recycle()
+    }
 }
+
 
 
